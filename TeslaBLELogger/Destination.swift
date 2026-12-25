@@ -1,0 +1,4671 @@
+import Foundation
+import SwiftUI
+import CoreLocation
+import UIKit
+#if canImport(KNSDK)
+import KNSDK
+#endif
+
+/// 목적지 검색 결과 한 건. 카카오 장소 검색에서 온 결과를 담는다.
+struct DestinationPlace: Identifiable, Equatable, Codable {
+    var name: String
+    var roadAddress: String
+    var lotAddress: String
+    var latitude: Double
+    var longitude: Double
+
+    var id: String { "\(name)|\(latitude)|\(longitude)" }
+    var address: String { roadAddress.isEmpty ? lotAddress : roadAddress }
+    /// 목록·요약의 부제로 쓸 주소(0.7.152). 주소 검색 결과처럼 이름이 도로명 주소와 같으면
+    /// 같은 문장이 두 번 보이지 않게 지번 주소를 보여 준다. 번지가 없이 도로명만 맞은 결과는
+    /// `도로명`, 동·읍·면 이름만 맞은 결과는 `지역`으로 알려 준다.
+    var subtitle: String {
+        let road = roadAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lot = lotAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primary = address
+        if name == primary {
+            if !road.isEmpty && !lot.isEmpty && lot != road { return lot }
+            if road.isEmpty { return "지역" }
+            if lot.isEmpty { return "도로명" }
+        }
+        return primary
+    }
+}
+
+enum StopKind: String, Codable {
+    case place
+    case home
+    case company
+}
+
+/// 전송할 정차지 한 곳(경유지 또는 최종 목적지).
+struct StopDraft: Identifiable, Equatable, Codable {
+    var id = UUID()
+    var place: DestinationPlace
+    var kind: StopKind = .place
+    /// 카카오 추천경로에서 자동 등록한 경유지인지(0.7.157).
+    /// 경로를 따라가기 위한 지점으로만 쓴다.
+    var isAutoRouteWaypoint: Bool? = nil
+}
+
+/// 전송 기록 한 건. 최근 전송 목록과 주행기록 이름 연결에 쓴다.
+/// - stopIndex/stopCount로 경유지 순서를 복원할 수 있다.
+struct SendRecord: Identifiable, Codable {
+    var id = UUID()
+    var groupId: UUID
+    var sentAt: Date
+    var stopIndex: Int          // 0부터. 마지막이 최종 목적지
+    var stopCount: Int
+    var isWaypoint: Bool
+    var autoSwitch: Bool
+    var kind: StopKind
+    var placeName: String
+    var roadAddress: String
+    var lotAddress: String
+    var latitude: Double
+    var longitude: Double
+    /// 내비 모드(KNNaviView) 안에서 직접 고른 목적지·경유지인지(0.7.118).
+    /// 차량 BLE로 보낸 기록이 아니라 앱 내비(KNSDK)가 경로의 기준이므로
+    /// 차 목적지와 어긋나도 앱 길안내·주행기록 연결을 지우지 않는다.
+    var naviPicked: Bool? = nil
+    /// 카카오 추천경로에서 자동으로 잡은 경유지인지(0.8.4). 최근 전송 목록에서는 뺀다.
+    /// 구버전 저장 기록에는 없을 수 있어 옵셔널이다.
+    var isAutoRouteWaypoint: Bool? = nil
+
+    var address: String { roadAddress.isEmpty ? lotAddress : roadAddress }
+    var place: DestinationPlace {
+        DestinationPlace(name: placeName, roadAddress: roadAddress,
+                         lotAddress: lotAddress, latitude: latitude, longitude: longitude)
+    }
+}
+
+enum KakaoPlaceSearch {
+    private struct Response: Decodable {
+        struct Document: Decodable {
+            var place_name: String
+            var road_address_name: String
+            var address_name: String
+            var x: String
+            var y: String
+        }
+        var documents: [Document]
+    }
+
+    /// 주소 검색 결과를 검색 목록 맨 앞에 보여 주는 최대 개수.
+    private static let addressHitLimit = 5
+
+    /// Kakao Local 키워드 검색 + 주소(도로명·지번) 검색(0.7.152).
+    /// 키워드 결과는 페이지당 최대 15개라 2페이지를 모아 최대 30개를 일치도(정확도)순으로 돌려주고,
+    /// 주소 검색 결과는 가장 직접적인 일치라 앞쪽에 둔다. 같은 자리(좌표)의 결과는 하나만 남긴다.
+    static func search(keyword: String, apiKey: String, near: (lat: Double, lon: Double)?) async throws -> [DestinationPlace] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 주소 검색은 키워드 검색과 동시에 보낸다. 실패해도 키워드 결과는 그대로 쓴다.
+        async let addressResult = addressHits(address: trimmed, apiKey: apiKey)
+        var all: [DestinationPlace] = []
+        for page in 1...2 {
+            let places = try await fetchPage(keyword: keyword, apiKey: apiKey, near: near, page: page)
+            all.append(contentsOf: places)
+            if places.count < 15 { break }
+        }
+        let addressPlaces = await addressResult
+
+        // 같은 자리로 볼 좌표 차이(위도·경도 각각 약 5자리, 3m 안팎). 주소 결과와 키워드 결과가
+        // 같은 곳을 가리키면 하나만 남긴다. 카카오가 같은 건물이라도 몇 m씩 다르게 주기도 해서
+        // 반올림 대신 차이로 비교한다.
+        func sameSpot(_ a: DestinationPlace, _ b: DestinationPlace) -> Bool {
+            abs(a.latitude - b.latitude) < 0.00003 && abs(a.longitude - b.longitude) < 0.00003
+        }
+        var merged: [DestinationPlace] = []
+        // 주소 검색 결과를 맨 앞에 둔다. 이름·좌표가 같은 결과는 하나만 남긴다.
+        for place in addressPlaces {
+            if merged.contains(where: { $0.id == place.id || sameSpot($0, place) }) { continue }
+            merged.append(place)
+        }
+
+        // 키워드 결과: 기존처럼 id 중복을 빼고, 주소 결과와 같은 자리면 주소 결과만 남긴다.
+        // 일치도순: 이름 정확 일치 > 검색어로 시작 > 이름에 포함 > 주소만 매칭.
+        // 같은 등급에서는 짧은 이름 우선, 그 다음 카카오 정확도 순서 유지.
+        // 거리순 정렬은 하지 않는다(거리 표시는 화면에서만).
+        var seen = Set<String>()
+        var unique: [DestinationPlace] = []
+        for place in all {
+            if merged.contains(where: { sameSpot($0, place) }) { continue }
+            if seen.insert(place.id).inserted { unique.append(place) }
+        }
+        let query = trimmed.replacingOccurrences(of: " ", with: "")
+        func rank(_ place: DestinationPlace) -> Int {
+            let name = place.name.replacingOccurrences(of: " ", with: "")
+            if name == query { return 0 }
+            if name.hasPrefix(query) { return 1 }
+            if name.contains(query) { return 2 }
+            let address = (place.roadAddress + place.lotAddress)
+                .replacingOccurrences(of: " ", with: "")
+            if address.contains(query) { return 3 }
+            return 4
+        }
+        let sorted = unique.enumerated().sorted { a, b in
+            let ra = rank(a.element), rb = rank(b.element)
+            if ra != rb { return ra < rb }
+            if a.element.name.count != b.element.name.count {
+                return a.element.name.count < b.element.name.count
+            }
+            return a.offset < b.offset
+        }.map(\.element)
+        let remaining = max(30 - merged.count, 0)
+        return merged + Array(sorted.prefix(remaining))
+    }
+
+    /// 주소 검색 결과를 앞쪽에 섞기 위한 도우미. 주소 검색이 실패(HTTP 오류·시간 초과 등)해도
+    /// 전체 검색은 키워드 결과로 계속되도록 오류를 삼키고 빈 배열을 돌려준다.
+    private static func addressHits(address: String, apiKey: String) async -> [DestinationPlace] {
+        guard !address.isEmpty else { return [] }
+        do {
+            return try await searchAddresses(address: address, apiKey: apiKey, limit: addressHitLimit)
+        } catch {
+            return []
+        }
+    }
+
+    private struct AddressResponse: Decodable {
+        struct Document: Decodable {
+            struct Address: Decodable { var address_name: String }
+            var address_name: String
+            var x: String
+            var y: String
+            var address: Address?
+            var road_address: Address?
+        }
+        var documents: [Document]
+    }
+
+    /// Kakao Local 주소 검색(도로명·지번 모두). 검색어가 주소일 때 후보를 최대 limit개 돌려준다.
+    /// 응답 문서에 도로명 주소가 있으면 이름·도로명 주소로 쓰고, 없으면 지번 주소를 쓴다.
+    /// 지번 주소만 있는 문서도 지번 주소를 이름으로 보여 준다.
+    static func searchAddresses(address: String, apiKey: String, limit: Int = 5,
+                                timeout: TimeInterval = 6) async throws -> [DestinationPlace] {
+        var components = URLComponents(string: "https://dapi.kakao.com/v2/local/search/address.json")!
+        components.queryItems = [
+            URLQueryItem(name: "query", value: address),
+            URLQueryItem(name: "size", value: String(max(1, min(limit, 30)))),
+        ]
+        var request = URLRequest(url: components.url!)
+        request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = timeout
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "KakaoAddressSearch", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "카카오 주소 검색 실패 (HTTP \(code)). 키를 확인하세요"])
+        }
+        let decoded = try JSONDecoder().decode(AddressResponse.self, from: data)
+        return decoded.documents.compactMap { doc in
+            guard let lat = Double(doc.y), let lon = Double(doc.x) else { return nil }
+            let road = doc.road_address?.address_name ?? ""
+            let lot = doc.address?.address_name ?? (road.isEmpty ? doc.address_name : "")
+            let name = road.isEmpty ? lot : road
+            guard !name.isEmpty else { return nil }
+            return DestinationPlace(
+                name: name,
+                roadAddress: road,
+                lotAddress: lot,
+                latitude: lat, longitude: lon)
+        }
+    }
+
+    /// Kakao Local 주소 검색으로 주소 한 줄을 좌표로 바꾼다.
+    /// 집처럼 좌표를 모르는 장소도 주소만 입력하면 쓸 수 있게 한다.
+    static func geocode(address: String, apiKey: String) async throws -> DestinationPlace {
+        let places = try await searchAddresses(address: address, apiKey: apiKey, limit: 1)
+        guard let first = places.first else {
+            throw NSError(domain: "KakaoAddressSearch", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "주소를 찾지 못했어요. 도로명주소를 정확히 입력하세요"])
+        }
+        return first
+    }
+
+    private struct CoordAddressResponse: Decodable {
+        struct Document: Decodable {
+            struct Address: Decodable { var address_name: String }
+            var road_address: Address?
+            var address: Address?
+        }
+        var documents: [Document]
+    }
+
+    /// 좌표를 주소로 바꾼다. 좌표만 남은 구간의 추정 표시에 쓴다.
+    static func reverseAddress(latitude: Double, longitude: Double, apiKey: String) async throws -> String {
+        var components = URLComponents(string: "https://dapi.kakao.com/v2/local/geo/coord2address.json")!
+        components.queryItems = [
+            URLQueryItem(name: "x", value: String(longitude)),
+            URLQueryItem(name: "y", value: String(latitude)),
+        ]
+        var request = URLRequest(url: components.url!)
+        request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "KakaoCoordAddress", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "카카오 주소 변환 실패 (HTTP \(code))"])
+        }
+        let decoded = try JSONDecoder().decode(CoordAddressResponse.self, from: data)
+        guard let doc = decoded.documents.first,
+              let name = doc.road_address?.address_name ?? doc.address?.address_name else {
+            throw NSError(domain: "KakaoCoordAddress", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "주소를 찾지 못했어요"])
+        }
+        return name
+    }
+
+    private static func fetchPage(keyword: String, apiKey: String, near: (lat: Double, lon: Double)?, page: Int) async throws -> [DestinationPlace] {
+        var components = URLComponents(string: "https://dapi.kakao.com/v2/local/search/keyword.json")!
+        var items = [
+            URLQueryItem(name: "query", value: keyword),
+            URLQueryItem(name: "size", value: "15"),
+            URLQueryItem(name: "page", value: String(page)),
+        ]
+        if let near {
+            items.append(URLQueryItem(name: "x", value: String(near.lon)))
+            items.append(URLQueryItem(name: "y", value: String(near.lat)))
+            items.append(URLQueryItem(name: "sort", value: "accuracy"))
+        }
+        components.queryItems = items
+        var request = URLRequest(url: components.url!)
+        request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "KakaoPlaceSearch", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "카카오 검색 실패 (HTTP \(code)). 키를 확인하세요"])
+        }
+        let decoded = try JSONDecoder().decode(Response.self, from: data)
+        return decoded.documents.compactMap { doc in
+            guard let lat = Double(doc.y), let lon = Double(doc.x) else { return nil }
+            return DestinationPlace(name: doc.place_name, roadAddress: doc.road_address_name,
+                                    lotAddress: doc.address_name, latitude: lat, longitude: lon)
+        }
+    }
+}
+
+/// CarServer.Action protobuf를 직접 인코딩한다.
+/// vendored proto에는 내비게이션 필드가 없어서 wire format으로 만든다.
+/// - VehicleAction.navigationWaypointsRequest = field 90
+///   { 1: waypoints(string) }
+/// 실차 검증된 목적지 전송 형식은 field 90의 `location:위도|경도|encodeURIComponent(이름)` 하나다.
+enum NavigationActionEncoder {
+    /// NavigationWaypointsRequest(field 90).
+    /// proto는 `string waypoints = 1` 한 칸이고, 항목은 쉼표로 이어 붙인 한 문자열이다.
+    /// (`"location:위도|경도|이름"` — 마지막 항목이 최종 목적지, 앞은 경유지)
+    /// 예전처럼 항목마다 field 1을 따로 실으면 같은 필드가 여러 번 나가 마지막 항목만 남는다.
+    /// 0.7.111부터 경유지 자동 전환이 꺼져 있을 때는 경유지+최종 목적지 전체를
+    /// 이렇게 한 문자열에 담아 한 번에 보낸다(TeslaBLEService.sendDestinations).
+    static func waypoints(_ entries: [String]) -> Data {
+        let values = entries
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var inner = Data()
+        if !values.isEmpty { inner.append(stringField(1, values.joined(separator: ","))) }
+        return action(vehicleActionField: 90, inner: inner)
+    }
+
+    /// 실차에서 확인한 field 90 `location:` 형식(2026-12-18).
+    /// `location:<위도>|<경도>|<퍼센트 인코딩한 이름>` — 이름이 없으면 좌표만 쓴다.
+    /// trip_plan_options(field 2)·order 필드는 싣지 않는다.
+    static func waypointsLocation(name: String, latitude: Double, longitude: Double) -> Data {
+        waypoints([locationString(name: name, latitude: latitude, longitude: longitude)])
+    }
+
+    /// `location:위도|경도|이름` 문자열. 이름은 JS `encodeURIComponent`와 같은 규칙으로 인코딩한다.
+    /// (`CharacterSet.alphanumerics`는 한글을 남기므로 쓰지 않는다)
+    static func locationString(name: String, latitude: Double, longitude: Double) -> String {
+        var value = "location:\(latitude)|\(longitude)"
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: uriComponentAllowed) {
+            value += "|\(encoded)"
+        }
+        return value
+    }
+
+    /// JS `encodeURIComponent`가 인코딩하지 않는 문자들. 한글·공백·`|`·`,`는 모두 인코딩된다.
+    static let uriComponentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+
+    private static func action(vehicleActionField: UInt64, inner: Data) -> Data {
+        var action = Data()
+        action.append(lengthDelimitedField(2, lengthDelimitedField(vehicleActionField, inner)))
+        return action
+    }
+
+    private static func varint(_ value: UInt64) -> Data {
+        var value = value
+        var out = Data()
+        repeat {
+            var byte = UInt8(value & 0x7F)
+            value >>= 7
+            if value > 0 { byte |= 0x80 }
+            out.append(byte)
+        } while value > 0
+        return out
+    }
+
+    private static func tag(_ field: UInt64, _ wireType: UInt64) -> Data {
+        varint((field << 3) | wireType)
+    }
+
+    private static func lengthDelimitedField(_ field: UInt64, _ payload: Data) -> Data {
+        tag(field, 2) + varint(UInt64(payload.count)) + payload
+    }
+
+    private static func stringField(_ field: UInt64, _ value: String) -> Data {
+        lengthDelimitedField(field, Data(value.utf8))
+    }
+}
+
+// MARK: - 목적지 탭 (검색 · 집/회사 · 검색 결과)
+
+/// 출근/퇴근 경로 프리셋(0.7.136). 회사 버튼은 출근 경로(0.7.137), 집 버튼은 퇴근 경로(0.7.150)를
+/// 빠르게 두 번 눌러 연다. 경유지는 최대 두 곳까지 순서대로 저장하고(0.7.151), 전송할 때 최종 목적지는
+/// 방향에 따라 항상 회사 또는 집, 경유지 자동 전환은 항상 켜짐이며 전환 거리는 1~5km 슬라이더로 정한다(0.7.154).
+struct CommuteRoutePreset: Codable, Equatable {
+    /// 저장할 수 있는 경유지 최대 개수(0.7.151).
+    static let maxWaypoints = 2
+    /// 즐겨찾기 자동 전환 거리 범위(km): 1~5km, 0.5km 간격(0.7.154).
+    static let autoSwitchKmRange: ClosedRange<Double> = 1.0...5.0
+    static let defaultAutoSwitchKm: Double = 2.0
+    var waypoints: [StopDraft]
+    /// 자동 전환 거리(km). 기본 2km이고 1~5km 범위로 클램핑한다(0.7.154).
+    var autoSwitchKm: Double
+
+    init(waypoints: [StopDraft], autoSwitchKm: Double = 2.0) {
+        self.waypoints = Self.sanitize(waypoints)
+        self.autoSwitchKm = Self.clampAutoSwitchKm(autoSwitchKm)
+    }
+
+    /// 1~5km 범위로 맞추고 0.5km 간격으로 반올림한다(0.7.154).
+    static func clampAutoSwitchKm(_ km: Double) -> Double {
+        let value = km.isFinite ? km : defaultAutoSwitchKm
+        let snapped = (value * 2).rounded() / 2
+        return min(max(snapped, autoSwitchKmRange.lowerBound), autoSwitchKmRange.upperBound)
+    }
+
+    /// 경유지 한 곳만 넘기던 기존 호출 호환용(0.7.151).
+    init(waypoint: StopDraft) {
+        self.init(waypoints: [waypoint])
+    }
+
+    /// 경유지는 최대 두 곳만 남긴다.
+    private static func sanitize(_ list: [StopDraft]) -> [StopDraft] {
+        Array(list.prefix(maxWaypoints))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case waypoints, waypoint, autoSwitchKm
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // 0.7.151부터 `waypoints` 배열로 저장한다. 기존 저장값(단일 `waypoint` 키)은
+        // 한 곳짜리 배열로 읽어 기존 출근/퇴근 프리셋이 사라지지 않게 한다.
+        var decoded: [StopDraft] = []
+        if let list = try container.decodeIfPresent([StopDraft].self, forKey: .waypoints) {
+            decoded = list
+        } else if let single = try container.decodeIfPresent(StopDraft.self, forKey: .waypoint) {
+            decoded = [single]
+        }
+        let sanitized = Self.sanitize(decoded)
+        guard !sanitized.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .waypoints, in: container,
+                                                   debugDescription: "저장된 경유지가 없습니다")
+        }
+        waypoints = sanitized
+        // 0.7.154부터 저장된 전환 거리를 그대로 읽는다. 키가 없거나 범위 밖 값이면 기본 2km·1~5km로 맞춘다.
+        let savedKm = try container.decodeIfPresent(Double.self, forKey: .autoSwitchKm) ?? Self.defaultAutoSwitchKm
+        autoSwitchKm = Self.clampAutoSwitchKm(savedKm)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(Self.sanitize(waypoints), forKey: .waypoints)
+        try container.encode(autoSwitchKm, forKey: .autoSwitchKm)
+    }
+}
+
+/// 출근(회사) / 퇴근(집) 방향별로 문구·최종 목적지·아이콘을 고른다(0.7.150).
+/// 경유지 최대 두 곳 + 최종 목적지(회사/집) + 1~5km 자동 전환 거리 규칙은 두 방향이 같다.
+enum CommuteDirection: String, Identifiable {
+    case toWork
+    case toHome
+
+    var id: String { rawValue }
+
+    /// 최종 목적지의 StopKind.
+    var kind: StopKind { self == .toWork ? .company : .home }
+
+    var title: String { self == .toWork ? "출근 경로" : "퇴근 경로" }
+
+    var subtitle: String {
+        self == .toWork ? "경유지 최대 두 곳을 거쳐 회사로 가요 · 자동 전환 거리 설정"
+                        : "경유지 최대 두 곳을 거쳐 집으로 가요 · 자동 전환 거리 설정"
+    }
+
+    var sendButtonTitle: String { self == .toWork ? "출근 경로 전송" : "퇴근 경로 전송" }
+    var saveButtonTitle: String { self == .toWork ? "출근 경로 저장" : "퇴근 경로 저장" }
+    var searchPlaceholder: String { self == .toWork ? "출근 경유지 검색" : "퇴근 경유지 검색" }
+
+    var finalLabel: String { self == .toWork ? "회사" : "집" }
+    var finalIcon: String { self == .toWork ? "building.2.fill" : "house.fill" }
+
+    var missingAddressHint: String {
+        self == .toWork ? "회사 주소가 설정돼 있어야 전송할 수 있어요"
+                        : "집 주소가 설정돼 있어야 전송할 수 있어요"
+    }
+
+    var doubleTapHint: String { self == .toWork ? "두 번 누르면 출근 경로" : "두 번 누르면 퇴근 경로" }
+}
+
+/// 경유지 카드의 화면 좌표(같은 목록 좌표계 기준)를 모아 드래그 순서 변경에 쓴다(0.7.144).
+private struct WaypointCardFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// 출퇴근 프리셋 JSON 디코드 캐시. 집/회사 카드가 렌더마다 프리셋 유무를 확인하므로,
+/// 저장된 JSON 문자열이 바뀔 때만 다시 디코드한다. 참조 타입이라 뷰 본문에서
+/// 갱신해도 SwiftUI 상태 변경으로 취급되지 않는다.
+private final class CommutePresetDecodeCache {
+    var workJSON: String?
+    var workPreset: CommuteRoutePreset?
+    var homeJSON: String?
+    var homePreset: CommuteRoutePreset?
+}
+
+struct DestinationView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var keyword = ""
+    /// 경유지 순서 드래그 상태(0.7.144).
+    @State private var draggingWaypointID: UUID?
+    @State private var draggingWaypointTranslation: CGFloat = 0
+    @State private var waypointFrames: [UUID: CGRect] = [:]
+    @State private var dragStartFrames: [UUID: CGRect] = [:]
+    private static let waypointDragSpace = "destination-waypoints"
+    /// 최근 전송에서 고른 장소를 바로 확인할 수 있게 스크롤할 맨 위 앵커 id.
+    private static let destinationTopID = "destinationTop"
+    @State private var results: [DestinationPlace] = []
+    @State private var searching = false
+    @State private var finalStop: StopDraft?
+    @State private var waypoints: [StopDraft] = []
+    @State private var autoSwitch = true
+    /// 경유지 자동 전환 거리(km). 설정에 저장해 다음 경로에도 이어진다(2~10km).
+    @AppStorage(DriveSettingsKey.waypointAutoSwitchKm) private var autoSwitchKm = 2.0
+    /// 고속도로 경유지 자동 전환 거리(km). 기본 5km, 범위 2~10km(0.7.162).
+    /// 자동 전환 거리 아래 접힌 설정 영역에서 조정한다.
+    @AppStorage(DriveSettingsKey.highwayWaypointAutoSwitchKm) private var highwayWaypointAutoSwitchKm = 5.0
+    /// 고속도로(고속화도로) 경유지 자동 전환 거리 설정 영역을 펼쳤는지. 기본은 접힘(0.7.162).
+    @State private var highwaySwitchSettingsExpanded = false
+    /// 카카오 추천경로 경유지 자동 등록(0.7.157). 켜면 전송 전에 추천경로 중간 지점을
+    /// 경유지로 끼워 넣고 자동 전환으로 보낸다. 키가 없으면 기본으로 켜 둔다(이미 저장한 값은 그대로).
+    @AppStorage(DriveSettingsKey.autoRouteWaypoints) private var autoRouteWaypoints = true
+    @State private var planningAutoRoute = false
+    /// 추천경로 확인 팝업에 띄울 추천경로 계획(0.7.158). 확인 후 전송한다.
+    @State private var pendingRoutePlan: PendingRoutePlan?
+    /// 추천경로 자동 등록을 건너뛴 이유를 한 줄로 알려 주는 토스트(0.7.161).
+    @State private var routeToast: String?
+    @State private var routeToastSeq = 0
+    @State private var addingWaypoint = false
+    @State private var showSearchResults = false
+    @State private var scrollRequest: String?
+    @State private var highlightedWaypointID: UUID?
+    /// 현재 최종 목적지를 한 번만 자동으로 채웠는지. 해제하면 다시 채우지 않는다.
+    @State private var didPrefillFinalStop = false
+    @FocusState private var searchFocused: Bool
+    /// 열려 있는 경로 시트의 방향(출근/퇴근). nil이면 닫힘(0.7.150).
+    @State private var commuteDirection: CommuteDirection?
+    /// 집·회사 버튼 빠른 더블 탭 판정용(0.7.137): 버튼별 마지막 첫 탭 시각과 예약된 원탭 동작.
+    @State private var lastTapAt: [StopKind: Date] = [:]
+    @State private var pendingTap: [StopKind: DispatchWorkItem] = [:]
+    /// 출근 경로 프리셋(기존 키 유지 — 저장된 출근 프리셋 보존).
+    @AppStorage("commuteRoutePresetJSON") private var commutePresetJSON = ""
+    /// 퇴근 경로 프리셋(0.7.150).
+    @AppStorage("commuteRoutePresetHomeJSON") private var commutePresetHomeJSON = ""
+    @State private var presetDecodeCache = CommutePresetDecodeCache()
+    /// 경로 옵션(카카오 추천경로·경유지 자동 전환·전환 거리)을 펼쳤는지. 평소에는 한 줄로 접어 둔다.
+    @State private var routeOptionsExpanded = false
+    /// 최근 전송을 3개보다 더 보여 주는지. 평소에는 3개만 보여 준다.
+    @State private var recentExpanded = false
+
+    private func commutePreset(for direction: CommuteDirection) -> CommuteRoutePreset? {
+        let text = direction == .toWork ? commutePresetJSON : commutePresetHomeJSON
+        // 렌더마다 JSON을 다시 디코드하지 않도록, 문자열이 같으면 캐시를 쓴다.
+        if direction == .toWork, presetDecodeCache.workJSON == text {
+            return presetDecodeCache.workPreset
+        }
+        if direction == .toHome, presetDecodeCache.homeJSON == text {
+            return presetDecodeCache.homePreset
+        }
+        let preset = text.data(using: .utf8).flatMap {
+            try? JSONDecoder().decode(CommuteRoutePreset.self, from: $0)
+        }
+        if direction == .toWork {
+            presetDecodeCache.workJSON = text
+            presetDecodeCache.workPreset = preset
+        } else {
+            presetDecodeCache.homeJSON = text
+            presetDecodeCache.homePreset = preset
+        }
+        return preset
+    }
+
+    private func saveCommutePreset(_ preset: CommuteRoutePreset, for direction: CommuteDirection) {
+        guard let data = try? JSONEncoder().encode(preset),
+              let text = String(data: data, encoding: .utf8) else { return }
+        if direction == .toWork { commutePresetJSON = text } else { commutePresetHomeJSON = text }
+    }
+
+    private func clearCommutePreset(for direction: CommuteDirection) {
+        if direction == .toWork { commutePresetJSON = "" } else { commutePresetHomeJSON = "" }
+    }
+
+    /// 최하단에 고정 표시하는 경로 요약.
+    private var routeSummaryText: String? {
+        guard let finalStop else { return nil }
+        if waypoints.isEmpty {
+            return "목적지: \(finalStop.place.name)"
+        }
+        var parts = waypoints.enumerated().map { index, stop in
+            waypoints.count == 1
+                ? "경유지: \(stop.place.name)"
+                : "경유지 \(index + 1): \(stop.place.name)"
+        }
+        parts.append("목적지: \(finalStop.place.name)")
+        return parts.joined(separator: " → ")
+    }
+
+    private var hasSearchKey: Bool {
+        !model.kakaoKey.isEmpty
+    }
+
+    private var searchEnabled: Bool {
+        !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && hasSearchKey && !searching
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 16) {
+                        DriveScreenHeader(title: "목적지", subtitle: "검색해서 차량으로 바로 전송해요")
+                            .id(Self.destinationTopID)
+                        if model.hasActiveRoute {
+                            activeRouteCard
+                        }
+                        searchCard
+                            .id("search")
+                        homeCompanyRow
+                        selectedStopBlock
+                        waypointCards
+                        searchResultsSection
+                        sendSection
+                        recentSection
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 30)
+                    .animation(.easeInOut(duration: 0.22), value: waypoints.count)
+                    .animation(.easeInOut(duration: 0.22), value: finalStop?.id)
+                }
+                // 핸들을 끌어 경유지 순서를 바꾸는 동안에는 스크롤이 같이 움직이지 않게 막는다(0.7.144).
+                .scrollDisabled(draggingWaypointID != nil)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: scrollRequest) { target in
+                    guard let target else { return }
+                    // 맨 위 앵커는 화면 맨 위에 붙이고, 검색 결과·경유지 카드는 가운데로 스크롤한다.
+                    let anchor: UnitPoint = target == Self.destinationTopID ? .top : .center
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        withAnimation(.easeInOut(duration: 0.3)) {
+                            proxy.scrollTo(target, anchor: anchor)
+                        }
+                        scrollRequest = nil
+                    }
+                }
+            }
+            .background(DriveTheme.background.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom) { routeSummaryBar }
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(item: $commuteDirection) { direction in
+                CommuteRouteSheet(
+                    direction: direction,
+                    preset: commutePreset(for: direction),
+                    onSave: { preset in saveCommutePreset(preset, for: direction) },
+                    onDelete: { clearCommutePreset(for: direction) },
+                    onLoad: { preset in loadCommutePreset(preset, direction: direction, send: false) },
+                    onSend: { preset in loadCommutePreset(preset, direction: direction, send: true) }
+                )
+                .environmentObject(model)
+                .presentationDetents([.large])
+            }
+            .sheet(item: $pendingRoutePlan) { pending in
+                RouteCompareSheet(pending: pending,
+                                  nativeAppKey: model.kakaoNativeKey,
+                                  vehicleConnected: vehicleConnected,
+                                  isSendingDestination: model.isSendingDestination,
+                                  onSend: { option in
+                    pendingRoutePlan = nil
+                    model.sendRoute(waypoints: option.mergedWaypoints, final: pending.finalStop,
+                                    autoSwitch: true,
+                                    autoSwitchKm: option.switchKm,
+                                    autoSwitchKmPerStop: option.perStopSwitchKm,
+                                    priority: option.id)
+                },
+                                  onSendWithoutAuto: {
+                    pendingRoutePlan = nil
+                    model.sendRoute(waypoints: pending.manualWaypoints, final: pending.finalStop,
+                                    autoSwitch: autoSwitch,
+                                    autoSwitchKm: autoSwitchKm)
+                },
+                                  onCancel: {
+                    pendingRoutePlan = nil
+                })
+                .presentationDetents([.large])
+            }
+            .onAppear {
+                model.startLocationForDestination()
+                // 목적지 하나로 주행 중이면 지금 가는 곳을 최종 목적지로 채워 둔다.
+                // 경유지만 검색해 추가하고 "경유지부터 전송"을 누르면,
+                // 경유지에서 설정한 거리 전에 최종 목적지로 자동 전환된다.
+                if !didPrefillFinalStop, finalStop == nil,
+                   let current = model.currentFinalStopForWaypoint() {
+                    finalStop = current
+                    didPrefillFinalStop = true
+                }
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .overlay(alignment: .top) {
+            routeToastBanner
+        }
+        .animation(.easeInOut(duration: 0.2), value: routeToast)
+    }
+
+    // MARK: - 진행 중 경로
+
+    private var activeRouteCard: some View {
+        DriveCard(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(DriveTheme.blue)
+                Text("진행 중 경로")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(DriveTheme.textPrimary)
+            }
+            Text(model.activeRouteText)
+                .font(.system(size: 12))
+                .foregroundStyle(DriveTheme.textSecondary)
+            DrivePrimaryButton(title: model.activeRouteIsBatch ? "다음 목적지로 전환" : "다음 목적지 전송",
+                               tint: DriveTheme.blue,
+                               enabled: !model.isSendingDestination) {
+                model.sendNextStop()
+            }
+            DriveTextButton(title: "경로 취소", tint: DriveTheme.red) {
+                model.cancelRoute()
+            }
+        }
+    }
+
+    // MARK: - 검색
+
+    private var searchCard: some View {
+        DriveCard(spacing: 10) {
+            if addingWaypoint {
+                HStack(spacing: 8) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("경유지 추가 중 — 검색해서 경유지를 선택하세요")
+                        .font(.system(size: 13, weight: .bold))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DriveTheme.blue)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                    TextField(addingWaypoint ? "경유지 검색" : "장소·주소 검색", text: $keyword)
+                        .focused($searchFocused)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 15))
+                        .foregroundStyle(DriveTheme.textPrimary)
+                        .tint(DriveTheme.blue)
+                        .submitLabel(.search)
+                        .onSubmit { runSearch() }
+                    if !keyword.isEmpty {
+                        Button {
+                            keyword = ""
+                            results = []
+                            showSearchResults = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(DriveTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 48)
+                .background(DriveTheme.field)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                Button {
+                    runSearch()
+                } label: {
+                    Text(searching ? "검색 중" : "검색")
+                        .font(.system(size: 14, weight: .bold))
+                        .lineLimit(1)
+                        .foregroundStyle(searchEnabled ? Color.white : DriveTheme.textTertiary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 48)
+                        .background(searchEnabled ? DriveTheme.blue : DriveTheme.cardRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!searchEnabled)
+            }
+            if !hasSearchKey {
+                Text("설정에서 카카오 REST 키를 먼저 넣어 주세요")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+            }
+            if waypoints.count < 5 {
+                Button {
+                    toggleAddingWaypoint()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: addingWaypoint ? "xmark.circle.fill" : "plus.circle.fill")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(addingWaypoint ? "경유지 추가 취소" : "경유지 추가 (최대 5개)")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    // 기본 상태는 "목적지 전송" 버튼과 같은 파란색 배경 + 흰색 글씨(0.7.115).
+                    // 경유지 추가 중(취소)에는 카드 배경에 테두리로 구분한다.
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .background(addingWaypoint ? DriveTheme.cardRaised : DriveTheme.blue)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(addingWaypoint ? DriveTheme.stroke : Color.clear, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func runSearch() {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, hasSearchKey, !searching else { return }
+        searchFocused = false
+        searching = true
+        Task {
+            let found = await model.searchPlaces(keyword: trimmed)
+            results = found
+            searching = false
+            showSearchResults = !found.isEmpty
+            if !found.isEmpty {
+                scrollRequest = "results"
+            }
+        }
+    }
+
+    // MARK: - 집/회사
+
+    private var homeCompanyRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                homeCompanyCard(title: "집", icon: .home, kind: .home, enabled: model.homePlace != nil)
+                homeCompanyCard(title: "회사", icon: .company, kind: .company,
+                                enabled: model.companyPlace != nil)
+            }
+            // 버튼 우상단 초록 점의 의미를 알려 주는 한 줄 범례.
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(DriveTheme.green)
+                    .frame(width: 6, height: 6)
+                Text("즐겨찾기 경로 저장됨")
+                    .font(.system(size: 11))
+                    .foregroundStyle(DriveTheme.textSecondary)
+            }
+            .padding(.leading, 4)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("초록 점: 즐겨찾기 경로 저장됨")
+        }
+    }
+
+    /// 아이콘 + 집/회사 이름 + 더블탭 힌트를 한 카드에 놓는다.
+    /// 해당 출퇴근 프리셋이 저장돼 있으면 우상단에 작은 색 점(집 초록 · 회사 파랑)을 보여 준다.
+    /// 미설정이면 비활성·투명도 유지, 접근성 라벨은 "집"/"회사".
+    private func homeCompanyCard(title: String, icon: DestinationIcon,
+                                 kind: StopKind, enabled: Bool) -> some View {
+        let selected = finalStop?.kind == kind
+        let direction: CommuteDirection = kind == .company ? .toWork : .toHome
+        let hasPreset = commutePreset(for: direction) != nil
+        // 집·회사 모두 같은 초록 점으로 통일한다(즐겨찾기 경로가 저장돼 있음).
+        let dotColor = DriveTheme.green
+        let hint = direction == .toWork ? "더블탭 · 출근 경로" : "더블탭 · 퇴근 경로"
+        let card = HStack(spacing: 10) {
+            DestinationIconView(icon: icon, size: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(DriveTheme.textPrimary)
+                Text(hint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+        // 선택된 집/회사는 눌린 상태임을 알 수 있게 파란 배경·테두리로 표시한다(0.7.115).
+        .background(selected ? DriveTheme.blue.opacity(0.22) : DriveTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(alignment: .topTrailing) {
+            if hasPreset {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+                    .padding(10)
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(selected ? DriveTheme.blue : Color.clear, lineWidth: 2)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opacity(enabled ? 1 : 0.45)
+        .accessibilityLabel(title)
+        // 집·회사 모두: 한 번 누르면 선택, 0.22초 안에 빠르게 두 번 누르면 해당 방향 경로 시트
+        // (회사=출근 0.7.137, 집=퇴근 0.7.150).
+        // SwiftUI 기본 onTapGesture(count: 2)는 판정 대기(약 0.35초)가 길어 원탭이 굼뜨므로
+        // 탭 시각과 DispatchWorkItem으로 0.22초 창을 직접 판정한다.
+        return AnyView(card
+            .onTapGesture { handleHomeCompanyTap(kind: kind, enabled: enabled) }
+            .accessibilityHint(direction.doubleTapHint))
+    }
+
+    /// 집·회사 버튼 탭 처리: 같은 버튼에 0.22초 안에 두 번째 탭이 오면 예약된 원탭(선택)을 취소하고
+    /// 바로 해당 방향 경로 시트를 연다(0.7.137 / 0.7.150). 버튼별로 상태를 따로 둬서
+    /// 회사 → 집처럼 다른 버튼을 빠르게 눌러도 시트가 잘못 열리지 않는다.
+    private func handleHomeCompanyTap(kind: StopKind, enabled: Bool) {
+        guard enabled else { return }
+        let now = Date()
+        if let last = lastTapAt[kind], now.timeIntervalSince(last) <= 0.22 {
+            lastTapAt[kind] = nil
+            pendingTap[kind]?.cancel()
+            pendingTap[kind] = nil
+            commuteDirection = kind == .company ? .toWork : .toHome
+            return
+        }
+        lastTapAt[kind] = now
+        pendingTap[kind]?.cancel()
+        let work = DispatchWorkItem {
+            // 더블 탭으로 이미 처리됐으면 예약된 원탭은 실행하지 않는다.
+            guard lastTapAt[kind] != nil else { return }
+            pendingTap[kind] = nil
+            lastTapAt[kind] = nil
+            selectHomeCompany(kind: kind)
+        }
+        pendingTap[kind] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+
+    /// 출근/퇴근 프리셋을 목적지 화면에 불러오고, send면 바로 전송한다.
+    /// 최종 목적지는 방향에 따라 회사/집, 자동 전환 켜짐, 전환 거리는 프리셋에 저장된 1~5km 값(0.7.154).
+    private func loadCommutePreset(_ preset: CommuteRoutePreset, direction: CommuteDirection, send: Bool) {
+        let place = direction == .toWork ? model.companyPlace : model.homePlace
+        guard let place else { return }
+        let final = StopDraft(place: place, kind: direction.kind)
+        let km = CommuteRoutePreset.clampAutoSwitchKm(preset.autoSwitchKm)
+        withAnimation(.easeInOut(duration: 0.25)) {
+            finalStop = final
+            waypoints = preset.waypoints
+            autoSwitch = true
+            autoSwitchKm = km
+            addingWaypoint = false
+            showSearchResults = false
+        }
+        searchFocused = false
+        if send {
+            model.sendRoute(waypoints: preset.waypoints, final: final,
+                            autoSwitch: true,
+                            autoSwitchKm: km)
+        }
+    }
+
+    // MARK: - 선택한 목적지
+
+    @ViewBuilder
+    private var selectedStopBlock: some View {
+        if let stop = finalStop {
+            destinationSummary(stop)
+        }
+    }
+
+    private func destinationSummary(_ stop: StopDraft) -> some View {
+        DriveCard(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: kindIcon(stop.kind))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(DriveTheme.blue)
+                Text(kindTitle(stop.kind))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                Spacer(minLength: 8)
+                Button("해제") {
+                    didPrefillFinalStop = true
+                    withAnimation(.easeInOut(duration: 0.2)) { finalStop = nil }
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(DriveTheme.textTertiary)
+                .buttonStyle(.plain)
+            }
+            Text(stop.place.name)
+                .font(.system(size: 20, weight: .heavy))
+                .foregroundStyle(DriveTheme.textPrimary)
+                .lineLimit(2)
+            Text(stop.place.subtitle)
+                .font(.system(size: 13))
+                .foregroundStyle(DriveTheme.textSecondary)
+                .lineLimit(2)
+        }
+    }
+
+    private func kindIcon(_ kind: StopKind) -> String {
+        switch kind {
+        case .home: return "house.fill"
+        case .company: return "building.2.fill"
+        case .place: return "mappin"
+        }
+    }
+
+    private func kindTitle(_ kind: StopKind) -> String {
+        switch kind {
+        case .home: return "집"
+        case .company: return "회사"
+        case .place: return "목적지"
+        }
+    }
+
+    // MARK: - 경유지
+
+    @ViewBuilder
+    private var waypointCards: some View {
+        // 0.7.144: '위로' 버튼 대신 오른쪽 드래그 핸들(≡)을 끌어 경유지 순서를 자유롭게 바꾼다.
+        // 끄는 동안에는 카드를 손가락에 띄워 따라오게 하고(offset), 놓을 때 화면 좌표로
+        // 새 순서를 계산해 waypoints 배열을 바꾼다. 배열 순서와 '경유지 1·2…' 번호가 바로 반영된다.
+        VStack(spacing: 16) {
+            ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, stop in
+                waypointCard(stop, index: index)
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: WaypointCardFrameKey.self,
+                                value: [stop.id: proxy.frame(in: .named(Self.waypointDragSpace))])
+                        }
+                    )
+                    .offset(y: draggingWaypointID == stop.id ? draggingWaypointTranslation : 0)
+                    .scaleEffect(draggingWaypointID == stop.id ? 1.02 : 1)
+                    .shadow(color: Color.black.opacity(draggingWaypointID == stop.id ? 0.45 : 0),
+                            radius: draggingWaypointID == stop.id ? 14 : 0, y: 8)
+                    .zIndex(draggingWaypointID == stop.id ? 2 : 0)
+                    .opacity(draggingWaypointID == stop.id ? 0.96 : 1)
+                    .animation(.easeInOut(duration: 0.16), value: draggingWaypointID)
+                    .id("waypoint-\(stop.id.uuidString)")
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .coordinateSpace(name: Self.waypointDragSpace)
+        .onPreferenceChange(WaypointCardFrameKey.self) { frames in
+            waypointFrames = frames
+        }
+    }
+
+    private func waypointCard(_ stop: StopDraft, index: Int) -> some View {
+        DriveCard(spacing: 8) {
+            HStack(spacing: 8) {
+                Text("경유지 \(index + 1)")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(DriveTheme.green)
+                Spacer(minLength: 8)
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(draggingWaypointID == stop.id ? DriveTheme.blue : DriveTheme.textSecondary)
+                    .frame(width: 40, height: 32)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(waypointDragGesture(for: stop))
+                    .accessibilityLabel("경유지 \(index + 1) 순서 바꾸기")
+                    .accessibilityHint("끌어서 경유지 순서를 바꿉니다")
+                Button("삭제") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        waypoints.removeAll { $0.id == stop.id }
+                    }
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(DriveTheme.red)
+                .buttonStyle(.plain)
+            }
+            Text(stop.place.name)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(DriveTheme.textPrimary)
+                .lineLimit(2)
+            Text(stop.place.subtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(DriveTheme.textSecondary)
+                .lineLimit(2)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.radius, style: .continuous)
+                .stroke(DriveTheme.blue, lineWidth: highlightedWaypointID == stop.id ? 2 : 0)
+        )
+    }
+
+        /// 드래그 핸들의 순서 변경 제스처. 카드 높이가 달라도
+    /// 각 카드 중심(midY)과 손가락 위치를 비교해 놓을 위치를 정한다.
+    private func waypointDragGesture(for stop: StopDraft) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .named(Self.waypointDragSpace))
+            .onChanged { value in
+                if draggingWaypointID != stop.id {
+                    guard draggingWaypointID == nil else { return }
+                    draggingWaypointID = stop.id
+                    dragStartFrames = waypointFrames
+                    draggingWaypointTranslation = 0
+                }
+                draggingWaypointTranslation = value.translation.height
+            }
+            .onEnded { value in
+                guard draggingWaypointID == stop.id else { return }
+                let frames = dragStartFrames
+                let targetY = value.location.y
+                let fromIndex = waypoints.firstIndex(where: { $0.id == stop.id }) ?? 0
+                let targetIndex = waypoints.reduce(0) { count, other in
+                    guard other.id != stop.id, let frame = frames[other.id] else { return count }
+                    return count + (frame.midY < targetY ? 1 : 0)
+                }
+                let clampedTarget = min(max(targetIndex, 0), max(waypoints.count - 1, 0))
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if clampedTarget != fromIndex, fromIndex < waypoints.count {
+                        let moved = waypoints.remove(at: fromIndex)
+                        waypoints.insert(moved, at: clampedTarget)
+                    }
+                    draggingWaypointID = nil
+                    draggingWaypointTranslation = 0
+                }
+            }
+    }
+
+    // MARK: - 검색 결과
+
+    /// 검색 결과 한 행 높이 56 + 구분선 1. 최대 5행까지만 보인다.
+    private var searchResultsListHeight: CGFloat {
+        let visible = min(results.count, 5)
+        return CGFloat(visible * 56 + max(visible - 1, 0))
+    }
+
+    @ViewBuilder
+    private var searchResultsSection: some View {
+        if showSearchResults && !results.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("검색 결과 \(results.count)")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                    Spacer(minLength: 8)
+                    Button("접기") {
+                        withAnimation(.easeInOut(duration: 0.2)) { showSearchResults = false }
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .buttonStyle(.plain)
+                }
+                // 결과는 5개만 보이고 나머지는 목록 안에서 스크롤한다.
+                // 새 검색이면 목록을 새로 만들어 스크롤이 맨 위에서 시작한다.
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(results.enumerated()), id: \.element.id) { index, place in
+                            Button {
+                                select(place)
+                            } label: {
+                                searchResultRow(place)
+                            }
+                            .buttonStyle(.plain)
+                            if index < results.count - 1 {
+                                Rectangle()
+                                    .fill(DriveTheme.stroke)
+                                    .frame(height: 1)
+                                    .padding(.leading, 60)
+                            }
+                        }
+                    }
+                }
+                .id(results.map(\.id).joined(separator: "\n"))
+                .frame(height: searchResultsListHeight)
+                .background(DriveTheme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .id("results")
+        }
+    }
+
+    private func searchResultRow(_ place: DestinationPlace) -> some View {
+        let selected = finalStop?.place.id == place.id
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? DriveTheme.blue : DriveTheme.cardRaised)
+                Image(systemName: "mappin")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(selected ? Color.white : DriveTheme.blue)
+            }
+            .frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(place.name)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Text(place.subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.6))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            if let distance = model.distanceText(to: place) {
+                Text(distance)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.85))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: 56, maxHeight: 56, alignment: .leading)
+        .background(selected ? DriveTheme.blue.opacity(0.22) : Color.clear)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - 전송
+
+    private var sendSection: some View {
+        VStack(spacing: 10) {
+            if showsRouteOptions {
+                routeOptionsCard
+            }
+            DrivePrimaryButton(title: sendButtonTitle,
+                               tint: DriveTheme.blue,
+                               enabled: sendButtonEnabled,
+                               showsProgress: showsRoutePlanningProgress,
+                               dimmed: sendButtonDimmed) {
+                guard let finalStop else { return }
+                sendWithOptionalAutoRoute(finalStop: finalStop)
+            }
+            if autoRouteWaypoints && finalStop != nil {
+                Text("잠시 후 지도 팝업에서 확인 후 전송해요")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            if !model.destinationStatus.isEmpty {
+                Text(model.destinationStatus)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    /// 경로 옵션 카드를 보여 줄지. 목적지·경유지가 있거나 추천경로 자동 등록이 켜져 있을 때.
+    private var showsRouteOptions: Bool {
+        finalStop != nil || !waypoints.isEmpty || autoRouteWaypoints
+    }
+
+    /// 접힌 경로 옵션 한 줄 요약. 사용자가 정한 문구 그대로.
+    private var routeOptionsSummary: String {
+        let onOff = autoRouteWaypoints ? "카카오 추천경로 ON" : "카카오 추천경로 OFF"
+        guard autoSwitch else { return "\(onOff) · 자동 전환 OFF" }
+        return "\(onOff) · 전환 \(Int(clampedAutoSwitchKm))km / 고속 \(Int(clampedHighwayAutoSwitchKm))km"
+    }
+
+    /// 평소에는 한 줄로 접어 두고, 누르면 추천경로·자동 전환 토글과 전환 거리 슬라이더를 펼친다.
+    private var routeOptionsCard: some View {
+        DriveCard(spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { routeOptionsExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("경로 옵션")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(DriveTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(routeOptionsSummary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                        .rotationEffect(.degrees(routeOptionsExpanded ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("경로 옵션, \(routeOptionsSummary)")
+
+            if routeOptionsExpanded {
+                DriveHairline()
+                DriveToggleRow(title: "카카오 추천경로로 경유지 자동 등록",
+                               subtitle: "테슬라가 알아서 잡은 길 말고, 카카오내비가 추천한 길로 가게 만드는 기능입니다.",
+                               isOn: $autoRouteWaypoints)
+                Text("경유지를 넣었을 때 도착 시간이 원래 추천경로보다 3분 또는 5% 이상 늦어지면, 그 지점은 버리고 다른 위치로 다시 시도합니다. 추천경로가 좋은지 판단하는 게 아닙니다. 경유지가 반대편 차선이나 옆길에 잘못 찍혀 차가 돌아가는 걸 막기 위한 확인입니다.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                DriveHairline()
+                DriveToggleRow(title: "경유지 자동 전환",
+                               subtitle: autoSwitch
+                                   ? "경유지에 가까워지면 다음 목적지를 자동으로 전송해요"
+                                   : "끄면 경유지와 최종 목적지를 한 번에 보내고, 도착하면 다음 목적지 안내로 자동 전환해요",
+                               isOn: $autoSwitch)
+                if autoSwitch {
+                    DriveHairline()
+                    autoSwitchDistanceSlider
+                    DriveHairline()
+                    highwaySwitchDistanceSection
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: autoSwitch)
+    }
+
+    /// 전송 버튼 라벨. 추천경로 자동 등록이 켜져 있으면 "경로 확인", 계산·검증 중에는 "경로 확인 중…".
+    /// 꺼져 있으면 기존처럼 목적지·경유지 구성에 맞는 문구를 쓴다.
+    private var sendButtonTitle: String {
+        if autoRouteWaypoints && finalStop != nil {
+            return planningAutoRoute ? "경로 확인 중…" : "경로 확인"
+        }
+        return waypoints.isEmpty ? "목적지 전송"
+            : (autoSwitch ? "경유지부터 전송" : "경유지·목적지 한 번에 전송")
+    }
+
+    private var showsRoutePlanningProgress: Bool {
+        autoRouteWaypoints && finalStop != nil && planningAutoRoute
+    }
+
+    /// 차량 BLE 연결 상태. 끊겨 있어도 `경로 확인`(추천경로 ON)은 지도 팝업만 띄우므로 누를 수 있고,
+    /// 실제 전송 버튼은 흐리게 보이되 탭하면 "차량이 연결되어 있지 않아요" 안내를 띄운다(0.7.179).
+    private var vehicleConnected: Bool { model.service.status == .connected }
+
+    private static let vehicleNotConnectedMessage = "차량이 연결되어 있지 않아요"
+
+    /// 메인 전송 버튼 활성 여부.
+    /// - 추천경로 ON(`경로 확인`): 계산 중만 막고, 차량 연결·전송 중 표시(isSendingDestination)와
+    ///   무관하게 지도 팝업을 연다(0.7.179 — 전송 표시가 남아 버튼이 잠기던 문제 수정).
+    /// - 추천경로 OFF(바로 전송): 실제 전송 중일 때만 막는다. 차량 미연결이면 흐리게 표시하되 탭은 받는다.
+    private var sendButtonEnabled: Bool {
+        guard finalStop != nil else { return false }
+        if autoRouteWaypoints { return !planningAutoRoute }
+        return !model.isSendingDestination
+    }
+
+    /// 차량이 연결되지 않았을 때 추천경로 OFF 전송 버튼을 흐리게 표시한다(탭은 받아 안내).
+    private var sendButtonDimmed: Bool {
+        !autoRouteWaypoints && !vehicleConnected
+    }
+
+    /// 전송 버튼 동작(0.7.157, 0.7.161). 추천경로 자동 등록이 켜져 있으면 카카오 추천경로를 받아
+    /// 중간 경유지를 끼워 넣어 추천경로 확인 팝업을 띄운다. 건너뛰는 경우에는 원래 경로 그대로
+    /// 보내고, 왜 건너뛰었는지 한 줄 토스트로 알려 준다.
+    private func sendWithOptionalAutoRoute(finalStop: StopDraft) {
+        let manualWaypoints = waypoints
+        guard autoRouteWaypoints else {
+            guard vehicleConnected else { showRouteToast(Self.vehicleNotConnectedMessage); return }
+            model.sendRoute(waypoints: manualWaypoints, final: finalStop,
+                            autoSwitch: autoSwitch,
+                            autoSwitchKm: autoSwitchKm)
+            return
+        }
+        guard !model.kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard vehicleConnected else { showRouteToast(Self.vehicleNotConnectedMessage); return }
+            model.sendRoute(waypoints: manualWaypoints, final: finalStop,
+                            autoSwitch: autoSwitch,
+                            autoSwitchKm: autoSwitchKm)
+            model.appendLog("진단: 추천경로 건너뜀 · REST API 키 없음 · 자동 경유지 없이 전송")
+            showRouteToast("카카오 키가 없어 자동 경유지 없이 보냈어요")
+            return
+        }
+        guard let origin = model.lastPhoneLocation else {
+            guard vehicleConnected else { showRouteToast(Self.vehicleNotConnectedMessage); return }
+            model.sendRoute(waypoints: manualWaypoints, final: finalStop,
+                            autoSwitch: autoSwitch,
+                            autoSwitchKm: autoSwitchKm)
+            model.appendLog("진단: 추천경로 건너뜀 · 현재 위치 없음 · 자동 경유지 없이 전송")
+            showRouteToast("현재 위치가 없어 자동 경유지 없이 보냈어요")
+            return
+        }
+        // 무료 도로(FREE)는 전체 6곳까지라 수동 경유지 5곳까지는 자동 경유지 자리가 남는다(0.7.188).
+        // 수동 경유지가 6곳이면 자동 경유지 자리가 없으므로 API 호출 전에 알리고 보낸다.
+        guard manualWaypoints.count < 6 else {
+            guard vehicleConnected else { showRouteToast(Self.vehicleNotConnectedMessage); return }
+            model.sendRoute(waypoints: manualWaypoints, final: finalStop,
+                            autoSwitch: autoSwitch,
+                            autoSwitchKm: autoSwitchKm)
+            model.appendLog("진단: 추천경로 건너뜀 · 수동 경유지 6개 · 자동 경유지 없이 전송")
+            showRouteToast("수동 경유지가 6개라 자동 경유지를 추가하지 못했어요")
+            return
+        }
+        planningAutoRoute = true
+        // 카카오 길찾기 응답 파싱·거리 계산은 메인 스레드를 막지 않도록 백그라운드에서 돌린다.
+        let routeApiKey = model.kakaoKey
+        let generalSwitchKm = clampedAutoSwitchKm
+        let highwaySwitchKm = clampedHighwayAutoSwitchKm
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) {
+                await KakaoRecommendedRoutePlanner.plan(
+                    originLat: origin.coordinate.latitude, originLon: origin.coordinate.longitude,
+                    manualWaypoints: manualWaypoints, final: finalStop, apiKey: routeApiKey,
+                    autoSwitchKm: generalSwitchKm,
+                    highwayAutoSwitchKm: highwaySwitchKm)
+            }.value
+            planningAutoRoute = false
+            model.appendLog("진단: 추천경로 \(result.diagnostic)")
+            switch result {
+            case .failed(let reason, _):
+                // 실패해도 차로 자동 전송하지 않는다. 이유만 짧게 알려 주고 다시 시도하게 둔다.
+                showRouteToast("추천경로 확인 실패: \(reason)")
+            case .planned(let plan):
+                guard !plan.options.isEmpty else {
+                    showRouteToast("추천경로 확인 실패: 경로 후보 없음")
+                    return
+                }
+                // 바로 보내지 않고 추천경로를 지도 확인 팝업으로 보여 준다.
+                // 팝업에서 '추천 (큰길 우선)'과 '최단 시간' 두 후보를 비교·선택해 전송한다.
+                pendingRoutePlan = PendingRoutePlan(options: plan.options,
+                                                    defaultOptionID: plan.defaultOptionID,
+                                                    manualWaypoints: manualWaypoints,
+                                                    finalStop: finalStop,
+                                                    identicalNotice: plan.identicalNotice)
+            }
+        }
+    }
+
+    /// 추천경로 자동 등록을 건너뛴 이유를 화면 위쪽 한 줄 토스트로 3초 동안 보여 준다(0.7.161).
+    private func showRouteToast(_ text: String) {
+        routeToastSeq += 1
+        let seq = routeToastSeq
+        withAnimation(.easeInOut(duration: 0.18)) { routeToast = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            guard routeToastSeq == seq else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { routeToast = nil }
+        }
+    }
+
+    @ViewBuilder
+    private var routeToastBanner: some View {
+        if let routeToast {
+            Text(routeToast)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(DriveTheme.textPrimary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .background(DriveTheme.cardRaised)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(DriveTheme.stroke, lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.35), radius: 10, y: 4)
+                .padding(.horizontal, 18)
+                // '목적지' 큰 제목·설명(약 66pt)을 가리지 않도록 그 아래로 내린다.
+                .padding(.top, 70)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    /// 경유지 자동 전환 거리 슬라이더(2~10km, 1km 간격).
+    private var autoSwitchDistanceSlider: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Text("자동 전환 거리")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                Spacer(minLength: 8)
+                Text("\(Int(clampedAutoSwitchKm)) km 전 자동 전환")
+                    .font(.system(size: 14, weight: .heavy))
+                    .foregroundStyle(DriveTheme.blue)
+            }
+            Slider(value: Binding(
+                get: { clampedAutoSwitchKm },
+                set: { autoSwitchKm = min(max($0.rounded(), 2), 10) }
+            ), in: 2...10, step: 1)
+            .tint(DriveTheme.blue)
+            HStack {
+                Text("2 km")
+                Spacer(minLength: 0)
+                Text("10 km")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(DriveTheme.textTertiary)
+        }
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var clampedAutoSwitchKm: Double {
+        min(max(autoSwitchKm.rounded(), 2), 10)
+    }
+
+    /// 고속도로(고속화도로) 경유지 자동 전환 거리 설정(0.7.162). 기본은 접혀 있고, 펼치면 2~10km 슬라이더로 조정한다.
+    private var highwaySwitchDistanceSection: some View {
+        VStack(spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    highwaySwitchSettingsExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("고속도로(고속화도로) 경유지 자동 전환 거리")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DriveTheme.textPrimary)
+                        Text("고속도로(고속화도로) 경유지는 기본 \(Int(clampedHighwayAutoSwitchKm)) km 전에 자동 전환해요")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DriveTheme.textSecondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 8)
+                    Text("\(Int(clampedHighwayAutoSwitchKm)) km")
+                        .font(.system(size: 14, weight: .heavy))
+                        .foregroundStyle(DriveTheme.blue)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                        .rotationEffect(.degrees(highwaySwitchSettingsExpanded ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("고속도로(고속화도로) 경유지 자동 전환 거리 설정")
+
+            if highwaySwitchSettingsExpanded {
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("고속도로(고속화도로) 경유지 자동 전환 거리")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DriveTheme.textSecondary)
+                        Spacer(minLength: 8)
+                        Text("\(Int(clampedHighwayAutoSwitchKm)) km 전 자동 전환")
+                            .font(.system(size: 14, weight: .heavy))
+                            .foregroundStyle(DriveTheme.blue)
+                    }
+                    Slider(value: Binding(
+                        get: { clampedHighwayAutoSwitchKm },
+                        set: { highwayWaypointAutoSwitchKm = min(max($0.rounded(), 2), 10) }
+                    ), in: 2...10, step: 1)
+                    .tint(DriveTheme.blue)
+                    HStack {
+                        Text("2 km")
+                        Spacer(minLength: 0)
+                        Text("10 km")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DriveTheme.textTertiary)
+                }
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var clampedHighwayAutoSwitchKm: Double {
+        min(max(highwayWaypointAutoSwitchKm.rounded(), 2), 10)
+    }
+
+    // MARK: - 최근 전송
+
+    private var recentSection: some View {
+        DriveCard(spacing: 10) {
+            HStack(spacing: 8) {
+                Text("최근 전송")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(DriveTheme.textPrimary)
+                Spacer(minLength: 8)
+                if model.recentSendRecords.count > 3 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { recentExpanded.toggle() }
+                    } label: {
+                        Text(recentExpanded ? "접기" : "더 보기 ›")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DriveTheme.blue)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(recentExpanded ? "최근 전송 접기" : "최근 전송 더 보기")
+                }
+            }
+            if model.recentSendRecords.isEmpty {
+                Text("아직 전송 기록이 없습니다")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+            } else {
+                let shown = recentExpanded ? model.recentSendRecords : Array(model.recentSendRecords.prefix(3))
+                // 평소에는 3개만 보여 주고, 더 보기를 펼치면 최근 5개 높이 안에서 스크롤한다.
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(shown) { record in
+                            HStack(alignment: .top, spacing: 8) {
+                                Button {
+                                    reuse(record)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 8) {
+                                            Text(record.placeName)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(DriveTheme.textPrimary)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                            Text(record.sentAt, format: .dateTime.month().day().hour().minute())
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(DriveTheme.textTertiary)
+                                        }
+                                        Text(recentDetail(record))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(DriveTheme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Button {
+                                    model.deleteSendRecord(id: record.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DriveTheme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .frame(height: 44)
+                            DriveHairline()
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(shown.count, 5)) * 45)
+                .scrollIndicators(.visible)
+                .scrollDisabled(!recentExpanded)
+            }
+        }
+    }
+
+    private func recentDetail(_ record: SendRecord) -> String {
+        var parts: [String] = []
+        if record.isWaypoint { parts.append("경유지 \(record.stopIndex + 1)/\(record.stopCount)") }
+        if !record.address.isEmpty { parts.append(record.address) }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - 하단 고정 경로 요약
+
+    @ViewBuilder
+    private var routeSummaryBar: some View {
+        if let routeSummaryText {
+            HStack(spacing: 8) {
+                // 최하단 목적지 요약 바는 "목적지 전송" 버튼(17pt)보다 20% 크게: 17 × 1.2 = 20.4 → 21pt(0.7.115).
+                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(DriveTheme.blue)
+                Text(routeSummaryText)
+                    .font(.system(size: 21, weight: .heavy))
+                    .foregroundStyle(DriveTheme.textPrimary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DriveTheme.cardRaised)
+            .overlay(alignment: .top) {
+                Rectangle().fill(DriveTheme.stroke).frame(height: 1)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    // MARK: - 선택 동작
+
+    private func toggleAddingWaypoint() {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            addingWaypoint.toggle()
+            if addingWaypoint {
+                keyword = ""
+                results = []
+                showSearchResults = false
+            }
+        }
+        if addingWaypoint {
+            scrollRequest = "search"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                searchFocused = true
+            }
+        } else {
+            searchFocused = false
+        }
+    }
+
+    private func select(_ place: DestinationPlace) {
+        let stop = StopDraft(place: place, kind: .place)
+        let wasAddingWaypoint = addingWaypoint
+        searchFocused = false
+        if let id = applyPlace(stop), wasAddingWaypoint {
+            // 검색 결과에서 넣은 경유지는 그 경유지 카드로 스크롤해 바로 보여 준다.
+            scrollRequest = "waypoint-\(id.uuidString)"
+            clearWaypointHighlight(id)
+        }
+    }
+
+    /// 장소를 경유지 추가 중이면 경유지로, 아니면 최종 목적지로 반영한다.
+    /// 경유지는 최대 5곳까지이고 같은 장소는 두 번 넣지 않는다(이미 있으면 그 카드를 강조).
+    /// - Returns: 경유지로 넣었거나 이미 있던 경유지의 id. 목적지로 넣었거나 자리가 없으면 nil.
+    @discardableResult
+    private func applyPlace(_ stop: StopDraft) -> UUID? {
+        if addingWaypoint {
+            if let existing = waypoints.first(where: { $0.place.id == stop.place.id }) {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    addingWaypoint = false
+                    showSearchResults = false
+                    highlightedWaypointID = existing.id
+                }
+                return existing.id
+            }
+            guard waypoints.count < 5 else { return nil }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                waypoints.append(stop)
+                addingWaypoint = false
+                showSearchResults = false
+                highlightedWaypointID = stop.id
+            }
+            return stop.id
+        }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            finalStop = stop
+            showSearchResults = false
+        }
+        return nil
+    }
+
+    /// 새로 넣은 경유지 강조(파란 테두리)를 잠시 뒤 끈다.
+    private func clearWaypointHighlight(_ id: UUID) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if highlightedWaypointID == id {
+                withAnimation { highlightedWaypointID = nil }
+            }
+        }
+    }
+
+    private func selectHomeCompany(kind: StopKind) {
+        let place = kind == .home ? model.homePlace : model.companyPlace
+        guard let place else { return }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            finalStop = StopDraft(place: place, kind: kind)
+            showSearchResults = false
+        }
+        searchFocused = false
+    }
+
+    /// 최근 전송에서 고른 장소를 다시 쓴다. 기본 상태에선 최종 목적지로, 경유지 추가 중이면
+    /// 경유지로 넣고, 누르는 즉시 화면 맨 위로 부드럽게 스크롤해 방금 고른 곳을 바로 확인할 수 있게 한다.
+    private func reuse(_ record: SendRecord) {
+        let stop = StopDraft(place: record.place, kind: record.kind)
+        searchFocused = false
+        if let id = applyPlace(stop) {
+            clearWaypointHighlight(id)
+        }
+        scrollRequest = Self.destinationTopID
+    }
+
+}
+
+/// 집/회사 설정 입력란. 주소만 넣고 버튼을 누르면 카카오 주소 검색으로 좌표를 채운다.
+struct PlaceFieldsView: View {
+    @EnvironmentObject var model: AppModel
+    let title: String
+    @Binding var name: String
+    @Binding var address: String
+    @Binding var latitude: String
+    @Binding var longitude: String
+    @State private var converting = false
+    @State private var message = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(DriveTheme.textPrimary)
+            TextField("\(title) 이름", text: $name)
+                .autocorrectionDisabled()
+                .driveField()
+            TextField("\(title) 주소", text: $address)
+                .autocorrectionDisabled()
+                .driveField()
+            HStack(spacing: 8) {
+                TextField("위도", text: $latitude)
+                    .keyboardType(.decimalPad)
+                    .driveField()
+                TextField("경도", text: $longitude)
+                    .keyboardType(.decimalPad)
+                    .driveField()
+            }
+            Button {
+                converting = true
+                message = ""
+                Task {
+                    if let place = await model.geocodeAddress(address) {
+                        latitude = String(format: "%.6f", place.latitude)
+                        longitude = String(format: "%.6f", place.longitude)
+                        if !place.address.isEmpty { address = place.address }
+                        message = "좌표를 채웠어요"
+                    } else {
+                        message = model.destinationStatus
+                    }
+                    converting = false
+                }
+            } label: {
+                Text(converting ? "좌표 찾는 중" : "주소로 좌표 찾기")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DriveTheme.blue)
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || model.kakaoKey.isEmpty || converting)
+            .opacity(address.trimmingCharacters(in: .whitespaces).isEmpty || model.kakaoKey.isEmpty || converting ? 0.5 : 1)
+            if model.kakaoKey.isEmpty {
+                Text("카카오 키를 넣으면 주소만으로 좌표를 찾을 수 있어요")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+            } else if !message.isEmpty {
+                Text(message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+            }
+        }
+    }
+}
+
+// MARK: - 출근/퇴근 경로 (회사·집 버튼 빠른 더블 탭, 0.7.137 / 0.7.150)
+
+/// 출근·퇴근 때 쓰는 경로를 사전 지정해 저장하고 불러오는 시트.
+/// 경유지 최대 두 곳(순서 변경 가능) + 최종 목적지(회사/집) + 1~5km 자동 전환 거리 슬라이더(0.7.154).
+struct CommuteRouteSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let direction: CommuteDirection
+    let preset: CommuteRoutePreset?
+    let onSave: (CommuteRoutePreset) -> Void
+    let onDelete: () -> Void
+    let onLoad: (CommuteRoutePreset) -> Void
+    let onSend: (CommuteRoutePreset) -> Void
+
+    private var destinationPlace: DestinationPlace? {
+        direction == .toWork ? model.companyPlace : model.homePlace
+    }
+
+    @State private var editing = false
+    @State private var keyword = ""
+    @State private var results: [DestinationPlace] = []
+    @State private var searching = false
+    /// 편집 중인 경유지(순서 포함, 최대 2곳) — 0.7.151.
+    @State private var waypoints: [StopDraft] = []
+    /// 경유지 자동 전환 거리(km) — 1~5km, 0.5km 간격(0.7.154).
+    @State private var autoSwitchKm: Double = CommuteRoutePreset.defaultAutoSwitchKm
+    /// 경유지가 이미 두 곳일 때 추가를 막고 보여 주는 안내(0.7.151).
+    @State private var showLimitHint = false
+    @State private var savedPreset: CommuteRoutePreset?
+    /// 경로 확인 미리보기(0.7.182). 저장 버튼 위 카카오 지도에 단순 경로를 그린다.
+    @State private var previewPolyline: [CLLocationCoordinate2D] = []
+    @State private var previewWaypointPoints: [CLLocationCoordinate2D] = []
+    @State private var previewSummary: String?
+    @State private var previewMessage: String?
+    @State private var previewLoading = false
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    DriveScreenHeader(title: direction.title,
+                                      subtitle: direction.subtitle)
+                    if let preset = savedPreset, !editing {
+                        savedCard(preset)
+                    } else {
+                        editCard
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 30)
+            }
+            .background(DriveTheme.background.ignoresSafeArea())
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("닫기") { dismiss() }
+                }
+            }
+            .onAppear {
+                savedPreset = preset
+                autoSwitchKm = preset?.autoSwitchKm ?? CommuteRoutePreset.defaultAutoSwitchKm
+                if preset == nil { editing = true }
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func savedCard(_ preset: CommuteRoutePreset) -> some View {
+        VStack(spacing: 10) {
+            DriveCard(spacing: 8) {
+                ForEach(Array(preset.waypoints.enumerated()), id: \.element.id) { index, stop in
+                    Text(preset.waypoints.count > 1 ? "경유지 \(index + 1)" : "경유지")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(DriveTheme.green)
+                    Text(stop.place.name)
+                        .font(.system(size: 20, weight: .heavy))
+                        .foregroundStyle(DriveTheme.textPrimary)
+                        .lineLimit(2)
+                    Text(stop.place.subtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                        .lineLimit(2)
+                    if index < preset.waypoints.count - 1 {
+                        DriveHairline()
+                    }
+                }
+                DriveHairline()
+                HStack(spacing: 8) {
+                    Image(systemName: direction.finalIcon)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(DriveTheme.blue)
+                    Text(direction.finalLabel)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(DriveTheme.textPrimary)
+                    Spacer(minLength: 8)
+                    Text("\(AppModel.kmText(preset.autoSwitchKm * 1000)) 전 자동 전환")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                }
+            }
+            DrivePrimaryButton(title: direction.sendButtonTitle,
+                               tint: DriveTheme.blue,
+                               enabled: destinationPlace != nil && !model.isSendingDestination) {
+                onSend(preset)
+                dismiss()
+            }
+            DrivePrimaryButton(title: "불러오기만",
+                               tint: DriveTheme.cardRaised,
+                               enabled: destinationPlace != nil) {
+                onLoad(preset)
+                dismiss()
+            }
+            HStack(spacing: 16) {
+                DriveTextButton(title: "경유지 수정", tint: DriveTheme.blue) {
+                    waypoints = preset.waypoints
+                    autoSwitchKm = CommuteRoutePreset.clampAutoSwitchKm(preset.autoSwitchKm)
+                    showLimitHint = false
+                    editing = true
+                }
+                DriveTextButton(title: "삭제", tint: DriveTheme.red) {
+                    savedPreset = nil
+                    onDelete()
+                    waypoints = []
+                    autoSwitchKm = CommuteRoutePreset.defaultAutoSwitchKm
+                    showLimitHint = false
+                    editing = true
+                }
+            }
+            if destinationPlace == nil {
+                Text(direction.missingAddressHint)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+            }
+        }
+    }
+
+    private var editCard: some View {
+        VStack(spacing: 10) {
+            DriveCard(spacing: 10) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(DriveTheme.textTertiary)
+                        TextField(direction.searchPlaceholder, text: $keyword)
+                            .focused($searchFocused)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 15))
+                            .foregroundStyle(DriveTheme.textPrimary)
+                            .tint(DriveTheme.blue)
+                            .submitLabel(.search)
+                            .onSubmit { runSearch() }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 48)
+                    .background(DriveTheme.field)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Button {
+                        runSearch()
+                    } label: {
+                        Text(searching ? "검색 중" : "검색")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 48)
+                            .background(DriveTheme.blue)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(keyword.trimmingCharacters(in: .whitespaces).isEmpty
+                              || model.kakaoKey.isEmpty || searching)
+                }
+                if model.kakaoKey.isEmpty {
+                    Text("설정에서 카카오 REST 키를 먼저 넣어 주세요")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                }
+                if waypoints.count >= CommuteRoutePreset.maxWaypoints {
+                    Text("경유지는 최대 두 곳까지 넣을 수 있어요. 다른 곳을 넣으려면 하나를 먼저 빼 주세요.")
+                        .font(.system(size: 12, weight: showLimitHint ? .bold : .regular))
+                        .foregroundStyle(showLimitHint ? DriveTheme.orange : DriveTheme.textTertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(results) { place in
+                    Button {
+                        addWaypoint(place)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(place.name)
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(DriveTheme.textPrimary)
+                                .lineLimit(1)
+                            Text(place.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(DriveTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    DriveHairline()
+                }
+            }
+            if !waypoints.isEmpty {
+                DriveCard(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("선택한 경유지")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(DriveTheme.green)
+                        Spacer(minLength: 8)
+                        Text("\(waypoints.count)/\(CommuteRoutePreset.maxWaypoints)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DriveTheme.textTertiary)
+                    }
+                    ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, stop in
+                        waypointRow(stop, index: index)
+                        if index < waypoints.count - 1 {
+                            DriveHairline()
+                        }
+                    }
+                }
+                autoSwitchDistanceCard
+                routePreviewCard
+                DrivePrimaryButton(title: direction.saveButtonTitle,
+                                   tint: DriveTheme.blue,
+                                   enabled: !waypoints.isEmpty) {
+                    let newPreset = CommuteRoutePreset(waypoints: waypoints,
+                                                       autoSwitchKm: clampedAutoSwitchKm)
+                    savedPreset = newPreset
+                    onSave(newPreset)
+                    showLimitHint = false
+                    editing = false
+                }
+            }
+            if savedPreset != nil {
+                DriveTextButton(title: "수정 취소", tint: DriveTheme.textSecondary) {
+                    editing = false
+                }
+            }
+        }
+    }
+
+    /// 저장 버튼 바로 위에 띄우는 단순 경로 확인 카드(0.7.182).
+    /// 출발지(집/회사, 없으면 현재 위치·첫 경유지)→경유지→목적지를 카카오 지도에
+    /// 파란 실선·출발 점·주황 핀·빨강 깃발로 보여 준다. 후보 비교·자동 경유지는 없다.
+    private var routePreviewCard: some View {
+        let final = destinationPlace
+        return DriveCard(spacing: 8) {
+            HStack(spacing: 8) {
+                Text("경로 확인")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                Spacer(minLength: 8)
+                if previewLoading {
+                    Text("경로 불러오는 중")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                } else if let previewSummary {
+                    Text(previewSummary)
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(DriveTheme.blue)
+                }
+            }
+            if final == nil {
+                Text(direction.missingAddressHint)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+            } else if let final, !previewPolyline.isEmpty, !model.kakaoNativeKey.isEmpty {
+                RouteCompareMapView(
+                    candidates: [RouteCandidateOverlay(id: "commute-preview",
+                                                       points: previewPolyline,
+                                                       autoWaypoints: previewWaypointPoints)],
+                    selectedID: "commute-preview",
+                    destination: CLLocationCoordinate2D(latitude: final.latitude,
+                                                        longitude: final.longitude),
+                    nativeAppKey: model.kakaoNativeKey,
+                    unavailableHint: "경로 요약은 위에 그대로 보여요")
+                    .frame(height: 190)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                HStack(spacing: 10) {
+                    previewLegend(color: .blue, text: "경로")
+                    previewLegend(color: .blue, text: "출발")
+                    previewLegend(color: .orange, text: "경유지")
+                    previewLegend(color: .red, text: "목적지")
+                    Spacer(minLength: 0)
+                }
+            } else if !previewPolyline.isEmpty {
+                Text("설정에 카카오 네이티브 앱 키를 입력하면 지도로 경로를 보여 줘요")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(previewMessage ?? "경로를 불러오는 중")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task(id: previewKey) { await loadRoutePreview() }
+    }
+
+    private func previewLegend(color: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(text)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(DriveTheme.textSecondary)
+        }
+    }
+
+    /// 미리보기 출발지. 출근이면 집, 퇴근이면 회사가 있고, 없으면 현재 위치,
+    /// 그것도 없으면 첫 경유지를 출발지로 쓴다.
+    private func previewOriginInfo(waypoints list: [StopDraft]) -> (place: DestinationPlace, remaining: [StopDraft])? {
+        let startPlace = direction == .toWork ? model.homePlace : model.companyPlace
+        if let startPlace { return (startPlace, list) }
+        if let location = model.lastPhoneLocation {
+            return (DestinationPlace(name: "현재 위치", roadAddress: "", lotAddress: "",
+                                     latitude: location.coordinate.latitude,
+                                     longitude: location.coordinate.longitude), list)
+        }
+        if let first = list.first { return (first.place, Array(list.dropFirst())) }
+        return nil
+    }
+
+    /// 경유지·목적지·출발지·키 상태가 바뀔 때만 다시 받는다.
+    private var previewKey: String {
+        let finalKey = destinationPlace.map { "\($0.latitude),\($0.longitude)" } ?? "nil"
+        let stopKeys = waypoints.map { "\($0.id.uuidString)@\($0.place.latitude),\($0.place.longitude)" }
+            .joined(separator: ";")
+        let originKey: String
+        if let origin = previewOriginInfo(waypoints: waypoints)?.place {
+            // 현재 위치는 좌표 대신 존재 여부만 써서 위치 콜백마다 재요청하지 않는다.
+            originKey = origin.name == "현재 위치" ? "현재" : "\(origin.latitude),\(origin.longitude)"
+        } else {
+            originKey = "none"
+        }
+        return "\(direction.rawValue)|\(finalKey)|\(stopKeys)|\(originKey)|\(model.kakaoKey.isEmpty ? "nokey" : "key")"
+    }
+
+    private func loadRoutePreview() async {
+        guard let final = destinationPlace else {
+            previewPolyline = []
+            previewWaypointPoints = []
+            previewSummary = nil
+            previewMessage = nil
+            previewLoading = false
+            return
+        }
+        guard !model.kakaoKey.isEmpty else {
+            previewPolyline = []
+            previewWaypointPoints = []
+            previewSummary = nil
+            previewMessage = "카카오 REST API 키를 넣으면 여기서 경로를 확인할 수 있어요"
+            previewLoading = false
+            return
+        }
+        guard let origin = previewOriginInfo(waypoints: waypoints) else {
+            previewPolyline = []
+            previewWaypointPoints = []
+            previewSummary = nil
+            previewMessage = "출발지를 확인할 수 없어 경로를 보여 주지 못했어요"
+            previewLoading = false
+            return
+        }
+        previewLoading = true
+        previewMessage = nil
+        let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
+            origin: origin.place,
+            waypoints: origin.remaining.map(\.place),
+            destination: final, apiKey: model.kakaoKey)
+        guard !Task.isCancelled else { return }
+        previewLoading = false
+        switch outcome {
+        case .success(let route):
+            previewPolyline = route.polyline
+            previewWaypointPoints = origin.remaining.map {
+                CLLocationCoordinate2D(latitude: $0.place.latitude, longitude: $0.place.longitude)
+            }
+            let km = route.distanceMeters / 1000
+            let minutes = Int((route.durationSeconds / 60).rounded())
+            previewSummary = String(format: "%.1f km · %d분", km, minutes)
+        case .failed(let reason):
+            previewPolyline = []
+            previewWaypointPoints = []
+            previewSummary = nil
+            previewMessage = "경로를 불러오지 못했어요 · \(reason)"
+        }
+    }
+
+    /// 경유지 자동 전환 거리 슬라이더(1~5km, 0.5km 간격). 목적지 화면의 슬라이더와 같은 스타일이다(0.7.154).
+    private var autoSwitchDistanceCard: some View {
+        DriveCard(spacing: 8) {
+            HStack(spacing: 8) {
+                Text("경유지 자동 전환 거리")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                Spacer(minLength: 8)
+                Text("\(AppModel.kmText(clampedAutoSwitchKm * 1000)) 전 자동 전환")
+                    .font(.system(size: 14, weight: .heavy))
+                    .foregroundStyle(DriveTheme.blue)
+            }
+            Slider(value: Binding(
+                get: { clampedAutoSwitchKm },
+                set: { autoSwitchKm = CommuteRoutePreset.clampAutoSwitchKm($0) }
+            ), in: CommuteRoutePreset.autoSwitchKmRange, step: 0.5)
+            .tint(DriveTheme.blue)
+            HStack {
+                Text("1 km")
+                Spacer(minLength: 0)
+                Text("5 km")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(DriveTheme.textTertiary)
+        }
+    }
+
+    private var clampedAutoSwitchKm: Double {
+        CommuteRoutePreset.clampAutoSwitchKm(autoSwitchKm)
+    }
+
+    /// 선택한 경유지 한 행: 번호·이름·주소와 위/아래 순서 변경(끝에서는 비활성)·빼기 버튼(0.7.151).
+    private func waypointRow(_ stop: StopDraft, index: Int) -> some View {
+        let isFirst = index == 0
+        let isLast = index == waypoints.count - 1
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("경유지 \(index + 1)")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(DriveTheme.green)
+                Text(stop.place.name)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(DriveTheme.textPrimary)
+                    .lineLimit(2)
+                Text(stop.place.subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 4) {
+                Button {
+                    moveWaypoint(at: index, by: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(DriveTheme.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(DriveTheme.cardRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isFirst)
+                .opacity(isFirst ? 0.3 : 1)
+                .accessibilityLabel("경유지 \(index + 1) 위로")
+                Button {
+                    moveWaypoint(at: index, by: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(DriveTheme.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(DriveTheme.cardRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isLast)
+                .opacity(isLast ? 0.3 : 1)
+                .accessibilityLabel("경유지 \(index + 1) 아래로")
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        waypoints.removeAll { $0.id == stop.id }
+                    }
+                    showLimitHint = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(DriveTheme.red)
+                        .frame(width: 34, height: 34)
+                        .background(DriveTheme.cardRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("경유지 \(index + 1) 빼기")
+            }
+        }
+    }
+
+    /// 검색 결과를 경유지에 추가한다. 이미 두 곳이면 추가하지 않고 안내를 띄운다(0.7.151).
+    private func addWaypoint(_ place: DestinationPlace) {
+        guard waypoints.count < CommuteRoutePreset.maxWaypoints else {
+            showLimitHint = true
+            return
+        }
+        let stop = StopDraft(place: place, kind: .place)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            waypoints.append(stop)
+        }
+        showLimitHint = false
+        results = []
+        searchFocused = false
+    }
+
+    private func moveWaypoint(at index: Int, by delta: Int) {
+        let target = index + delta
+        guard waypoints.indices.contains(index), waypoints.indices.contains(target) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            waypoints.swapAt(index, target)
+        }
+    }
+
+    private func runSearch() {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !model.kakaoKey.isEmpty, !searching else { return }
+        searchFocused = false
+        searching = true
+        Task {
+            results = await model.searchPlaces(keyword: trimmed)
+            searching = false
+        }
+    }
+}
+
+// MARK: - 카카오 추천경로 경유지 자동 등록 (추천·최단 시간 동시 비교)
+
+/// 카카오내비 경로 후보(RECOMMEND 추천·큰길 우선, TIME 최단 시간, FREE 무료 도로)를 받아 중간 지점을
+/// 경유지로 자동 등록한다(거리별 10km+ 1곳 · 30km+ 2곳 · 70km+ 3곳 · 120km+ 4곳, 무료 도로는 전체 최대 6곳까지
+/// 갈라진 구간에 배치하고 15km 이상 빈 구간은 가운데를 보강한다).
+/// 무료 도로(FREE)는 경유지를 넣은 경로를 avoid 없이(유료 허용) 다시 탐색해 실제 유료 요금(toll)이 0원인지 검증한다(0.7.188).
+/// 후보들을 함께 만들어 지도 팝업에서 비교·선택하게 한다.
+/// 차가 최종 목적지만 보고 원치 않는 경로로 가는 것을 막으려는 선택 옵션이다.
+/// 부작용 방지 규칙:
+/// - 전체 경로가 10km 미만이면 자동 경유지를 넣지 않고, 경유지 없는 후보를 지도 확인 팝업으로
+///   띄워 확인 후 전송한다(가까운 목적지에서는 경유지가 방해). 10km 이상부터 자동 경유지를 넣는다.
+/// - 분기점·출구·교차로 등 안내 지점 800m 안쪽은 피하고, 직선 구간(전후 300m 방위 변화
+///   작음)과 같은 도로명이 이어지는 구간을 우선한다.
+/// - 두 후보 경로(RECOMMEND·TIME)가 모두 계산되면 조건 없이 두 후보를 함께 표시한다.
+///   1km 이상 갈라지면 각 후보의 자동 경유지를 다른 후보와 가장 크게 벌어지는 구간
+///   (max lateral separation)에 우선 배치해 차가 실제로 서로 다른 길로 가게 하고,
+///   1km 미만이면 기존 위치 비율 방식으로 뽑는다.
+/// - 성공한 후보(추천·최단)가 모두 이미 무료(toll == 0)면 무료 도로(FREE)는 호출·표시를 생략한다(0.8.2).
+/// - 고속도로 구간 지점이 있으면 자동 전환 거리 기본값을 5km로 넉넉히 잡는다.
+/// - 경유지를 넣은 경로의 도착 시간(소요시간)이 원래 경로보다 일정 이상
+///   (3분 또는 5% 중 큰 값) 늦어지면 그 지점 조합을 버리고, 지점 1곳만으로 다시
+///   검증한다. 거리 기준이 아니라 시간 기준이라, 막혀서 돌아가는 추천경로는 그대로 살린다.
+/// 검증까지 실패하면 nil로 버리지 않고 자동 경유지 없는 후보로 지도 확인 팝업을 띄운다.
+/// 길찾기 자체가 실패하면 이유를 담은 .failed를 돌려주고, 호출 쪽은 차로 자동 전송하지 않는다.
+enum KakaoRecommendedRoutePlanner {
+    /// 팝업에서 비교·선택할 경로 후보 1개.
+    struct RouteOption: Identifiable {
+        /// "RECOMMEND" / "TIME" / "FREE"
+        var id: String
+        /// "추천 (큰길 우선)" / "최단 시간" / "무료 도로"
+        var label: String
+        /// 무료 도로(FREE, 유료도로 제외 avoid=toll) 후보인지.
+        /// 팝업 전송 버튼 위 주의 문구를 'FSD가 자기 가고 싶은 유료 도로로 휙 갈 수 있어요'로 보여 준다(0.7.187부터 다른 경로도 'FSD가 자기 가고 싶은 길로 휙 갈 수 있어요' 문구를 항상 보여 준다).
+        var isFreeRoad: Bool { id == "FREE" }
+        /// 후보별 고정 색(0.7.187). 선택이 바뀌어도 이 후보의 색은 그대로다.
+        /// 지도 선(uiColor)과 카드 테두리·배경(color)이 같은 값을 쓴다.
+        var color: Color { KakaoRecommendedRoutePlanner.fixedColor(for: id) }
+        var uiColor: UIColor { KakaoRecommendedRoutePlanner.fixedUIColor(for: id) }
+        /// 자동 경유지를 넣은 경로의 거리·예상 소요시간.
+        var distanceMeters: Double
+        var durationSeconds: Double
+        /// 경로선 전체 좌표.
+        var polyline: [CLLocationCoordinate2D]
+        /// 실제로 경유지에 들어간 자동 경유지(수동 경유지 자리를 뺀 나머지, 최대 6곳).
+        /// 거리별 기본 개수(1~4곳)에서 시작해 갈라진 구간 수에 따라 늘어나고, 무료 도로(FREE)는 남은 자리 전부(최대 6곳)까지 쓴다.
+        var autoWaypoints: [StopDraft]
+        /// 수동 경유지와 자동 경유지를 합친 순서(무료 도로는 최대 6개, 그 외 최대 5개). '이 경로로 전송'에 쓴다.
+        var mergedWaypoints: [StopDraft]
+        /// 사용자가 정한 설정을 반영한 자동 전환 거리(km).
+        var switchKm: Double
+        /// 자동 경유지가 고속도로(고속화도로) 위에 있는지.
+        var usesHighwayWaypoint: Bool
+        /// 팝업 안내 문구(예: "2km 전 자동 전환", 혼합 도로 "고속도로 5km / 일반 1.2km 전 자동 전환").
+        var autoSwitchHint: String
+        /// 자동 경유지가 없을 때 팝업 주황 핀 자리에 표시할 한 줄 안내
+        /// (예: "갈라진 구간에 안전 지점 없음 · 목적지만 전송").
+        var autoWaypointNote: String? = nil
+        /// 경유지별로 실제 적용되는 자동 전환 거리(km). mergedWaypoints와 같은 순서다.
+        var perStopSwitchKm: [Double] = []
+        /// 카카오 응답 유료 요금(원, summary.fare.toll). 팝업 예상 통행료 표시에 쓴다(0.7.192).
+        /// - 무료 도로(FREE): 검증 재경로에서 확인한 요금(0이면 유료 도로 없음).
+        /// - 추천·최단 시간: 검증 재경로 요금(응답에 없으면 초기 경로 요금). 응답에 없으면 nil.
+        var tollFare: Int? = nil
+    }
+
+    /// 경로 후보별 고정 색(0.7.187): 추천(큰길 우선)=파랑(#0A84FF), 최단 시간=연보라(#BF5AF2), 무료 도로=민트(#30D1C7).
+    /// 그 밖의 id(출퇴근 미리보기 등)는 파랑이다. 카드를 탭해 선택이 바뀌어도 색이 뒤바뀌지 않는다.
+    static func fixedColor(for id: String) -> Color {
+        switch id {
+        case "TIME": return Color(red: 0.749, green: 0.353, blue: 0.949) // #BF5AF2 연보라
+        case "FREE": return Color(red: 0.188, green: 0.820, blue: 0.780) // #30D1C7 민트
+        default: return Color(red: 0.039, green: 0.518, blue: 1.0)       // #0A84FF 파랑 (추천·기본)
+        }
+    }
+
+    /// fixedColor(for:)와 같은 색을 지도(KNSDK) 선에 쓴다.
+    static func fixedUIColor(for id: String) -> UIColor {
+        switch id {
+        case "TIME": return UIColor(red: 0.749, green: 0.353, blue: 0.949, alpha: 1)
+        case "FREE": return UIColor(red: 0.188, green: 0.820, blue: 0.780, alpha: 1)
+        default: return UIColor(red: 0.039, green: 0.518, blue: 1.0, alpha: 1)
+        }
+    }
+
+    struct Plan {
+        /// 비교할 경로 후보(1~2개). 두 후보가 사실상 같으면 1개만.
+        var options: [RouteOption]
+        /// 팝업이 처음 선택해 둘 후보 id(소요 시간이 더 짧은 쪽).
+        var defaultOptionID: String
+        var note: String
+        /// 진단 로그에 남길 한 줄 요약(후보별 자동 경유지 결과·검증 실패 이유).
+        var diagnostic: String = ""
+        /// 완전히 동일해 합쳐진 후보가 있을 때의 안내 문구(0.7.183).
+        /// 예: "추천(큰길 우선)·최단 시간·무료 도로 경로가 동일해 하나만 표시해요"
+        var identicalNotice: String? = nil
+    }
+
+    /// plan() 결과. 팝업으로 띄울 성공과 실패를 나눈다.
+    /// 10km 미만도 자동 경유지 없는 후보를 .planned로 돌려 지도 확인 팝업에서 확인 후 전송한다.
+    enum PlanResult {
+        case planned(Plan)
+        /// 길찾기 실패. `reason`은 토스트용 짧은 이유, `detail`은 진단 로그용 자세한 이유다.
+        /// 실패해도 호출 쪽은 차로 자동 전송하지 않고 이유만 알려 준다.
+        case failed(reason: String, detail: String)
+
+        /// 진단 로그(appendLog)에 남길 한 줄 요약.
+        var diagnostic: String {
+            switch self {
+            case .planned(let plan): return plan.diagnostic
+            case .failed(_, let detail): return "실패 · \(detail)"
+            }
+        }
+    }
+
+    private struct RouteData {
+        var distanceM: Double
+        var durationSec: Double
+        /// 경로선 점과 누적 거리(m).
+        var points: [(lat: Double, lon: Double, alongM: Double)]
+        /// 도로 구간(이름, 시작·끝 누적 거리).
+        var roads: [(name: String, startM: Double, endM: Double)]
+        /// 안내 지점 누적 거리(분기·출구·회전 등). 근처는 후보에서 제외한다.
+        var guideAlongM: [Double]
+        /// 구간 경계 누적 거리(수동 경유지 위치). 근처도 제외한다.
+        var sectionBoundsM: [Double]
+        /// 카카오 응답 summary.fare.toll(유료 도로 요금, 원). 응답에 없으면 nil.
+        var tollFare: Int? = nil
+    }
+
+    /// 길찾기 1회 결과. 실패 사유를 버리지 않고 호출 쪽까지 전달해 진단 로그·토스트에 쓴다.
+    private struct FetchOutcome {
+        var route: RouteData?
+        /// 토스트·한 줄 요약용 짧은 실패 이유(예: "네트워크 시간 초과", "카카오 결과 -2").
+        var reason: String?
+        /// 진단 로그용 자세한 실패 이유(예: "카카오 result_code -2 · 길찾기 결과를 찾을 수 없습니다").
+        var detail: String?
+        /// 네트워크 오류(시간 초과·연결 끊김 등)로 실패했는지. 남은 검증 시도를 일찍 접는 데 쓴다.
+        var network: Bool = false
+
+        static func ok(_ route: RouteData) -> FetchOutcome {
+            FetchOutcome(route: route, reason: nil, detail: nil)
+        }
+
+        static func fail(_ reason: String, detail: String? = nil, network: Bool = false) -> FetchOutcome {
+            FetchOutcome(route: nil, reason: reason, detail: detail ?? reason, network: network)
+        }
+    }
+
+    /// 후보 경로 1개를 처리한 결과. 초기 경로가 10km 이상이면 `option`은 항상 값이 있다.
+    private struct OptionOutcome {
+        var option: RouteOption?
+        /// 진단 로그용 한 줄 요약(자동 경유지 수 또는 검증 실패 이유).
+        var diagnostic: String
+    }
+
+    /// 자동 경유지를 넣는 최소 경로 거리(m). 10km 미만은 자동 경유지 없이 팝업 확인 후 전송한다.
+    private static let minRouteM: Double = 10_000
+    /// 거리별 기본 자동 경유지 개수 구간(m) — 10km+ 1곳 · 30km+ 2곳 · 70km+ 3곳 · 120km+ 4곳(0.7.186).
+    private static let twoPointRouteM: Double = 30_000
+    private static let threePointRouteM: Double = 70_000
+    private static let fourPointRouteM: Double = 120_000
+    private static let guideAvoidM: Double = 800
+    private static let endAvoidM: Double = 3_000
+    /// 두 후보 경로가 이 거리(m) 이상 벌어지면 서로 다른 길로 보고 둘 다 표시한다.
+    private static let divergentMinSepM: Double = 1_000
+    /// 갈라진 구간 경유지 후보에서 출발지·목적지로부터 피할 거리(m).
+    private static let divergentEndAvoidM: Double = 1_500
+    /// 갈라진 구간에서 고른 자동 경유지 사이 최소 간격(m).
+    private static let divergentSpacingM: Double = 3_000
+    /// 이 길이(m) 이상으로 길게 이어지는 갈라진 구간은 최대 이격 지점 1곳만 찍지 않고
+    /// 앞쪽에 안전 핀 1곳을 더 꽂는다(0.8.1). 예: 무료 도로 28.6km가 한 덩어리로 갈라진 경우.
+    private static let longDivergentSegmentM: Double = 12_000
+    /// 갈라진 구간 후보가 부족할 때 안내 지점 여백을 완화한 거리(m). 0m까지 풀지 않는다.
+    private static let relaxedGuideAvoidM: Double = 300
+    /// 갈라진 구간 정점 판정: 다른 경로선과의 최소 직선거리가 이 거리(m) 이상이면 갈라진 구간으로 본다.
+    private static let divergentPointMinDistM: Double = 400
+    /// 연속 갈라진 구간으로 인정할 최소 길이(m). 짧은 노이즈 구간은 뒤로 밀린다.
+    private static let divergentSegmentMinLenM: Double = 500
+    /// 갈라진 구간에서 한 구간당 후보로 검사할 정점 샘플 최대 수.
+    private static let divergentSegmentSampleCap: Int = 80
+    /// 다른 경로선까지의 거리 계산에 쓰는 다른 경로 샘플 최대 점수(400m 판정 정밀도).
+    private static let divergentCompareSampleCount: Int = 400
+    /// 조기 자동 전환 방지: 설정 전환 거리보다 이만큼(m) 더 떨어진 지점을 우선한다.
+    private static let divergentSwitchLeadM: Double = 1_000
+    /// 일반 도로 자동 전환 거리 하한(km) — AppModel.sendRoute 하한 1km와 일치.
+    private static let generalMinSwitchKm: Double = 1.0
+    /// 고속도로(고속화도로) 자동 전환 거리 하한(km).
+    private static let highwayMinSwitchKm: Double = 3.0
+    /// 경로 비교(이격 거리·갈라진 구간)용 샘플 최대 점수.
+    private static let comparisonSampleCount: Int = 250
+    /// 후보별 도착 시간 검증 시도 최대 횟수(팝업 지연 방어).
+    private static let maxValidationAttempts: Int = 3
+    /// 무료 도로(FREE) 검증 시도 최대 횟수(0.7.188 → 0.7.192 4→6). 한 곳씩 줄여 가며 시도하고,
+    /// 유료 요금이 남으면 유료 이탈 구간에 자동 경유지를 1곳씩 보강해 다시 확인한다(최대 6회).
+    private static let freeMaxValidationAttempts: Int = 6
+    /// 무료 도로(FREE) 유료 이탈 보강 핀과 기존 핀 사이 최소 간격(m, 0.7.192).
+    private static let tollDetourMinSpacingM: Double = 2_000
+    /// 무료 도로(FREE) 빈 구간 보강 기준(m). 출발지·자동 경유지·목적지 사이가 이만큼 비면 가운데를 채운다(0.7.188, 0.8.1 35km → 15km).
+    private static let freeGapFillM: Double = 15_000
+    /// 길찾기 요청 1회의 타임아웃(초). 운전 중 LTE가 잠깐 느려져도 끊기지 않게 10초 → 15초로 늘렸다.
+    private static let routeFetchTimeoutSec: TimeInterval = 15
+    /// 두 후보가 "완벽히 동일한 경로"로 볼 최대 이격 거리(m)·거리 차(m)·시간 차(초).
+    /// 세 조건을 모두 만족할 때만 후보를 RECOMMEND 1개로 합친다.
+    private static let identicalMaxSepM: Double = 100
+    private static let identicalDistanceToleranceM: Double = 100
+    private static let identicalDurationToleranceSec: Double = 30
+    /// 고속도로 경유지로 볼 도로 이름 키워드.
+    /// "순환"은 일반 도로인 남부순환로까지 고속도로로 오판하므로 빼고,
+    /// 순환 고속도로·내부순환로만 고속도로(고속화도로)로 본다.
+    private static let highwayRoadKeywords = [
+        "고속도로", "자동차전용", "올림픽대로", "강변북로", "자유로", "간선도로",
+        "순환고속도로", "내부순환로", "외곽순환", "수도권제1순환", "수도권제2순환"
+    ]
+
+    /// 거리별 기본 자동 경유지 개수(0.7.186).
+    /// 10km 미만 0곳 · 10~30km 1곳 · 30~70km 2곳 · 70~120km 3곳 · 120km 이상 4곳.
+    private static func baseAutoCount(forDistanceM distanceM: Double) -> Int {
+        if distanceM >= fourPointRouteM { return 4 }
+        if distanceM >= threePointRouteM { return 3 }
+        if distanceM >= twoPointRouteM { return 2 }
+        if distanceM >= minRouteM { return 1 }
+        return 0
+    }
+
+    /// 자동 경유지 개수 상한. 무료 도로(FREE)는 유료도로로 새는 것을 줄이려 남은 경유지 자리 전부(최대 6곳)를 쓴다(0.7.188).
+    /// 추천(RECOMMEND)·최단(TIME) 후보는 최대 4곳을 유지한다.
+    private static func autoCap(priority: String, slots: Int) -> Int {
+        priority == "FREE" ? min(6, slots) : min(4, slots)
+    }
+
+    /// 다른 후보와 1km 미만으로 비슷할 때 쓰는 위치 비율 후보 세트(시도 순서).
+    /// 첫 세트는 거리별 기본 개수만큼 고르게(등간격) 잡고, 시간 검증에 걸리면 줄인 세트로 내려간다.
+    /// option()이 최대 maxValidationAttempts(3회)까지만 시도한다.
+    private static func fractionCandidateSets(forWanted wanted: Int) -> [[Double]] {
+        switch wanted {
+        case 4...:
+            return [
+                [0.2, 0.4, 0.6, 0.8],
+                [0.3, 0.6, 0.9],
+                [0.5],
+                [0.25, 0.6],
+                [0.4],
+                [0.6]
+            ]
+        case 3:
+            return [
+                [0.25, 0.5, 0.75],
+                [0.2, 0.5, 0.8],
+                [0.3, 0.6, 0.9],
+                [1.0 / 3.0, 2.0 / 3.0],
+                [0.5],
+                [0.4],
+                [0.6]
+            ]
+        case 2:
+            return [
+                [1.0 / 3.0, 2.0 / 3.0],
+                [0.25, 0.6],
+                [0.4, 0.75],
+                [0.5],
+                [0.4],
+                [0.6]
+            ]
+        default:
+            return [[0.5], [0.4], [0.6]]
+        }
+    }
+
+    /// 무료 도로(FREE)용 위치 비율 후보 세트(0.7.188).
+    /// 경유지 수가 한 곳씩 줄어드는 순서(top → top-1 → … → 2 → 1)로 정리해 급락(예: 6 → 2)을 막는다.
+    /// 같은 개수 세트는 먼저 나온 것 하나만 남긴다(개수 중복 제거).
+    private static func sequentialFractionSets(forWanted wanted: Int) -> [[Double]] {
+        var seenCounts: Set<Int> = []
+        var sets: [[Double]] = []
+        for set in fractionCandidateSets(forWanted: wanted) where !seenCounts.contains(set.count) {
+            seenCounts.insert(set.count)
+            sets.append(set)
+        }
+        return sets.sorted { $0.count > $1.count }
+    }
+
+    /// 현재 위치에서 최종 목적지까지(수동 경유지 경유) 추천·최단 경로를 병렬로 받고(하나라도 유료 도로가
+    /// 있으면 무료 도로도 추가), 각 후보의 자동 경유지를 고른다(0.8.2 추천·최단 모두 무료면 무료 도로 생략).
+    /// 길찾기 실패·부적합하면 이유를 담은 .failed를 돌려주고, 호출 쪽은 차로 자동 전송하지 않고
+    /// 이유만 알려 준다. 자동 경유지 추출·검증만 실패하면 경유지 없는 후보로 지도 확인 팝업을 띄운다.
+    static func plan(originLat: Double, originLon: Double,
+                     manualWaypoints: [StopDraft], final: StopDraft,
+                     apiKey: String,
+                     autoSwitchKm: Double = 2.0,
+                     highwayAutoSwitchKm: Double = 5.0) async -> PlanResult {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return .failed(reason: "REST API 키 없음", detail: "REST API 키 없음")
+        }
+        let manualPlaces = manualWaypoints.map(\.place)
+
+        // 초기 탐색(0.8.2): 추천(큰길 우선)·최단 시간 2개 후보를 async let으로 병렬 호출한다.
+        // 성공한 후보 중 하나라도 유료 도로(toll > 0)를 포함하면 무료 도로(유료도로 제외, avoid=toll)를
+        // 추가로 호출하고, 추천·최단이 모두 이미 무료(toll == 0)면 무료 도로는 호출·표시를 생략한다.
+        // 추천·최단이 둘 다 실패하면 기존 안전장치대로 무료 도로를 단독으로 시도한다.
+        async let recommendFetch = fetch(originLat: originLat, originLon: originLon,
+                                         waypoints: manualPlaces, final: final.place,
+                                         apiKey: key, priority: "RECOMMEND")
+        async let timeFetch = fetch(originLat: originLat, originLon: originLon,
+                                    waypoints: manualPlaces, final: final.place,
+                                    apiKey: key, priority: "TIME")
+        let recommendOutcome = await recommendFetch
+        let timeOutcome = await timeFetch
+        let recommendBase = recommendOutcome.route
+        let timeBase = timeOutcome.route
+        // 무료 도로(FREE) 호출 판정(0.8.2):
+        // - 추천·최단 둘 다 실패 → 무료 도로 단독 시도(기존 안전장치)
+        // - 성공한 후보 중 하나라도 유료 도로 포함(toll > 0) → 무료 도로 추가 호출
+        // - 성공한 후보가 모두 이미 무료(toll == 0) → 무료 도로 호출·표시 생략
+        let hasPaidBase = [recommendBase, timeBase].compactMap { $0 }.contains { ($0.tollFare ?? 0) > 0 }
+        let freeSkipped = (recommendBase != nil || timeBase != nil) && !hasPaidBase
+        var freeOutcome: FetchOutcome?
+        var freeBase: RouteData?
+        if !freeSkipped {
+            let outcome = await fetch(originLat: originLat, originLon: originLon,
+                                      waypoints: manualPlaces, final: final.place,
+                                      apiKey: key, priority: "RECOMMEND", avoid: "toll")
+            freeOutcome = outcome
+            freeBase = outcome.route
+        }
+        guard recommendBase != nil || timeBase != nil || freeBase != nil else {
+            let rShort = recommendOutcome.reason ?? "응답 없음"
+            let tShort = timeOutcome.reason ?? "응답 없음"
+            let fShort = freeOutcome?.reason ?? "응답 없음"
+            let reason = (rShort == tShort && tShort == fShort)
+                ? "초기 경로 실패 · \(rShort)"
+                : "초기 경로 실패 · 추천 \(rShort) / 최단 \(tShort) / 무료 \(fShort)"
+            let detail = "초기 경로 3개 모두 실패 · RECOMMEND=\(recommendOutcome.detail ?? rShort)"
+                + " · TIME=\(timeOutcome.detail ?? tShort)"
+                + " · FREE=\(freeOutcome?.detail ?? fShort)"
+            return .failed(reason: reason, detail: detail)
+        }
+        let bases: [(id: String, base: RouteData?)] = [
+            ("RECOMMEND", recommendBase), ("TIME", timeBase), ("FREE", freeBase)
+        ]
+        let availableBases: [(id: String, base: RouteData)] = bases.compactMap { item in
+            guard let base = item.base else { return nil }
+            return (item.id, base)
+        }
+        let longest = availableBases.map { $0.base.distanceM }.max() ?? 0
+
+        // 10km 미만: 자동 경유지를 넣지 않고, 카카오 경로 후보(경유지 0개)를 지도 확인 팝업으로 띄운다.
+        // 자동 전송하지 않고 팝업에서 확인 후 전송한다(10km 이상부터 자동 경유지 포함).
+        if longest < minRouteM {
+            let shortNote = "10km 미만 · 자동 경유지 없이 전송"
+            guard !availableBases.isEmpty else {
+                return .failed(reason: "경로 후보 없음", detail: "10km 미만 후보 없음")
+            }
+            let grouped = identicalRouteGroups(availableBases)
+            let shortOptions: [RouteOption] = grouped.representativeIndices.map { index in
+                let item = availableBases[index]
+                return plainOption(base: item.base, priority: item.id,
+                                   manualWaypoints: manualWaypoints,
+                                   autoSwitchKm: autoSwitchKm, note: shortNote)
+            }
+            // 기본 선택은 소요 시간이 더 짧은 쪽. 같으면 먼저 들어온 후보.
+            let defaultID = shortOptions.reduce(shortOptions[0]) { best, item in
+                item.durationSeconds < best.durationSeconds ? item : best
+            }.id
+            let diagnostic = "10km 미만 · 자동 경유지 없이 전송 · 후보 \(shortOptions.count)개"
+                + (freeSkipped ? " · 추천·최단 모두 무료 → 무료 도로 생략" : "")
+                + (grouped.notice.map { " · \($0)" } ?? "")
+            return .planned(Plan(options: shortOptions,
+                                 defaultOptionID: defaultID,
+                                 note: "카카오 경로 후보 \(shortOptions.count)개 · 10km 미만 자동 경유지 없음",
+                                 diagnostic: diagnostic,
+                                 identicalNotice: grouped.notice))
+        }
+
+        // 후보별로 1km 이상 갈라진 다른 후보(들)을 other로 넘겨 각자 갈라지는 구간에 경유지를 우선 배치한다.
+        func othersFor(_ id: String, base: RouteData?) -> [RouteData] {
+            guard let base else { return [] }
+            return availableBases.filter { item in
+                item.id != id && maxSeparation(between: base, and: item.base) >= divergentMinSepM
+            }.map(\.base)
+        }
+
+        // 후보별 자동 경유지 추출·검증도 병렬로 진행한다.
+        // 1km 미만이면(같은 길로 봐도) 기존 위치 비율 방식으로 각 후보의 자동 경유지를 뽑는다.
+        async let recommendTask = option(for: recommendBase, priority: "RECOMMEND",
+                                         others: othersFor("RECOMMEND", base: recommendBase),
+                                         originLat: originLat, originLon: originLon,
+                                         manualWaypoints: manualWaypoints, final: final,
+                                         apiKey: key, autoSwitchKm: autoSwitchKm,
+                                         highwayAutoSwitchKm: highwayAutoSwitchKm)
+        async let timeTask = option(for: timeBase, priority: "TIME",
+                                    others: othersFor("TIME", base: timeBase),
+                                    originLat: originLat, originLon: originLon,
+                                    manualWaypoints: manualWaypoints, final: final,
+                                    apiKey: key, autoSwitchKm: autoSwitchKm,
+                                    highwayAutoSwitchKm: highwayAutoSwitchKm)
+        async let freeTask = option(for: freeBase, priority: "FREE",
+                                    others: othersFor("FREE", base: freeBase),
+                                    originLat: originLat, originLon: originLon,
+                                    manualWaypoints: manualWaypoints, final: final,
+                                    apiKey: key, autoSwitchKm: autoSwitchKm,
+                                    highwayAutoSwitchKm: highwayAutoSwitchKm)
+        let recommendOption = await recommendTask
+        let timeOption = await timeTask
+        let freeOption = await freeTask
+        let outcomeByID: [String: OptionOutcome] = [
+            "RECOMMEND": recommendOption, "TIME": timeOption, "FREE": freeOption
+        ]
+        var initialOutcomeByID: [String: FetchOutcome] = [
+            "RECOMMEND": recommendOutcome, "TIME": timeOutcome
+        ]
+        if let freeOutcome { initialOutcomeByID["FREE"] = freeOutcome }
+        let baseByID: [String: RouteData?] = [
+            "RECOMMEND": recommendBase, "TIME": timeBase, "FREE": freeBase
+        ]
+
+        var notes: [String] = []
+        var noteIDs = ["RECOMMEND", "TIME"]
+        if !freeSkipped { noteIDs.append("FREE") }
+        for id in noteIDs {
+            let base = baseByID[id] ?? nil
+            let outcome = outcomeByID[id]
+            if base.map({ $0.distanceM >= minRouteM }) == true {
+                notes.append(outcome?.diagnostic ?? "\(id) 후보 없음")
+            } else if base == nil {
+                notes.append("\(id) 초기 실패(\(initialOutcomeByID[id]?.reason ?? "응답 없음"))")
+            }
+        }
+        if freeSkipped { notes.append("추천·최단 모두 무료 → 무료 도로 생략") }
+
+        // 10km 이상 후보 중 옵션이 만들어진 것만으로 동일 경로를 합친다.
+        let optionCandidates: [(id: String, base: RouteData, option: RouteOption)] = availableBases.compactMap { item in
+            guard let outcome = outcomeByID[item.id], let option = outcome.option else { return nil }
+            return (item.id, item.base, option)
+        }
+        guard !optionCandidates.isEmpty else {
+            return .failed(reason: "경로 후보 없음",
+                           detail: "초기 경로는 있으나 후보 구성 실패 · " + notes.joined(separator: " · "))
+        }
+
+        // 완전히 동일한 경로(최대 이격 100m 미만 · 거리 차 100m 이내 · 시간 차 30초 이내)끼리 합치고,
+        // 어떤 후보들이 동일한지 안내 문구로 남긴다. 조금이라도 다르면 그대로 보여 준다.
+        let grouped = identicalRouteGroups(optionCandidates.map { (id: $0.id, base: $0.base) })
+        var options: [RouteOption] = []
+        for index in grouped.representativeIndices {
+            options.append(optionCandidates[index].option)
+        }
+        // 기본 선택은 소요 시간이 더 짧은 쪽. 같으면 먼저 들어온 후보.
+        let defaultID = options.reduce(options[0]) { best, item in
+            item.durationSeconds < best.durationSeconds ? item : best
+        }.id
+        let maxAuto = options.map { $0.autoWaypoints.count }.max() ?? 0
+        let planNote = maxAuto > 0
+            ? "카카오 경로 후보 \(options.count)개 · 자동 경유지 \(maxAuto)곳 자동 등록"
+            : "카카오 경로 후보 \(options.count)개 · 자동 경유지 없음"
+        let diagnostic = "후보 \(options.count)개 · " + notes.joined(separator: " · ")
+            + (grouped.notice.map { " · \($0)" } ?? "")
+        return .planned(Plan(options: options,
+                             defaultOptionID: defaultID,
+                             note: planNote,
+                             diagnostic: diagnostic,
+                             identicalNotice: grouped.notice))
+    }
+
+    /// 후보 경로 1개에서 자동 경유지(거리별 1~4곳, 무료 도로는 최대 6곳 + 15km 이상 빈 구간 보강)를 뽑고,
+    /// 자동 경유지를 끼운 경로를 다시 받아 도착 시간 증가(무료 도로는 유료 요금 0원까지)를 검증한다.
+    /// 성공하면 RouteOption을 돌려준다.
+    /// - `others`가 있으면(다른 후보와 1km 이상 갈라졌을 때) 다른 경로선(들)과 400m 이상 떨어진
+    ///   연속 갈라진 구간(segment)에서만 안전한 지점을 고른다. 갈라진 구간에 지점을 못 찾으면
+    ///   합쳐진 구간(위치 비율 50%)으로 대체하지 않고, 자동 경유지 없이 안내 문구만 남긴다.
+    /// - 후보별 도착 시간 검증 시도는 최대 3회로 캡을 걸어 팝업 로딩 지연을 막는다(무료 도로는 한 곳씩 줄여 최대 4회).
+    /// - 무료 도로(FREE)는 avoid 없이(유료 허용, RECOMMEND) 재탐색해 유료 요금(toll)이 0원인지 확인하고,
+    ///   시도 캡 안에 0원이 없으면 유료 요금이 가장 작은 후보를 채택해 진단 로그에 솔직히 남긴다(0.7.188).
+    /// - 자동 경유지 추출·검증이 모두 실패해도 초기 경로(10km 이상)를 받았으면 nil로 버리지 않고
+    ///   자동 경유지 없는 RouteOption을 돌려줘 지도 확인 팝업을 띄운다(차로 자동 전송하지 않는다).
+    private static func option(for base: RouteData?, priority: String,
+                               others: [RouteData],
+                               originLat: Double, originLon: Double,
+                               manualWaypoints: [StopDraft], final: StopDraft,
+                               apiKey: String,
+                               autoSwitchKm: Double,
+                               highwayAutoSwitchKm: Double) async -> OptionOutcome {
+        guard let base else { return OptionOutcome(option: nil, diagnostic: "\(priority) 초기 경로 없음") }
+        guard base.distanceM >= minRouteM else {
+            return OptionOutcome(option: nil,
+                                 diagnostic: "\(priority) 10km 미만(\(String(format: "%.1fkm", base.distanceM / 1000)))")
+        }
+        let timeBudget = max(180.0, base.durationSec * 0.05)
+        // 전체 경유지 자리: 무료 도로(FREE)는 6곳까지(0.7.188), 그 외 후보는 기존 5곳까지다.
+        let totalCap = priority == "FREE" ? 6 : 5
+        let slots = max(0, totalCap - manualWaypoints.count)
+        // 상한: 무료 도로(FREE)는 유료도로로 새는 것을 줄이려 남은 자리 전부(최대 6곳), 그 외 후보는 최대 4곳.
+        let capAuto = autoCap(priority: priority, slots: slots)
+        guard capAuto >= 1 else {
+            // 수동 경유지가 자리를 다 채워 자동 경유지를 넣을 수 없다(무료 도로가 아닌 후보에서 수동 5곳).
+            return OptionOutcome(
+                option: plainOption(base: base, priority: priority,
+                                    manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                    note: "자동 경유지 자리 없음 · 목적지만 전송"),
+                diagnostic: "\(priority) 자동 경유지 자리 없음(수동 \(manualWaypoints.count)곳) · 목적지만 전송 팝업")
+        }
+        // 거리별 기본 개수(10~30km 1곳 · 30~70km 2곳 · 70~120km 3곳 · 120km+ 4곳)를 상한 안에서 쓴다.
+        let wanted = min(capAuto, baseAutoCount(forDistanceM: base.distanceM))
+        let context = SwitchContext(autoSwitchKm: autoSwitchKm,
+                                    highwayAutoSwitchKm: highwayAutoSwitchKm)
+
+        // 시도할 자동 경유지 지점 조합 목록. 위에서부터 순서대로 시간 검증한다(최대 maxValidationAttempts회).
+        var candidateSets: [[AutoWaypointCandidate]] = []
+        var candidateNote = ""
+
+        if !others.isEmpty {
+            // 1. 다른 후보(들)과 1km 이상 갈라짐: 연속 갈라진 구간(400m+)에서만 고른다.
+            //    갈라진 구간에 안전한 지점이 없으면 합쳐진 구간(50% 비율)으로 도망가지 않는다.
+            candidateSets = divergentCandidateSets(in: base, others: others,
+                                                   wanted: wanted, capAuto: capAuto, slots: slots,
+                                                   priority: priority, context: context)
+            if candidateSets.isEmpty {
+                // 갈라진 구간에 안전 지점이 끝까지 없음: 헛핀 없이 목적지만 전송한다(전송은 막지 않는다).
+                return OptionOutcome(
+                    option: plainOption(base: base, priority: priority,
+                                        manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                        note: "갈라진 구간에 안전 지점 없음 · 목적지만 전송"),
+                    diagnostic: "\(priority) 갈라진 구간에 안전 지점 없음 · 목적지만 전송 팝업")
+            }
+            candidateNote = "갈라진 구간 후보 \(candidateSets.first?.count ?? 0)곳"
+        } else {
+            // 2. 다른 후보와 1km 미만으로 비슷함: 위치 비율(fractionSets) 방식으로 뽑는다.
+            //    거리별 기본 개수(1~4곳)만큼 먼저 고르고, 시간 검증에 걸리면 줄인 조합으로 넘어간다.
+            //    wanted는 capAuto·slots 안에서 이미 잘려 있다.
+            // 무료 도로(FREE)는 경유지 수가 한 곳씩 줄어드는 순서(top → top-1 → … → 1)로 검증한다(0.7.188).
+            let fractionSets = priority == "FREE"
+                ? sequentialFractionSets(forWanted: wanted)
+                : fractionCandidateSets(forWanted: wanted)
+            for fractions in fractionSets {
+                var chosen: [AutoWaypointCandidate] = []
+                var ok = true
+                for fraction in fractions {
+                    guard let pick = pickCandidate(in: base, targetM: base.distanceM * fraction,
+                                                   excluding: chosen.map(\.alongM)) else {
+                        ok = false
+                        break
+                    }
+                    let road = pick.road
+                    let highway = isHighwayRoad(road)
+                    let desired = appliedDesiredKm(highway: highway, context: context)
+                    chosen.append(AutoWaypointCandidate(
+                        alongM: pick.alongM, lat: pick.lat, lon: pick.lon, road: road,
+                        desiredSwitchKm: desired,
+                        switchKm: safeSwitchKm(alongM: pick.alongM, desiredKm: desired, highway: highway),
+                        highway: highway))
+                }
+                guard ok, !chosen.isEmpty else { continue }
+                chosen.sort { $0.alongM < $1.alongM }
+                candidateSets.append(chosen)
+            }
+            candidateNote = "위치 비율 후보 \(candidateSets.count)세트"
+        }
+        // 무료 도로(FREE) 빈 구간 보강(0.7.188 · 0.8.1 35km → 15km): 출발지 → 자동 경유지 → 목적지 사이가 15km 이상 비면
+        // 첫 후보 세트(가장 많은 지점 조합)의 빈 구간 가운데(필요 시 등분)를 pickCandidate로 채워
+        // capAuto(최대 6곳)까지 늘린다. 120km 이상 경로라도 6곳을 넘지 않는다. 줄여 가는 재시도 세트는 그대로 둔다.
+        if priority == "FREE", !candidateSets.isEmpty {
+            let before = candidateSets[0].count
+            let filled = fillFreeGaps(in: base, existing: candidateSets[0],
+                                      capAuto: capAuto, context: context)
+            if filled.count > before {
+                candidateSets[0] = filled
+                candidateNote += " · 빈 구간 보강 \(filled.count - before)곳"
+            }
+        }
+        guard !candidateSets.isEmpty else {
+            // 자동 경유지 후보를 하나도 못 찾아도 초기 경로는 정상이다.
+            // nil로 버리지 않고 경유지 없는 확인 팝업을 띄운다.
+            return OptionOutcome(
+                option: plainOption(base: base, priority: priority,
+                                    manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                    note: "안전한 경유지 검증 실패 · 목적지만 전송"),
+                diagnostic: "\(priority) 자동 경유지 후보 0개(\(candidateNote)) · 목적지만 전송 팝업")
+        }
+
+        var attempts = 0
+        // 무료 도로(FREE)는 한 곳씩 줄여 가며, 유료 요금이 남으면 유료 이탈 구간에 핀을 1곳씩 보강해
+        // 최대 6회까지 검증한다(0.7.192). 그 외 후보는 기존 3회 캡.
+        let attemptCap = priority == "FREE" ? freeMaxValidationAttempts : maxValidationAttempts
+        var failureNotes: [String] = []
+        // 무료 도로(FREE) 검증에서 시간 예산은 통과했지만 유료 요금이 남은 후보 중 가장 작은 요금(0원이 없을 때 채택).
+        var tollFallback: (option: RouteOption, toll: Int, diagnostic: String)? = nil
+        var tollPinAdds = 0
+        var stopValidation = false
+        for originalChosen in candidateSets {
+            guard attempts < attemptCap, !stopValidation else { break }
+            var chosen = originalChosen
+            validation: while true {
+                guard attempts < attemptCap else { break }
+                attempts += 1
+                // 자동 경유지를 끼운 전체 순서로 다시 길찾기를 받아 시간 증가·유료 요금을 검증한다.
+                // 무료 도로(FREE)는 일부러 avoid 없이(유료 허용, RECOMMEND) 재탐색해 테슬라 같은 일반 내비에
+                // 이 경유지들을 넣었을 때 실제로 무료 길로 가는지 확인한다(0.7.188).
+                let merged = mergedPlaces(manual: manualWaypoints, auto: chosen, base: base)
+                let check = await fetch(originLat: originLat, originLon: originLon,
+                                        waypoints: merged.places, final: final.place,
+                                        apiKey: apiKey, priority: apiPriority(for: priority),
+                                        avoid: nil)
+                guard let checkRoute = check.route else {
+                    failureNotes.append("\(chosen.count)곳 재경로 실패(\(check.reason ?? "응답 없음"))")
+                    // 네트워크가 끊긴 채 남은 검증을 반복하면 기다리기만 하므로 바로 팝업으로 넘어간다.
+                    if check.network { stopValidation = true }
+                    break validation
+                }
+                guard checkRoute.durationSec <= base.durationSec + timeBudget else {
+                    let over = checkRoute.durationSec - base.durationSec
+                    failureNotes.append("\(chosen.count)곳 시간 예산 초과(+\(Int(over.rounded()))초 > \(Int(timeBudget))초)")
+                    break validation
+                }
+
+                // 자동 경유지는 수동 경유지와 합쳐 전체 상한(무료 도로 6개, 그 외 5개)을 넘지 않도록 남은 자리만큼만 넣는다.
+                // 수동 경유지가 4개면 추천·최단 후보의 자동 경유지는 최대 1개만 들어간다.
+                var rawInsertions: [(index: Int, order: Int, stop: StopDraft, switchKm: Double, highway: Bool)] = []
+                for (offset, item) in merged.insertions.enumerated() {
+                    var stop = StopDraft(place: DestinationPlace(
+                        name: "추천경로 경유지 \(offset + 1)",
+                        roadAddress: item.road, lotAddress: "",
+                        latitude: item.lat, longitude: item.lon))
+                    stop.isAutoRouteWaypoint = true
+                    let candidate: AutoWaypointCandidate = offset < chosen.count ? chosen[offset] : chosen[chosen.count - 1]
+                    rawInsertions.append((index: item.index, order: offset, stop: stop,
+                                          switchKm: candidate.switchKm, highway: candidate.highway))
+                }
+                let sortedInsertions = rawInsertions.sorted { lhs, rhs in
+                    lhs.index != rhs.index ? lhs.index < rhs.index : lhs.order < rhs.order
+                }
+                let insertions = Array(sortedInsertions.prefix(slots))
+                var mergedWaypoints = manualWaypoints
+                // 뒤쪽 삽입부터 넣어야 앞쪽 인덱스가 밀리지 않는다.
+                // 같은 삽입 위치에 여러 곳이면 늦은 순서(order 큰 쪽)부터 넣어야 경로 순서가 뒤집히지 않는다(0.7.178).
+                for item in insertions.sorted(by: { lhs, rhs in
+                    lhs.index != rhs.index ? lhs.index > rhs.index : lhs.order > rhs.order
+                }) {
+                    mergedWaypoints.insert(item.stop, at: min(item.index, mergedWaypoints.count))
+                }
+                mergedWaypoints = Array(mergedWaypoints.prefix(totalCap))
+                let autoWaypoints = mergedWaypoints.filter { $0.isAutoRouteWaypoint == true }
+                guard !autoWaypoints.isEmpty else {
+                    failureNotes.append("\(chosen.count)곳 경유지 삽입 실패")
+                    break validation
+                }
+
+                // 경유지별로 실제 적용되는 전환 거리를 따로 잡는다(혼합 도로 방어).
+                var switchKmByID: [UUID: Double] = [:]
+                var highwayByID: [UUID: Bool] = [:]
+                for item in insertions {
+                    switchKmByID[item.stop.id] = item.switchKm
+                    highwayByID[item.stop.id] = item.highway
+                }
+                // 수동 경유지는 사용자가 정한 일반 자동 전환 거리를 쓴다.
+                let perStopSwitchKm = mergedWaypoints.map { stop -> Double in
+                    if let km = switchKmByID[stop.id] { return km }
+                    return autoSwitchKm
+                }
+                let autoKms = autoWaypoints.map { switchKmByID[$0.id] ?? autoSwitchKm }
+                let autoHighways = autoWaypoints.map { highwayByID[$0.id] ?? isHighwayRoad($0.place.roadAddress) }
+                let hint = switchHint(kms: autoKms, highways: autoHighways)
+                let builtOption = RouteOption(
+                    id: priority,
+                    label: candidateLabel(for: priority),
+                    distanceMeters: checkRoute.distanceM,
+                    durationSeconds: checkRoute.durationSec,
+                    polyline: checkRoute.points.map {
+                        CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
+                    },
+                    autoWaypoints: autoWaypoints,
+                    mergedWaypoints: mergedWaypoints,
+                    switchKm: perStopSwitchKm.first ?? autoSwitchKm,
+                    usesHighwayWaypoint: autoHighways.contains(true),
+                    autoSwitchHint: hint,
+                    perStopSwitchKm: perStopSwitchKm,
+                    tollFare: priority == "FREE" ? (checkRoute.tollFare ?? 0) : (checkRoute.tollFare ?? base.tollFare))
+                let km = String(format: "%.1fkm", checkRoute.distanceM / 1000)
+                let minutes = Int((checkRoute.durationSec / 60).rounded())
+                if priority == "FREE" {
+                    let checkToll = checkRoute.tollFare ?? 0
+                    if checkToll == 0 {
+                        // 유료 0원 확인: 바로 채택하고 남은 검증 호출을 아낀다.
+                        return OptionOutcome(
+                            option: builtOption,
+                            diagnostic: "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint) · 유료 0원)")
+                    }
+                    // 유료 요금이 남으면 가장 작은 요금의 후보를 남겨 두고, 자리(capAuto)가 있으면
+                    // 유료 도로로 빠진 구간(이탈 거리 최대 지점)에 자동 경유지 1곳을 보강해 다시 확인한다(0.7.192).
+                    let tollNote = "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint))"
+                        + " · 유료 구간 일부 포함(약 \(checkToll)원)"
+                    if tollFallback == nil || checkToll < tollFallback!.toll {
+                        tollFallback = (option: builtOption, toll: checkToll, diagnostic: tollNote)
+                    }
+                    failureNotes.append("\(chosen.count)곳 유료 \(checkToll)원")
+                    if chosen.count < capAuto,
+                       let extra = tollDetourCandidate(base: base, checkRoute: checkRoute,
+                                                       existing: chosen, context: context) {
+                        chosen.append(extra)
+                        chosen.sort { $0.alongM < $1.alongM }
+                        tollPinAdds += 1
+                        failureNotes.append("유료 이탈 지점 핀 보강 → \(chosen.count)곳")
+                        continue validation
+                    }
+                    break validation
+                }
+                return OptionOutcome(
+                    option: builtOption,
+                    diagnostic: "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint))")
+            }
+        }
+
+        // 무료 도로(FREE): 시도 캡 안에 유료 0원 후보가 없었으면 가장 적은 유료 요금 후보를 채택하고 솔직히 남긴다.
+        if let fallback = tollFallback {
+            let pinNote = tollPinAdds > 0 ? " · 유료 이탈 핀 보강 \(tollPinAdds)곳" : ""
+            return OptionOutcome(option: fallback.option, diagnostic: fallback.diagnostic + pinNote)
+        }
+
+        // 초기 경로는 정상 수신(10km 이상)했는데 자동 경유지 검증만 모두 실패한 경우.
+        // nil → .failed로 버리지 않고, 자동 경유지 없는 후보로 지도 확인 팝업을 띄운다.
+        let failureDetail = failureNotes.isEmpty ? "후보 0개" : failureNotes.joined(separator: " / ")
+        let diagnostic = "\(priority) 자동 경유지 검증 실패(시도 \(attempts)회 · \(candidateNote) · \(failureDetail)) · 목적지만 전송 팝업"
+        return OptionOutcome(
+            option: plainOption(base: base, priority: priority,
+                                manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                note: "안전한 경유지 검증 실패 · 목적지만 전송"),
+            diagnostic: diagnostic)
+    }
+
+    /// 자동 경유지를 넣지 못했을 때 보여 줄 후보(초기 카카오 경로선 그대로, 경유지는 수동 경유지만).
+    private static func plainOption(base: RouteData, priority: String,
+                                    manualWaypoints: [StopDraft], autoSwitchKm: Double,
+                                    note: String) -> RouteOption {
+        RouteOption(
+            id: priority,
+            label: candidateLabel(for: priority),
+            distanceMeters: base.distanceM,
+            durationSeconds: base.durationSec,
+            polyline: base.points.map {
+                CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
+            },
+            autoWaypoints: [],
+            mergedWaypoints: manualWaypoints,
+            switchKm: autoSwitchKm,
+            usesHighwayWaypoint: false,
+            autoSwitchHint: "",
+            autoWaypointNote: note,
+            tollFare: priority == "FREE" ? (base.tollFare ?? 0) : base.tollFare)
+    }
+
+    /// 수동 경유지 구간 경계를 기준으로 자동 경유지가 들어갈 삽입 위치를 정한다.
+    private static func mergedPlaces(manual: [StopDraft],
+                                     auto: [AutoWaypointCandidate],
+                                     base: RouteData)
+        -> (places: [DestinationPlace],
+            insertions: [(index: Int, order: Int, lat: Double, lon: Double, road: String)]) {
+        // sectionBoundsM[i]는 i번째 수동 경유지까지의 누적 거리다.
+        var insertions: [(index: Int, order: Int, lat: Double, lon: Double, road: String)] = []
+        for (order, point) in auto.enumerated() {
+            var index = manual.count
+            for (i, bound) in base.sectionBoundsM.enumerated() where point.alongM < bound {
+                index = i; break
+            }
+            insertions.append((index: index, order: order, lat: point.lat, lon: point.lon, road: point.road))
+        }
+        var places = manual.map(\.place)
+        // 뒤쪽 삽입부터 넣어야 앞쪽 인덱스가 밀리지 않는다.
+        // 같은 삽입 위치(수동 경유지가 없으면 전부 끝 자리)에 여러 곳이면 늦은 순서(order 큰 쪽)부터
+        // 넣어야 경로 순서가 뒤집히지 않는다. 예전에는 같은 index 정렬이 임의 순서라 경유지 순서가
+        // 거꾸로 들어가 검증 재경로가 크게 우회했다(장거리 다중 경유지 검증 실패 원인, 0.7.178).
+        for item in insertions.sorted(by: { lhs, rhs in
+            lhs.index != rhs.index ? lhs.index > rhs.index : lhs.order > rhs.order
+        }) {
+            places.insert(DestinationPlace(name: "추천경로 경유지", roadAddress: item.road,
+                                           lotAddress: "", latitude: item.lat, longitude: item.lon),
+                          at: min(item.index, places.count))
+        }
+        return (places, insertions)
+    }
+
+    /// 목표 거리 근처에서 안내 지점을 피하고 직선·같은 도로 구간인 점을 고른다.
+    private static func pickCandidate(in route: RouteData, targetM: Double,
+                                      excluding: [Double],
+                                      excludingM: Double = 5_000)
+        -> (alongM: Double, lat: Double, lon: Double, road: String)? {
+        var best: (score: Double, alongM: Double, lat: Double, lon: Double, road: String)?
+        for point in route.points {
+            let along = point.alongM
+            guard along > endAvoidM, along < route.distanceM - endAvoidM else { continue }
+            guard abs(along - targetM) < route.distanceM * 0.18 else { continue }
+            if route.guideAlongM.contains(where: { abs($0 - along) < guideAvoidM }) { continue }
+            if route.sectionBoundsM.contains(where: { abs($0 - along) < endAvoidM }) { continue }
+            if excluding.contains(where: { abs($0 - along) < excludingM }) { continue }
+            let road = roadName(in: route, at: along)
+            var score = abs(along - targetM)
+            // 같은 도로명이 전후 500m 이어지면 가산점(점수 차감).
+            if roadName(in: route, at: along - 500) == road,
+               roadName(in: route, at: along + 500) == road, !road.isEmpty {
+                score -= 1_500
+            }
+            // 전후 300m 방위 변화가 크면(커브·분기 근처) 감점한다.
+            if let before = pointAt(in: route, alongM: along - 300),
+               let after = pointAt(in: route, alongM: along + 300) {
+                let turn = bearingChange(before: before, mid: (point.lat, point.lon), after: after)
+                if turn > 25 { score += 3_000 } else if turn > 12 { score += 1_000 }
+            }
+            if best == nil || score < best!.score {
+                best = (score, along, point.lat, point.lon, road)
+            }
+        }
+        guard let best else { return nil }
+        return (best.alongM, best.lat, best.lon, best.road)
+    }
+
+    /// 무료 도로(FREE) 빈 구간 보강(0.7.188).
+    /// 출발지(0) → 자동 경유지들 → 목적지 사이 구간 중 freeGapFillM(15km) 이상 비는 가장 긴 구간을 찾아
+    /// 가운데(안전 지점이 없으면 1/3·2/3 등분)를 pickCandidate로 골라 capAuto(최대 6곳)까지 채운다.
+    /// 120km 이상 경로라도 capAuto(6곳)를 넘지 않는다.
+    private static func fillFreeGaps(in base: RouteData, existing: [AutoWaypointCandidate],
+                                     capAuto: Int, context: SwitchContext) -> [AutoWaypointCandidate] {
+        var result = existing.sorted { $0.alongM < $1.alongM }
+        // 안전 지점을 못 찾은 빈 구간의 가운데 위치(alongM). 같은 구간을 반복해서 다시 찾지 않는다.
+        var blocked: [Double] = []
+        while result.count < capAuto {
+            let anchors = [0.0] + result.map(\.alongM) + [base.distanceM]
+            var bestGap: (start: Double, end: Double, target: Double)?
+            for index in 0..<(anchors.count - 1) {
+                let start = anchors[index], end = anchors[index + 1]
+                let gap = end - start
+                guard gap >= freeGapFillM else { continue }
+                let target = (start + end) / 2
+                if blocked.contains(where: { abs($0 - target) < 1_000 }) { continue }
+                if bestGap == nil || gap > bestGap!.end - bestGap!.start {
+                    bestGap = (start, end, target)
+                }
+            }
+            guard let gap = bestGap else { break }
+            // 가운데 → 1/3 → 2/3 순서로 안전 지점(안내 지점·수동 경유지·기존 경유지 5km 안쪽 회피)을 찾는다.
+            let targets = [gap.target,
+                           gap.start + (gap.end - gap.start) / 3,
+                           gap.start + (gap.end - gap.start) * 2 / 3]
+            var picked: AutoWaypointCandidate?
+            for target in targets {
+                guard let pick = pickCandidate(in: base, targetM: target,
+                                               excluding: result.map(\.alongM)) else { continue }
+                let road = pick.road
+                let highway = isHighwayRoad(road)
+                let desired = appliedDesiredKm(highway: highway, context: context)
+                picked = AutoWaypointCandidate(
+                    alongM: pick.alongM, lat: pick.lat, lon: pick.lon, road: road,
+                    desiredSwitchKm: desired,
+                    switchKm: safeSwitchKm(alongM: pick.alongM, desiredKm: desired, highway: highway),
+                    highway: highway)
+                break
+            }
+            guard let picked else {
+                // 이 빈 구간에는 안전 지점이 없다. 다른 빈 구간을 찾고, 없으면 멈춘다.
+                blocked.append(gap.target)
+                continue
+            }
+            result.append(picked)
+            result.sort { $0.alongM < $1.alongM }
+        }
+        return result
+    }
+
+    /// 무료 도로(FREE) 유료 이탈 보강(0.7.192).
+    /// 유료 허용 재검색 경로(checkRoute)가 원본 무료 경로(base)에서 가장 멀리 벗어난 지점의 base 위 위치
+    /// 근처에서, 기존 자동 경유지와 2km 이상 떨어진 새 자동 경유지 후보 1곳을 고른다.
+    /// 안전 지점을 찾지 못하면 nil.
+    private static func tollDetourCandidate(base: RouteData, checkRoute: RouteData,
+                                            existing: [AutoWaypointCandidate],
+                                            context: SwitchContext) -> AutoWaypointCandidate? {
+        guard let peakAlong = mostDeviatedBaseAlongM(base: base, checkRoute: checkRoute) else { return nil }
+        // 이탈 거리가 가장 큰 지점 → 양옆 2.5km 순서로 안전 지점을 찾는다.
+        for target in [peakAlong, peakAlong - 2_500, peakAlong + 2_500] {
+            guard let pick = pickCandidate(in: base, targetM: target,
+                                           excluding: existing.map(\.alongM),
+                                           excludingM: tollDetourMinSpacingM) else { continue }
+            let road = pick.road
+            let highway = isHighwayRoad(road)
+            let desired = appliedDesiredKm(highway: highway, context: context)
+            return AutoWaypointCandidate(
+                alongM: pick.alongM, lat: pick.lat, lon: pick.lon, road: road,
+                desiredSwitchKm: desired,
+                switchKm: safeSwitchKm(alongM: pick.alongM, desiredKm: desired, highway: highway),
+                highway: highway)
+        }
+        return nil
+    }
+
+    /// 원본 무료 경로(base) 정점 중 유료 허용 재검색 경로(checkRoute)에서 가장 멀리 떨어진 정점의 alongM.
+    /// (두 경로가 가장 크게 갈라진 곳 = 유료 도로로 빠진 구간. 400m 미만 차이는 이탈로 보지 않는다.)
+    private static func mostDeviatedBaseAlongM(base: RouteData, checkRoute: RouteData) -> Double? {
+        let distances = distancesToRoute(from: base.points, to: [checkRoute])
+        guard distances.count == base.points.count,
+              let maxIndex = distances.indices.max(by: { distances[$0] < distances[$1] }),
+              distances[maxIndex] >= divergentPointMinDistM else { return nil }
+        return base.points[maxIndex].alongM
+    }
+
+    // MARK: 갈라진 구간 탐색·경유지 선정 (실차 부작용 6가지 방어)
+
+    /// 자동 경유지 후보 1점.
+    private struct AutoWaypointCandidate {
+        var alongM: Double
+        var lat: Double
+        var lon: Double
+        var road: String
+        /// 설정에서 정한(하한을 맞춘) 자동 전환 거리(km). 도로 유형에 따라 다르다.
+        var desiredSwitchKm: Double
+        /// 이 지점에 실제로 적용되는 자동 전환 거리(km). 가까우면 안전하게 줄인다.
+        var switchKm: Double
+        var highway: Bool
+        /// 다른 경로선까지의 최소 직선거리(m). 갈라진 구간 후보 우선순위에 쓴다.
+        var separation: Double = 0
+        /// 같은 구간 안 후보 점수(낮을수록 좋다).
+        var score: Double = 0
+    }
+
+    /// 자동 전환 거리 설정값 묶음.
+    private struct SwitchContext {
+        var autoSwitchKm: Double
+        var highwayAutoSwitchKm: Double
+    }
+
+    /// 다른 경로와 400m 이상 떨어진 연속 구간(정점 인덱스 범위).
+    private struct DivergentSegment {
+        var startIndex: Int
+        var endIndex: Int
+    }
+
+    /// 도로 이름이 고속도로(고속화도로)인지. 일반 도로인 남부순환로는 고속도로가 아니다.
+    private static func isHighwayRoad(_ road: String) -> Bool {
+        guard !road.isEmpty else { return false }
+        return highwayRoadKeywords.contains { road.contains($0) }
+    }
+
+    /// 도로 유형별 설정 전환 거리(km)에 하한(일반 1km / 고속도로 3km)을 맞춘 값.
+    private static func appliedDesiredKm(highway: Bool, context: SwitchContext) -> Double {
+        highway ? max(context.highwayAutoSwitchKm, highwayMinSwitchKm)
+                : max(context.autoSwitchKm, generalMinSwitchKm)
+    }
+
+    /// 그 지점에 실제로 적용할 자동 전환 거리(km).
+    /// 조기 자동 전환을 막기 위해 설정 거리 + 1km 이상 떨어진 지점에서는 설정값 그대로,
+    /// 너무 가까우면 alongM의 40%로 줄이되 도로 유형별 하한(1km/3km) 밑으로는 내리지 않는다.
+    private static func safeSwitchKm(alongM: Double, desiredKm: Double, highway: Bool) -> Double {
+        let floorKm = highway ? highwayMinSwitchKm : generalMinSwitchKm
+        if alongM >= desiredKm * 1000 + divergentSwitchLeadM {
+            return roundedKm(desiredKm)
+        }
+        let alongKm = alongM / 1000
+        let reduced = ((alongKm * 0.4) * 10).rounded() / 10
+        return roundedKm(min(desiredKm, max(floorKm, reduced)))
+    }
+
+    private static func roundedKm(_ km: Double) -> Double {
+        (km * 10).rounded() / 10
+    }
+
+    /// 자동 전환 거리를 화면 문구용으로 짧게(2km·1.2km).
+    private static func switchKmText(_ km: Double) -> String {
+        if abs(km - km.rounded()) < 0.01 { return "\(Int(km.rounded()))km" }
+        return String(format: "%.1fkm", km)
+    }
+
+    /// 팝업 주황 핀 안내에 붙는 전환 거리 문구.
+    /// 예: "2km 전 자동 전환", "고속도로 5km / 일반 1.2km 전 자동 전환".
+    private static func switchHint(kms: [Double], highways: [Bool]) -> String {
+        guard !kms.isEmpty else { return "" }
+        let labels = highways.map { $0 ? "고속도로" : "일반" }
+        let texts = kms.map(switchKmText)
+        if Set(labels).count == 1, Set(texts).count == 1 {
+            return "\(texts[0]) 전 자동 전환"
+        }
+        if Set(labels).count == 1 {
+            return "\(labels[0]) \(texts.joined(separator: " / ")) 전 자동 전환"
+        }
+        let pairs = zip(labels, texts).map { pair in "\(pair.0) \(pair.1)" }
+        return pairs.joined(separator: " / ") + " 전 자동 전환"
+    }
+
+    /// base의 정점마다 other 경로선들(샘플 점)까지의 최소 직선거리(m)를 구한다.
+    /// 비교는 기준점을 원점으로 한 등장방형 평면 근사(수십 km 범위에서 오차 수 m 이내)로 빠르게 한다.
+    private static func distancesToRoute(from points: [(lat: Double, lon: Double, alongM: Double)],
+                                         to others: [RouteData]) -> [Double] {
+        guard let origin = points.first else {
+            return [Double](repeating: 0, count: points.count)
+        }
+        let mPerLat = 111_320.0
+        let mPerLon = 111_320.0 * max(0.01, cos(origin.lat * .pi / 180))
+        var sampleX: [Double] = []
+        var sampleY: [Double] = []
+        for other in others {
+            for sample in sampledPoints(other, maxCount: divergentCompareSampleCount) {
+                sampleX.append((sample.lon - origin.lon) * mPerLon)
+                sampleY.append((sample.lat - origin.lat) * mPerLat)
+            }
+        }
+        guard !sampleX.isEmpty else {
+            return [Double](repeating: 0, count: points.count)
+        }
+        var result = [Double](repeating: 0, count: points.count)
+        for (index, point) in points.enumerated() {
+            let x = (point.lon - origin.lon) * mPerLon
+            let y = (point.lat - origin.lat) * mPerLat
+            var best = Double.greatestFiniteMagnitude
+            for j in 0..<sampleX.count {
+                let dx = x - sampleX[j]
+                let dy = y - sampleY[j]
+                let squared = dx * dx + dy * dy
+                if squared < best { best = squared }
+            }
+            result[index] = best == Double.greatestFiniteMagnitude ? 0 : sqrt(best)
+        }
+        return result
+    }
+
+    /// base 정점 중 other 경로선과의 최소 거리가 400m 이상인 연속 구간(segment)을 모두 뽑는다.
+    private static func divergentSegments(in base: RouteData, distances: [Double]) -> [DivergentSegment] {
+        let points = base.points
+        guard points.count == distances.count, points.count > 1 else { return [] }
+        var segments: [DivergentSegment] = []
+        var runStart: Int?
+        for index in 0..<points.count {
+            if distances[index] >= divergentPointMinDistM {
+                if runStart == nil { runStart = index }
+            } else if let start = runStart {
+                if index - 1 > start {
+                    segments.append(DivergentSegment(startIndex: start, endIndex: index - 1))
+                }
+                runStart = nil
+            }
+        }
+        if let start = runStart, points.count - 1 > start {
+            segments.append(DivergentSegment(startIndex: start, endIndex: points.count - 1))
+        }
+        return segments
+    }
+
+    private static func segmentLengthM(_ segment: DivergentSegment, in base: RouteData) -> Double {
+        base.points[segment.endIndex].alongM - base.points[segment.startIndex].alongM
+    }
+
+    /// 갈라진 구간에서 자동 경유지 후보 세트(시도 순서)를 만든다.
+    /// - 연속 갈라진 구간마다 가장 좋은 후보 1개씩 고르고, 서로 3km 이상 떨어진 것만 남긴다.
+    /// - 12km 이상 길게 이어지는 갈라진 구간은 앞쪽(구간 시작~기존 핀 또는 구간 40% 부근)에 안전 핀 1곳을
+    ///   더 꽂는다(0.8.1, 갈라진 구간당 1곳 · capAuto 상한 유지).
+    /// - 핀 수 = max(거리별 기본 개수, 갈라진 구간 후보 수), 상한은 무료 도로(FREE) min(6, 남은 경유지 자리) ·
+    ///   그 외 후보 min(4, 남은 경유지 자리).
+    /// - 가장 크게 갈라진 구간들 조합 → 상위 절반(최소 2곳) → 상위 1곳, 중복을 뺀 최대 3세트로 축소 검증한다.
+    /// - 무료 도로(FREE)는 한 곳씩 줄여 가는 순서(top → top-1 → … → 2 → 1) 세트로 검증한다(0.7.188).
+    /// - 안내 지점 여백은 800m → 후보가 없을 때만 300m까지 완화한다(0m로 풀지 않는다).
+    /// - 설정 전환 거리 + 1km 이상 떨어진 지점을 우선하고, 구간 전체가 더 가까우면
+    ///   출발지 1.5km 이상 지점을 고르되 그 경유지의 switchKm을 안전하게 줄인다.
+    /// - 안전한 지점을 하나도 못 찾으면 빈 배열(합쳐진 구간 50%로 대체하지 않는다).
+    private static func divergentCandidateSets(in base: RouteData, others: [RouteData],
+                                               wanted: Int, capAuto: Int, slots: Int,
+                                               priority: String,
+                                               context: SwitchContext) -> [[AutoWaypointCandidate]] {
+        guard slots >= 1 else { return [] }
+        let distances = distancesToRoute(from: base.points, to: others)
+        let all = divergentSegments(in: base, distances: distances)
+        // 짧은 노이즈 구간 제거를 위해 구간 길이 500m 이상을 우선한다.
+        let long = all.filter { segmentLengthM($0, in: base) >= divergentSegmentMinLenM }
+        let segments = long.isEmpty ? all : long
+        guard !segments.isEmpty else { return [] }
+
+        var picked: [AutoWaypointCandidate] = []
+        // 800m 여백 → 300m 여백 순서. 각 여백에서 조기 전환 방지 거리를 충족하는 지점을 먼저 찾고,
+        // 없으면 그 여백 안에서 가까운 지점을 골라 switchKm을 안전하게 줄인다.
+        for margin in [guideAvoidM, relaxedGuideAvoidM] {
+            let lead = bestCandidatePerSegment(in: base, segments: segments, distances: distances,
+                                               guideMarginM: margin, requireLead: true,
+                                               excluding: [], context: context)
+            if !lead.isEmpty { picked = lead; break }
+            let relaxed = bestCandidatePerSegment(in: base, segments: segments, distances: distances,
+                                                  guideMarginM: margin, requireLead: false,
+                                                  excluding: [], context: context)
+            if !relaxed.isEmpty { picked = relaxed; break }
+        }
+        guard !picked.isEmpty else { return [] }
+
+        // 다른 경로와 더 크게 벌어진(분리도가 큰) 후보를 우선, 같으면 점수가 낮은 쪽.
+        let ranked = picked.sorted { a, b in
+            if abs(a.separation - b.separation) > 1 { return a.separation > b.separation }
+            return a.score < b.score
+        }
+        // 각 갈라진 구간에서 고른 후보 중 서로 최소 3km 이상 떨어진 것만 남긴다(가장 크게 갈라진 구간 우선).
+        var selected: [AutoWaypointCandidate] = []
+        for candidate in ranked {
+            if selected.contains(where: { abs($0.alongM - candidate.alongM) < divergentSpacingM }) { continue }
+            selected.append(candidate)
+        }
+        guard !selected.isEmpty else { return [] }
+
+        // 긴 이탈 구간 앞쪽 보강(0.8.1): 12km 이상 한 덩어리로 갈라진 구간은 최대 이격 지점 1곳만으로는
+        // 앞쪽이 비므로(예: 무료 도로 28.6km에서 초반 핀 없이 1곳만 찍힘), 기존 핀 앞쪽에 안전 핀 1곳을
+        // 더 꽂는다. 갈라진 구간당 1곳, 전체는 capAuto(무료 6곳 · 그 외 4곳)를 넘지 않는다.
+        if selected.count < capAuto {
+            var extra: [AutoWaypointCandidate] = []
+            let longSegments = segments
+                .filter { segmentLengthM($0, in: base) >= longDivergentSegmentM }
+                .sorted { segmentLengthM($0, in: base) > segmentLengthM($1, in: base) }
+            for segment in longSegments where selected.count + extra.count < capAuto {
+                if let front = frontPinOfLongSegment(in: base, segment: segment,
+                                                     distances: distances,
+                                                     existing: selected + extra,
+                                                     context: context) {
+                    extra.append(front)
+                }
+            }
+            selected.append(contentsOf: extra)
+        }
+
+        // 거리별 기본 개수(10km+ 1곳 · 30km+ 2곳 · 70km+ 3곳 · 120km+ 4곳)와 갈라진 구간 후보 수 중 큰 쪽만큼 핀을 꽂는다.
+        // 상한 capAuto는 무료 도로(FREE) min(6, 남은 경유지 자리) · 그 외 min(4, 남은 경유지 자리) — 수동 경유지 자리를 보존한다.
+        let desiredPins = min(capAuto, max(wanted, selected.count))
+        let top = Array(selected.prefix(desiredPins))
+        guard !top.isEmpty else { return [] }
+
+        // 검증 순서: 가장 크게 갈라진 구간들(최대 desiredPins곳, FREE는 6곳까지) 조합
+        // → 상위 절반(최소 2곳) → 상위 1곳. 중복을 뺀 최대 3세트라
+        // 검증 시도(option()의 maxValidationAttempts 캡) 안에 안전하게 작아진다.
+        // 무료 도로(FREE)는 급락하지 않도록 top → top-1 → top-2 → … → 2 → 1 순서로 한 곳씩 줄인다(0.7.188).
+        var counts: [Int] = []
+        if priority == "FREE" {
+            for count in stride(from: top.count, through: 1, by: -1) {
+                counts.append(count)
+            }
+        } else {
+            for count in [top.count, max(2, top.count / 2), 1]
+            where count <= top.count && !counts.contains(count) {
+                counts.append(count)
+            }
+        }
+        var sets: [[AutoWaypointCandidate]] = []
+        for count in counts {
+            let subset = Array(top.prefix(count)).sorted { $0.alongM < $1.alongM }
+            sets.append(subset)
+        }
+        return sets
+    }
+
+    /// 긴 갈라진 구간(12km 이상) 앞쪽에 안전 핀 1곳을 고른다(0.8.1).
+    /// 구간 시작 ~ (기존 핀 또는 구간 40% 지점) 창 안에서 갈라진 구간 선택과 같은 규칙으로 고른다.
+    /// - 출발·도착 1.5km 회피(divergentEndAvoidM), 안내 지점 여백 800m → 300m 완화,
+    ///   기존 핀과 3km 이상 간격(divergentSpacingM)을 그대로 지킨다.
+    /// - 앞쪽 창이 3km보다 좁거나 안전 지점이 없으면 nil(핀을 억지로 넣지 않는다).
+    private static func frontPinOfLongSegment(in base: RouteData,
+                                              segment: DivergentSegment,
+                                              distances: [Double],
+                                              existing: [AutoWaypointCandidate],
+                                              context: SwitchContext) -> AutoWaypointCandidate? {
+        let segStart = base.points[segment.startIndex].alongM
+        let segEnd = base.points[segment.endIndex].alongM
+        let segLen = segEnd - segStart
+        guard segLen >= longDivergentSegmentM else { return nil }
+        let inSegment = existing.filter { $0.alongM >= segStart && $0.alongM <= segEnd }
+        let boundary = inSegment.map(\.alongM).min() ?? segEnd
+        let frontEnd = min(boundary, segStart + segLen * 0.4)
+        guard frontEnd - segStart >= divergentSpacingM else { return nil }
+        var frontEndIndex = segment.startIndex
+        for index in segment.startIndex...segment.endIndex where base.points[index].alongM <= frontEnd {
+            frontEndIndex = index
+        }
+        guard frontEndIndex > segment.startIndex else { return nil }
+        let frontSegment = DivergentSegment(startIndex: segment.startIndex, endIndex: frontEndIndex)
+        let excluding = existing.map(\.alongM)
+        for margin in [guideAvoidM, relaxedGuideAvoidM] {
+            if let lead = bestCandidatePerSegment(in: base, segments: [frontSegment],
+                                                  distances: distances,
+                                                  guideMarginM: margin, requireLead: true,
+                                                  excluding: excluding, context: context).first {
+                return lead
+            }
+            if let relaxed = bestCandidatePerSegment(in: base, segments: [frontSegment],
+                                                     distances: distances,
+                                                     guideMarginM: margin, requireLead: false,
+                                                     excluding: excluding, context: context).first {
+                return relaxed
+            }
+        }
+        return nil
+    }
+
+    /// 각 갈라진 구간에서 가장 좋은 후보 1점씩 고른다.
+    /// 구간 안 정점은 최대 divergentSegmentSampleCap개로 솎아 검사한다.
+    private static func bestCandidatePerSegment(in base: RouteData,
+                                                segments: [DivergentSegment],
+                                                distances: [Double],
+                                                guideMarginM: Double,
+                                                requireLead: Bool,
+                                                excluding: [Double],
+                                                context: SwitchContext) -> [AutoWaypointCandidate] {
+        var result: [AutoWaypointCandidate] = []
+        for segment in segments {
+            let count = segment.endIndex - segment.startIndex + 1
+            let step = max(1, count / divergentSegmentSampleCap)
+            var pool: [(dist: Double, alongM: Double, lat: Double, lon: Double)] = []
+            var index = segment.startIndex
+            while index <= segment.endIndex {
+                let point = base.points[index]
+                let along = point.alongM
+                if along > divergentEndAvoidM, along < base.distanceM - divergentEndAvoidM,
+                   !base.guideAlongM.contains(where: { abs($0 - along) < guideMarginM }),
+                   !base.sectionBoundsM.contains(where: { abs($0 - along) < endAvoidM }),
+                   !excluding.contains(where: { abs($0 - along) < divergentSpacingM }) {
+                    let road = roadName(in: base, at: along)
+                    let highway = isHighwayRoad(road)
+                    let desired = appliedDesiredKm(highway: highway, context: context)
+                    if !requireLead || along >= desired * 1000 + divergentSwitchLeadM {
+                        pool.append((distances[index], along, point.lat, point.lon))
+                    }
+                }
+                if index == segment.endIndex { break }
+                index = min(segment.endIndex, index + step)
+            }
+            guard !pool.isEmpty else { continue }
+            let reference = pool.map(\.dist).max() ?? 0
+            var best: AutoWaypointCandidate?
+            for item in pool {
+                let road = roadName(in: base, at: item.alongM)
+                let highway = isHighwayRoad(road)
+                let desired = appliedDesiredKm(highway: highway, context: context)
+                var score = reference - item.dist
+                // 도로명이 전후 500m 이어지는 본선 우선(고가·측도 회피).
+                if !road.isEmpty,
+                   roadName(in: base, at: item.alongM - 500) == road,
+                   roadName(in: base, at: item.alongM + 500) == road {
+                    score -= 1_500
+                }
+                // 전후 300m 방위 변화가 작은 직선 구간 우선(분기·U턴 회피).
+                if let before = pointAt(in: base, alongM: item.alongM - 300),
+                   let after = pointAt(in: base, alongM: item.alongM + 300) {
+                    let turn = bearingChange(before: before, mid: (item.lat, item.lon), after: after)
+                    if turn > 25 { score += 3_000 } else if turn > 12 { score += 1_000 }
+                }
+                let candidate = AutoWaypointCandidate(
+                    alongM: item.alongM, lat: item.lat, lon: item.lon, road: road,
+                    desiredSwitchKm: desired,
+                    switchKm: safeSwitchKm(alongM: item.alongM, desiredKm: desired, highway: highway),
+                    highway: highway,
+                    separation: item.dist, score: score)
+                if best == nil || score < best!.score { best = candidate }
+            }
+            if let best { result.append(best) }
+        }
+        return result
+    }
+
+    /// 두 경로가 지도에서 가장 크게 갈라지는 거리(m) = 최대 이격 거리.
+    /// 경로 A의 샘플 점마다 경로 B의 샘플 점까지 최소 거리를 구해 그 최대값(sepA)을 잡고,
+    /// B에서 A까지 같은 방식으로 구한 값(sepB)과 비교해 큰 쪽을 돌려준다.
+    private static func maxSeparation(between a: RouteData, and b: RouteData) -> Double {
+        let aSamples = sampledPoints(a, maxCount: comparisonSampleCount)
+        let bSamples = sampledPoints(b, maxCount: comparisonSampleCount)
+        guard !aSamples.isEmpty, !bSamples.isEmpty else { return 0 }
+        func peak(from source: [(lat: Double, lon: Double, alongM: Double)],
+                  to target: [(lat: Double, lon: Double, alongM: Double)]) -> Double {
+            var result = 0.0
+            for point in source {
+                let distance = minDistanceToRoute(lat: point.lat, lon: point.lon, samples: target)
+                if distance > result { result = distance }
+            }
+            return result
+        }
+        return max(peak(from: aSamples, to: bSamples), peak(from: bSamples, to: aSamples))
+    }
+
+    /// 경로 정점을 비교용으로 최대 `comparisonSampleCount`개까지 고르게 솎아 낸다.
+    private static func sampledPoints(_ route: RouteData, maxCount: Int)
+        -> [(lat: Double, lon: Double, alongM: Double)] {
+        let points = route.points
+        guard maxCount > 1, points.count > maxCount else { return points }
+        let stride = Double(points.count - 1) / Double(maxCount - 1)
+        var result: [(lat: Double, lon: Double, alongM: Double)] = []
+        result.reserveCapacity(maxCount + 1)
+        for index in 0..<maxCount {
+            let picked = points[min(points.count - 1, Int((Double(index) * stride).rounded()))]
+            if let last = result.last, last.alongM == picked.alongM { continue }
+            result.append(picked)
+        }
+        if let last = points.last, result.last?.alongM != last.alongM { result.append(last) }
+        return result
+    }
+
+    /// 한 지점에서 다른 경로 샘플 점들까지의 최소 직선 거리(m).
+    private static func minDistanceToRoute(lat: Double, lon: Double,
+                                           samples: [(lat: Double, lon: Double, alongM: Double)]) -> Double {
+        var best = Double.greatestFiniteMagnitude
+        for sample in samples {
+            let distance = straightDistanceM(lat1: lat, lon1: lon, lat2: sample.lat, lon2: sample.lon)
+            if distance < best { best = distance }
+        }
+        return best == Double.greatestFiniteMagnitude ? 0 : best
+    }
+
+    /// 두 좌표 사이 직선 거리(m).
+    private static func straightDistanceM(lat1: Double, lon1: Double,
+                                          lat2: Double, lon2: Double) -> Double {
+        let earthRadius = 6_371_000.0
+        let phi1 = lat1 * .pi / 180
+        let phi2 = lat2 * .pi / 180
+        let dPhi = (lat2 - lat1) * .pi / 180
+        let dLambda = (lon2 - lon1) * .pi / 180
+        let h = sin(dPhi / 2) * sin(dPhi / 2)
+            + cos(phi1) * cos(phi2) * sin(dLambda / 2) * sin(dLambda / 2)
+        return 2 * earthRadius * atan2(sqrt(h), sqrt(max(0, 1 - h)))
+    }
+
+    private static func roadName(in route: RouteData, at alongM: Double) -> String {
+        route.roads.first { alongM >= $0.startM && alongM <= $0.endM }?.name ?? ""
+    }
+
+    private static func pointAt(in route: RouteData, alongM: Double) -> (lat: Double, lon: Double)? {
+        route.points.min { abs($0.alongM - alongM) < abs($1.alongM - alongM) }
+            .map { ($0.lat, $0.lon) }
+    }
+
+    private static func bearingChange(before: (lat: Double, lon: Double),
+                                      mid: (lat: Double, lon: Double),
+                                      after: (lat: Double, lon: Double)) -> Double {
+        func bearing(_ a: (lat: Double, lon: Double), _ b: (lat: Double, lon: Double)) -> Double {
+            let dLon = (b.lon - a.lon) * .pi / 180
+            let lat1 = a.lat * .pi / 180, lat2 = b.lat * .pi / 180
+            let y = sin(dLon) * cos(lat2)
+            let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+            return atan2(y, x) * 180 / .pi
+        }
+        var diff = abs(bearing(mid, after) - bearing(before, mid))
+        if diff > 180 { diff = 360 - diff }
+        return diff
+    }
+
+    /// 단순 경로 확인용 결과(0.7.182). 후보 비교·자동 경유지 없이 한 경로의 선과 요약만 담는다.
+    struct PreviewRoute {
+        var polyline: [CLLocationCoordinate2D]
+        var distanceMeters: Double
+        var durationSeconds: Double
+    }
+
+    /// 경로 확인 미리보기 결과. 실패 사유를 짧게 돌려주어 안내 문구에 쓴다.
+    enum PreviewOutcome {
+        case success(PreviewRoute)
+        case failed(reason: String)
+    }
+
+    /// 출발지→경유지→목적지의 단순 경로 확인용 카카오 추천 경로 한 건을 받는다(0.7.182).
+    /// 추천/최단 후보 비교나 자동 경유지 등록은 하지 않고 지도에 그릴 선과 거리·시간만 돌려준다.
+    /// `priority`(0.7.190)가 "FREE"면 유료도로 제외(avoid=toll) 추천 경로, "TIME"이면 최단 시간,
+    /// 그 밖에는 추천(큰길 우선)으로 요청한다.
+    static func previewRoute(origin: DestinationPlace, waypoints: [DestinationPlace],
+                             destination: DestinationPlace, apiKey: String,
+                             priority: String = "RECOMMEND") async -> PreviewOutcome {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return .failed(reason: "카카오 REST API 키 없음") }
+        let fetchPriority: String
+        let avoid: String?
+        if priority == "FREE" {
+            fetchPriority = "RECOMMEND"
+            avoid = "toll"
+        } else if priority == "TIME" {
+            fetchPriority = "TIME"
+            avoid = nil
+        } else {
+            fetchPriority = "RECOMMEND"
+            avoid = nil
+        }
+        let outcome = await fetch(originLat: origin.latitude, originLon: origin.longitude,
+                                  waypoints: waypoints, final: destination,
+                                  apiKey: key, priority: fetchPriority, avoid: avoid)
+        guard let route = outcome.route, !route.points.isEmpty else {
+            return .failed(reason: outcome.reason ?? "경로를 불러오지 못했어요")
+        }
+        return .success(PreviewRoute(
+            polyline: route.points.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) },
+            distanceMeters: route.distanceM,
+            durationSeconds: route.durationSec))
+    }
+
+    /// 후보 id(RECOMMEND·TIME·FREE)를 카카오 길찾기 priority 파라미터로 바꾼다.
+    /// 무료 도로(FREE)도 추천(RECOMMEND) 우선순위로 요청한다(초기 후보만 avoid=toll, 재경로 검증은 avoid 없이 유료 허용).
+    private static func apiPriority(for priority: String) -> String {
+        priority == "TIME" ? "TIME" : "RECOMMEND"
+    }
+
+    /// 팝업 카드에 보여 줄 후보 이름.
+    private static func candidateLabel(for priority: String) -> String {
+        switch priority {
+        case "RECOMMEND": return "추천 (큰길 우선)"
+        case "TIME": return "최단 시간"
+        case "FREE": return "무료 도로"
+        default: return priority
+        }
+    }
+
+    /// 동일 경로 안내 문구에 쓸 짧은 후보 이름.
+    private static func noticeLabel(for priority: String) -> String {
+        switch priority {
+        case "RECOMMEND": return "추천(큰길 우선)"
+        case "TIME": return "최단 시간"
+        case "FREE": return "무료 도로"
+        default: return priority
+        }
+    }
+
+    /// 후보 경로 목록에서 완전히 동일한 경로(최대 이격 100m 미만 · 거리 차 100m 이내 · 시간 차 30초 이내)를
+    /// 하나로 묶는다. 반환: 표시할 대표 인덱스 순서(첫 등장 순)와 동일 안내 문구.
+    private static func identicalRouteGroups(_ bases: [(id: String, base: RouteData)])
+        -> (representativeIndices: [Int], notice: String?) {
+        var groups: [[Int]] = []
+        for (index, item) in bases.enumerated() {
+            if let g = groups.firstIndex(where: { group in
+                guard let first = group.first else { return false }
+                let rep = bases[first].base
+                return maxSeparation(between: rep, and: item.base) < identicalMaxSepM
+                    && abs(rep.distanceM - item.base.distanceM) <= identicalDistanceToleranceM
+                    && abs(rep.durationSec - item.base.durationSec) <= identicalDurationToleranceSec
+            }) {
+                groups[g].append(index)
+            } else {
+                groups.append([index])
+            }
+        }
+        let representatives = groups.compactMap { $0.first }
+        let notices: [String] = groups.compactMap { group in
+            guard group.count >= 2 else { return nil }
+            let labels = group.map { noticeLabel(for: bases[$0].id) }
+            if group.count >= 3 {
+                return "\(labels.joined(separator: "·")) 경로가 동일해 하나만 표시해요"
+            }
+            // 동일해 합친 둘 말에 다른 후보가 남아 있으면 "하나만"을 붙이지 않고 솔직하게 쓴다.
+            return representatives.count == 1
+                ? "\(labels[0])과 \(labels[1]) 경로가 동일해 하나만 표시해요"
+                : "\(labels[0])과 \(labels[1]) 경로가 동일해요"
+        }
+        return (representatives, notices.isEmpty ? nil : notices.joined(separator: " / "))
+    }
+
+    /// 카카오 길찾기 1회 호출. 실패 사유를 버리지 않고 FetchOutcome으로 돌려준다.
+    /// - 요청 파라미터: origin=경도,위도 / destination=경도,위도 / waypoints=경도,위도|... / priority=RECOMMEND|TIME.
+    /// - HTTP 상태 코드를 확인하고, 카카오 result_code != 0 이면 오류 문구(result_msg)를 함께 남긴다.
+    /// - 시간 초과는 이미 충분히 기다렸으므로 다시 보내지 않고, 그 밖의 연결 오류만 0.3초 뒤 한 번 재시도한다.
+    private static func fetch(originLat: Double, originLon: Double,
+                              waypoints: [DestinationPlace], final: DestinationPlace,
+                              apiKey: String, priority: String = "RECOMMEND",
+                              avoid: String? = nil) async -> FetchOutcome {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return FetchOutcome.fail("REST API 키 없음")
+        }
+        var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
+        var items = [
+            URLQueryItem(name: "origin", value: "\(originLon),\(originLat)"),
+            URLQueryItem(name: "destination", value: "\(final.longitude),\(final.latitude)"),
+            URLQueryItem(name: "priority", value: priority),
+            URLQueryItem(name: "summary", value: "false"),
+        ]
+        if !waypoints.isEmpty {
+            items.append(URLQueryItem(
+                name: "waypoints",
+                value: waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: "|")))
+        }
+        if let avoid, !avoid.isEmpty {
+            items.append(URLQueryItem(name: "avoid", value: avoid))
+        }
+        components.queryItems = items
+        guard let url = components.url else {
+            return FetchOutcome.fail("요청 주소 생성 실패")
+        }
+        var request = URLRequest(url: url)
+        request.setValue("KakaoAK \(key)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = routeFetchTimeoutSec
+
+        var data: Data?
+        var failureReason = "네트워크 오류"
+        var failureDetail = "네트워크 오류"
+        for attempt in 0..<2 {
+            do {
+                let (body, response) = try await URLSession.shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status) else {
+                    // HTTP 오류는 재시도하지 않는다. 본문에 카카오 오류 문구가 있으면 붙인다.
+                    let message = kakaoErrorMessage(in: body)
+                    return FetchOutcome.fail("HTTP \(status)",
+                                             detail: "HTTP \(status)\(message.isEmpty ? "" : " · \(message)")")
+                }
+                data = body
+                break
+            } catch {
+                let urlError = error as? URLError
+                let code = urlError?.code
+                let shortReason: String
+                switch code {
+                case .some(.timedOut): shortReason = "네트워크 시간 초과"
+                case .some(.notConnectedToInternet): shortReason = "인터넷 연결 없음"
+                case .some(.networkConnectionLost): shortReason = "네트워크 끊김"
+                case .some(.cannotConnectToHost), .some(.cannotFindHost), .some(.dnsLookupFailed):
+                    shortReason = "서버 연결 실패"
+                default: shortReason = "네트워크 오류(\(code?.rawValue ?? -1))"
+                }
+                let detail = "\(shortReason) · \(error.localizedDescription)(URLError \(code?.rawValue ?? -1))"
+                if code == .cancelled {
+                    return FetchOutcome.fail("요청 취소", detail: detail, network: true)
+                }
+                let retried = attempt > 0
+                failureReason = retried ? shortReason + " · 재시도 후 실패" : shortReason
+                failureDetail = retried ? detail + " · 재시도 후 실패" : detail
+                if attempt == 0 && code != .timedOut {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                break
+            }
+        }
+        guard let data else {
+            return FetchOutcome.fail(failureReason, detail: failureDetail, network: true)
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return FetchOutcome.fail("응답 해석 실패", detail: "응답 해석 실패(\(data.count)B)")
+        }
+        guard let routes = json["routes"] as? [[String: Any]], let route = routes.first else {
+            let message = kakaoErrorMessage(in: data)
+            return FetchOutcome.fail("카카오 경로 응답 없음",
+                                     detail: "카카오 경로 응답 없음\(message.isEmpty ? "" : " · \(message)")")
+        }
+        let resultCode = (route["result_code"] as? NSNumber)?.intValue ?? -1
+        guard resultCode == 0 else {
+            let message = (route["result_msg"] as? String) ?? kakaoErrorMessage(in: data)
+            return FetchOutcome.fail("카카오 결과 \(resultCode)",
+                                     detail: "카카오 result_code \(resultCode)\(message.isEmpty ? "" : " · \(message)")")
+        }
+        guard let summary = route["summary"] as? [String: Any],
+              let sections = route["sections"] as? [[String: Any]] else {
+            return FetchOutcome.fail("카카오 경로 본문 없음")
+        }
+
+        var points: [(lat: Double, lon: Double, alongM: Double)] = []
+        var roads: [(name: String, startM: Double, endM: Double)] = []
+        var guideAlongM: [Double] = []
+        var sectionBoundsM: [Double] = []
+        var running = 0.0
+        var last: (lat: Double, lon: Double)?
+        func appendPoint(lat: Double, lon: Double) {
+            if let last {
+                let step = CLLocation(latitude: last.lat, longitude: last.lon)
+                    .distance(from: CLLocation(latitude: lat, longitude: lon))
+                if step < 1 { return }
+                running += step
+            }
+            last = (lat, lon)
+            points.append((lat, lon, running))
+        }
+        for (sectionIndex, section) in sections.enumerated() {
+            for road in section["roads"] as? [[String: Any]] ?? [] {
+                let start = running
+                let vertexes = road["vertexes"] as? [Any] ?? []
+                var i = 0
+                while i + 1 < vertexes.count {
+                    if let x = (vertexes[i] as? NSNumber)?.doubleValue,
+                       let y = (vertexes[i + 1] as? NSNumber)?.doubleValue {
+                        appendPoint(lat: y, lon: x)
+                    }
+                    i += 2
+                }
+                roads.append((road["name"] as? String ?? "", start, running))
+            }
+            for guide in section["guides"] as? [[String: Any]] ?? [] {
+                guard let gx = (guide["x"] as? NSNumber)?.doubleValue,
+                      let gy = (guide["y"] as? NSNumber)?.doubleValue,
+                      let nearest = points.min(by: {
+                          ($0.lat - gy) * ($0.lat - gy) + ($0.lon - gx) * ($0.lon - gx)
+                          < ($1.lat - gy) * ($1.lat - gy) + ($1.lon - gx) * ($1.lon - gx)
+                      }) else { continue }
+                guideAlongM.append(nearest.alongM)
+            }
+            if sectionIndex < sections.count - 1 {
+                sectionBoundsM.append(running)
+            }
+        }
+        guard points.count > 2 else {
+            return FetchOutcome.fail("카카오 경로 좌표 부족", detail: "카카오 경로 좌표 부족(\(points.count)점)")
+        }
+        // 유료 도로 요금(summary.fare.toll, 원). 무료 도로(FREE) 재경로 검증이 0원인지 확인한다(0.7.188).
+        let tollFare = ((summary["fare"] as? [String: Any])?["toll"] as? NSNumber)?.intValue
+        let routeData = RouteData(distanceM: (summary["distance"] as? NSNumber)?.doubleValue ?? running,
+                                  durationSec: (summary["duration"] as? NSNumber)?.doubleValue ?? 0,
+                                  points: points, roads: roads,
+                                  guideAlongM: guideAlongM, sectionBoundsM: sectionBoundsM,
+                                  tollFare: tollFare)
+        return FetchOutcome.ok(routeData)
+    }
+
+    /// 카카오 오류 응답 본문에서 짧은 오류 문구를 꺼낸다(msg · message · error.message).
+    private static func kakaoErrorMessage(in data: Data) -> String {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "" }
+        if let msg = json["msg"] as? String, !msg.isEmpty { return msg }
+        if let message = json["message"] as? String, !message.isEmpty { return message }
+        if let error = json["error"] as? [String: Any], let message = error["message"] as? String,
+           !message.isEmpty {
+            return message
+        }
+        return ""
+    }
+}
+
+// MARK: - 추천경로 확인 팝업
+
+/// 추천경로 계획과 전송에 필요한 값을 묶어 지도 확인 팝업에 넘긴다.
+struct PendingRoutePlan: Identifiable {
+    var id = UUID()
+    /// 비교할 경로 후보(추천·최단 시간, 1~2개). 중복이면 1개만.
+    var options: [KakaoRecommendedRoutePlanner.RouteOption]
+    /// 팝업이 처음 선택해 둘 후보 id(소요 시간이 더 짧은 쪽).
+    var defaultOptionID: String
+    /// 사용자가 원래 고른 수동 경유지. '경유지 없이 전송'에 그대로 쓴다.
+    var manualWaypoints: [StopDraft]
+    var finalStop: StopDraft
+    /// 동일한 경로라 합쳐진 후보가 있을 때의 안내 문구(0.7.183).
+    var identicalNotice: String? = nil
+    /// 후보 id로 경로를 찾는다.
+    func option(id: String) -> KakaoRecommendedRoutePlanner.RouteOption? {
+        options.first { $0.id == id }
+    }
+
+    /// 기본 선택 후보(소요 시간이 더 짧은 쪽).
+    var defaultOption: KakaoRecommendedRoutePlanner.RouteOption {
+        option(id: defaultOptionID) ?? options[0]
+    }
+}
+
+/// 지도에 그릴 경로 후보 1개(경로선 좌표 + 그 후보의 자동 경유지).
+struct RouteCandidateOverlay: Identifiable {
+    var id: String
+    var points: [CLLocationCoordinate2D]
+    var autoWaypoints: [CLLocationCoordinate2D]
+}
+
+/// 카카오 추천경로(추천·최단 시간·무료 도로)를 지도에서 비교·선택하는 팝업.
+/// 후보마다 고정 색이 있다(추천=파랑, 최단 시간=연보라, 무료 도로=민트). 선택한 후보의 경로는
+/// 두껍고 선명하게, 다른 후보는 같은 색의 얇은 반투명 선으로 함께 보여 준다.
+/// 주황 핀은 선택한 경로의 자동 경유지, 빨강 핀은 최종 목적지다.
+struct RouteCompareSheet: View {
+    var pending: PendingRoutePlan
+    /// 설정에 입력한 카카오 네이티브 앱 키. 팝업 지도(KNSDK)를 초기화할 때 쓴다.
+    var nativeAppKey: String = ""
+    /// 차량 BLE 연결 상태(0.7.179). 끊겨 있으면 전송 버튼을 흐리게 표시하고 탭 시 안내만 띄운다.
+    var vehicleConnected: Bool = true
+    /// 실제 전송 중인지(중복 전송 방지). 0.7.179.
+    var isSendingDestination: Bool = false
+    var onSend: (KakaoRecommendedRoutePlanner.RouteOption) -> Void
+    var onSendWithoutAuto: () -> Void
+    var onCancel: () -> Void
+
+    /// 사용자가 카드로 고른 후보 id. nil이면 기본 선택(소요 시간이 더 짧은 쪽).
+    @State private var selectedID: String?
+    /// 차량 미연결 상태에서 전송 버튼을 눌렀을 때 버튼 위에 보여 줄 안내 배너.
+    @State private var sendNotice: String?
+    @State private var sendNoticeSeq = 0
+
+    private var selectedOption: KakaoRecommendedRoutePlanner.RouteOption {
+        if let selectedID, let picked = pending.option(id: selectedID) { return picked }
+        return pending.defaultOption
+    }
+
+    private var candidateOverlays: [RouteCandidateOverlay] {
+        pending.options.map { option in
+            RouteCandidateOverlay(
+                id: option.id,
+                points: option.polyline,
+                autoWaypoints: option.autoWaypoints.map {
+                    CLLocationCoordinate2D(latitude: $0.place.latitude,
+                                           longitude: $0.place.longitude)
+                })
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("추천경로 확인")
+                .font(.system(size: 20, weight: .heavy))
+                .foregroundStyle(DriveTheme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            RouteCompareMapView(candidates: candidateOverlays,
+                                selectedID: selectedOption.id,
+                                destination: CLLocationCoordinate2D(
+                                    latitude: pending.finalStop.place.latitude,
+                                    longitude: pending.finalStop.place.longitude),
+                                nativeAppKey: nativeAppKey)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 8) {
+                if pending.options.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(pending.options) { option in
+                            optionCard(option, compact: pending.options.count >= 3)
+                        }
+                    }
+                } else {
+                    singleOptionRow(selectedOption)
+                }
+                // 무료 도로(FREE)에 유료 구간이 불가피하게 남을 때만 보여 주는 통행료 안내 한 줄(0.8.0).
+                if let tollNotice = tollNoticeText(selectedOption) {
+                    Text(tollNotice)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DriveTheme.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let notice = pending.identicalNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(DriveTheme.green)
+                        Text(notice)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DriveTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Image(systemName: "mappin.circle.fill")
+                        .foregroundStyle(DriveTheme.orange)
+                    Text(orangePinText(selectedOption))
+                        .font(.system(size: 13))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                }
+                Text("경유지 지정이 잘못됐을 수 있으니 지도에서 경로를 확인한 뒤 전송해 주세요.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(spacing: 8) {
+                if let sendNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(DriveTheme.orange)
+                        Text(sendNotice)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DriveTheme.textPrimary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(DriveTheme.cardRaised)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(DriveTheme.stroke, lineWidth: 1))
+                    .transition(.opacity)
+                }
+                routeWarningBanner(selectedOption)
+                DrivePrimaryButton(title: "이 경로로 전송", tint: DriveTheme.blue,
+                                   enabled: !isSendingDestination,
+                                   dimmed: !vehicleConnected) {
+                    guard vehicleConnected else {
+                        showSendNotice("차량이 연결되어 있지 않아요")
+                        return
+                    }
+                    onSend(selectedOption)
+                }
+                DriveSecondaryButton(title: "경유지 없이 전송", dimmed: !vehicleConnected) {
+                    guard vehicleConnected else {
+                        showSendNotice("차량이 연결되어 있지 않아요")
+                        return
+                    }
+                    onSendWithoutAuto()
+                }
+                DriveTextButton(title: "취소", tint: DriveTheme.textSecondary) {
+                    onCancel()
+                }
+            }
+        }
+        .padding(18)
+        .background(DriveTheme.background)
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// 차량 미연결 안내 배너를 3초 동안 보여 준다(0.7.179).
+    private func showSendNotice(_ text: String) {
+        sendNoticeSeq += 1
+        let seq = sendNoticeSeq
+        withAnimation(.easeInOut(duration: 0.18)) { sendNotice = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            guard sendNoticeSeq == seq else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { sendNotice = nil }
+        }
+    }
+
+    /// 무료 도로(FREE)가 유료 구간을 포함할 때만 보여 주는 통행료 안내 한 줄(0.8.0).
+    /// - 무료 도로: 유료 구간이 남을 때만(toll > 0) "유료 구간 포함(약 O,OOO원) · 무료만으로는 어려워요", 0원·없으면 nil.
+    /// - 추천·최단 시간: 금액 줄을 표시하지 않는다(nil).
+    private func tollNoticeText(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> String? {
+        guard option.isFreeRoad, let toll = option.tollFare, toll > 0 else { return nil }
+        return "유료 구간 포함(약 \(Self.commaWon(toll))원) · 무료만으로는 어려워요"
+    }
+
+    /// 금액 천 단위 콤마 표시(예: 2800 → "2,800").
+    private static let commaWonFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.groupingSeparator = ","
+        formatter.usesGroupingSeparator = true
+        return formatter
+    }()
+
+    private static func commaWon(_ value: Int) -> String {
+        commaWonFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    /// 전송 버튼 바로 위에 보여 주는 주의 문구(0.7.184 무료 도로 전용 → 0.7.187 모든 경로, FSD 문구 반영).
+    /// 무료 도로(FREE)는 유료 도로로, 그 밖의 경로는 다른 길로 FSD가 휙 갈 수 있다는 문구다.
+    private static let freeRoadWarning = "⚠️ 경유지 일부만으로 지정한 경로라 FSD가 자기 가고 싶은 유료 도로로 휙 갈 수 있어요. 😅\n주행 중 항상 주의를 기울여 주세요."
+    private static let otherRouteWarning = "⚠️ 경유지 일부만으로 지정한 경로라 FSD가 자기 가고 싶은 길로 휙 갈 수 있어요. 😅"
+
+    /// 주황/노란색 작은 글씨 1~2줄 + 연한 주황 둥근 배경. 폭이 좁으면 자동으로 줄바꿈한다.
+    private func routeWarningBanner(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> some View {
+        Text(option.isFreeRoad ? Self.freeRoadWarning : Self.otherRouteWarning)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DriveTheme.orange)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(DriveTheme.orange.opacity(0.12))
+            )
+            .accessibilityElement(children: .combine)
+    }
+
+    /// 주황 핀 안내 문구. 자동 경유지가 없으면(갈라진 구간에 안전 지점 없음) 그 안내를 그대로 보여 준다.
+    private func orangePinText(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> String {
+        if option.autoWaypoints.isEmpty {
+            return "주황 핀: \(option.autoWaypointNote ?? "자동 경유지 없음 · 목적지만 전송")"
+        }
+        let hint = option.autoSwitchHint.isEmpty ? "" : " · \(option.autoSwitchHint)"
+        return "주황 핀: 자동 경유지 \(option.autoWaypoints.count)곳\(hint)"
+    }
+
+    /// 후보가 2~3개일 때 나란히 놓는 선택 카드. 후보마다 고정 색(파랑·연보라·민트)이 있다.
+    /// 선택된 카드는 그 색의 굵은 테두리(2)와 연한 같은 색 배경, 미선택 카드는 같은 색의 얇은 테두리(1).
+    /// 후보가 3개면 폭이 좁아 글자를 조금 줄인다(compact).
+    private func optionCard(_ option: KakaoRecommendedRoutePlanner.RouteOption, compact: Bool = false) -> some View {
+        let isSelected = option.id == selectedOption.id
+        let tint = option.color
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) { selectedID = option.id }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(option.label)
+                    .font(.system(size: compact ? 12 : 14, weight: .bold))
+                    .foregroundStyle(isSelected ? DriveTheme.textPrimary : DriveTheme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(compact ? 0.6 : 0.75)
+                Text(cardSummary(distanceM: option.distanceMeters,
+                                 durationSec: option.durationSeconds))
+                    .font(.system(size: compact ? 11 : 13, weight: .semibold))
+                    .foregroundStyle(isSelected ? DriveTheme.textPrimary : DriveTheme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, compact ? 8 : 12)
+            .padding(.vertical, compact ? 8 : 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? tint.opacity(0.14) : DriveTheme.cardRaised)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(tint.opacity(isSelected ? 1.0 : 0.55),
+                            lineWidth: isSelected ? 2 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(option.label), \(cardSummary(distanceM: option.distanceMeters, durationSec: option.durationSeconds))")
+        .accessibilityAddTraits(isSelected ? AccessibilityTraits.isSelected : AccessibilityTraits())
+    }
+
+    /// 후보가 1개일 때 한 줄 요약. 이 경로의 고정 색 테두리와 연한 같은 색 배경을 입힌다.
+    private func singleOptionRow(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> some View {
+        let tint = option.color
+        return HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(tint)
+                .frame(width: 22, height: 5)
+            Text(option.label)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(DriveTheme.textPrimary)
+            Spacer(minLength: 6)
+            Text(summary(distanceM: option.distanceMeters,
+                         durationSec: option.durationSeconds))
+                .font(.system(size: 13))
+                .foregroundStyle(DriveTheme.textSecondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(tint.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(tint, lineWidth: 2)
+        )
+    }
+
+    /// 카드 부제: 거리 · 예상 소요시간(예: "19.1km · 41분").
+    private func cardSummary(distanceM: Double, durationSec: Double) -> String {
+        let km = distanceM / 1000
+        let minutes = Int((durationSec / 60).rounded())
+        return String(format: "%.1fkm · %d분", km, minutes)
+    }
+
+    /// 한 줄 요약: 거리 · 예상 소요시간.
+    private func summary(distanceM: Double, durationSec: Double) -> String {
+        let km = distanceM / 1000
+        let minutes = Int((durationSec / 60).rounded())
+        return String(format: "%.1fkm · 예상 %d분", km, minutes)
+    }
+}
+
+/// 선택한 경로(후보 고정 색의 두꺼운 실선)와 다른 후보(같은 고정 색의 얇은 반투명 실선), 자동 경유지(주황)·최종 목적지(빨강) 핀을
+/// KNSDK 내장 지도(KNMapView)에 그린다. 카드를 탭해 선택이 바뀌면 선 두께·z순서·주황 핀만 즉시 다시 그린다.
+struct RouteCompareMapView: UIViewRepresentable {
+    /// 비교할 후보 경로들(선택된 것 포함).
+    var candidates: [RouteCandidateOverlay]
+    /// 선택된 후보 id.
+    var selectedID: String
+    var destination: CLLocationCoordinate2D
+    /// KNSDK 초기화에 쓰는 카카오 네이티브 앱 키(설정에 입력한 값).
+    var nativeAppKey: String = ""
+    /// 지도를 못 띄울 때 안내 문구의 둘째 줄(팝업 밖에서 재사용할 때 문맥에 맞게 바꾼다).
+    var unavailableHint: String? = nil
+
+    /// 선택된 후보(없으면 첫 후보).
+    var selected: RouteCandidateOverlay? {
+        candidates.first { $0.id == selectedID } ?? candidates.first
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = UIColor(red: 0.086, green: 0.094, blue: 0.113, alpha: 1)
+        container.clipsToBounds = true
+        context.coordinator.attachIfNeeded(to: container)
+        return container
+    }
+
+    func updateUIView(_ container: UIView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.attachIfNeeded(to: container)
+        context.coordinator.applyRouteIfNeeded()
+    }
+
+    static func dismantleUIView(_ container: UIView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: RouteCompareMapView
+        private weak var container: UIView?
+        #if canImport(KNSDK)
+        private weak var mapView: KNMapView?
+        #endif
+        private var fallbackLabel: UILabel?
+        private var retryCount = 0
+        private var retryScheduled = false
+        private var appliedKey = ""
+        /// 팝업에서 KNSDK 초기화를 요청한 뒤 응답을 기다리는 중인지(중복 initialize 호출 방지).
+        private var initRequested = false
+        /// 팝업에서 요청한 KNSDK 초기화가 성공했는지(이후 같은 initialize를 다시 부르지 않는다).
+        private var initCompleted = false
+
+        init(_ parent: RouteCompareMapView) {
+            self.parent = parent
+        }
+
+        /// KNSDK 지도(KNMapView)를 한 번만 만든다.
+        /// - SDK가 이미 초기화돼 있으면 바로 지도를 만든다.
+        /// - 아직이면 저장된 카카오 네이티브 앱 키로 팝업에서 직접 초기화를 요청한다(중복 호출 방지).
+        /// - 키가 비어 있으면 기다리지 않고 설정 안내를, 초기화가 실패하면 오류 요약과 안내를 보여 준다.
+        func attachIfNeeded(to container: UIView) {
+            self.container = container
+            guard fallbackLabel == nil else { return }
+            #if canImport(KNSDK)
+            guard mapView == nil else { return }
+            guard container.bounds.width > 1, container.bounds.height > 1 else {
+                scheduleRetry(for: container)
+                return
+            }
+            guard let sdk = KNSDK.sharedInstance() else {
+                showFallback(in: container, text: genericFallbackText)
+                return
+            }
+            if KNMapIsInitialized(sdk) {
+                if let map = KNMapCreateView(sdk, container.bounds) {
+                    map.frame = container.bounds
+                    map.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                    map.mapTheme = KNMapNightTheme()
+                    map.isVisibleTraffic = false
+                    KNMapHideUserLocation(map)
+                    container.addSubview(map)
+                    mapView = map
+                    appliedKey = ""
+                    applyRouteIfNeeded()
+                    return
+                }
+                if retryCount < 24 {
+                    scheduleRetry(for: container)
+                    return
+                }
+                showFallback(in: container, text: genericFallbackText)
+                return
+            }
+            let key = parent.nativeAppKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty {
+                showFallback(in: container, text: Self.missingKeyText)
+                return
+            }
+            // 이 팝업이 이미 초기화를 요청했거나(중복 호출 방지) 다른 곳에서 초기화 중이면
+            // initialize를 다시 부르지 않고 끝날 때까지 다시 시도한다.
+            if initRequested || initCompleted || KNMapIsInitializing(sdk) {
+                if retryCount < 24 {
+                    scheduleRetry(for: container)
+                    return
+                }
+                showFallback(in: container, text: genericFallbackText)
+                return
+            }
+            initRequested = true
+            let clientVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.4"
+            sdk.initialize(withAppKey: key, clientVersion: clientVersion) { [weak self, weak container] error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.initRequested = false
+                    if let error {
+                        let summary = Self.errorSummary(error)
+                        let hint = self.parent.unavailableHint ?? "추천경로 정보는 아래에 그대로 보여요"
+                        let text = "카카오 지도를 초기화하지 못했어요\n" + hint
+                            + (summary.isEmpty ? "" : "\n(\(summary))")
+                        if let container {
+                            self.showFallback(in: container, text: text)
+                        }
+                        return
+                    }
+                    self.initCompleted = true
+                    // 초기화를 기다리는 동안 안내 문구가 떠 있었을 수 있으니 지우고 바로 지도를 만든다.
+                    self.fallbackLabel?.removeFromSuperview()
+                    self.fallbackLabel = nil
+                    self.retryCount = 0
+                    // 팝업이 먼저 초기화했으니 단속 안내 서비스가 같은 키로 다시 initialize하지 않게 기록한다.
+                    KakaoSafetyService.shared.noteInitializedExternally(key: key)
+                    if let container {
+                        self.attachIfNeeded(to: container)
+                    }
+                }
+            }
+            return
+            #else
+            showFallback(in: container, text: Self.genericFallbackText)
+            #endif
+        }
+
+        private var genericFallbackText: String {
+            "카카오 지도를 표시할 수 없어요\n" + (parent.unavailableHint ?? "추천경로 정보는 아래에 그대로 보여요")
+        }
+        private static let missingKeyText = "설정에 카카오 네이티브 앱 키를 입력하면\n지도가 표시돼요"
+
+        private func scheduleRetry(for container: UIView) {
+            guard !retryScheduled, retryCount < 24 else { return }
+            retryScheduled = true
+            retryCount += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak container] in
+                guard let self, let container else { return }
+                self.retryScheduled = false
+                if container.window == nil {
+                    if self.retryCount < 24 {
+                        self.scheduleRetry(for: container)
+                    } else {
+                        self.showFallback(in: container, text: self.genericFallbackText)
+                    }
+                    return
+                }
+                self.attachIfNeeded(to: container)
+            }
+        }
+
+        /// 지도를 못 띄우는 상태에서도 팝업이 깨지지 않게 안내 문구를 대신 보여 준다.
+        private func showFallback(in container: UIView, text: String) {
+            guard fallbackLabel == nil else { return }
+            let label = UILabel()
+            label.numberOfLines = 0
+            label.textAlignment = .center
+            label.font = .systemFont(ofSize: 14, weight: .semibold)
+            label.textColor = UIColor(white: 1, alpha: 0.56)
+            label.text = text
+            label.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                label.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                label.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 16),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+            ])
+            fallbackLabel = label
+        }
+
+        #if canImport(KNSDK)
+        /// KNSDK 초기화 오류를 한 줄로 요약한다(예: "C103 · SDK Certification Failed").
+        private static func errorSummary(_ error: KNError) -> String {
+            let code = error.code.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = (error.msg ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if code.isEmpty { return message }
+            if message.isEmpty { return code }
+            return "\(code) · \(message)"
+        }
+        #endif
+
+        func detach() {
+            #if canImport(KNSDK)
+            if let map = mapView {
+                KNMapClearOverlays(map)
+                map.removeFromSuperview()
+            }
+            mapView = nil
+            #endif
+            fallbackLabel?.removeFromSuperview()
+            fallbackLabel = nil
+        }
+
+        /// 비선택 후보(고정 색의 얇은 반투명 선)·선택 경로(고정 색의 두꺼운 선)·자동 경유지 핀·최종 목적지 핀을 그리고
+        /// 화면을 모든 경로를 포함하도록 맞춘다.
+        func applyRouteIfNeeded() {
+            #if canImport(KNSDK)
+            guard let map = mapView, let sdk = KNSDK.sharedInstance() else { return }
+            let key = routeKey()
+            guard key != appliedKey else { return }
+            appliedKey = key
+
+            KNMapClearOverlays(map)
+            KNMapHideUserLocation(map)
+
+            let selected = parent.selected
+            let selectedID = selected?.id ?? ""
+
+            // 후보별 KATEC 좌표는 한 번만 변환해 두고, 맞춤 범위는 후보 경로 전체와 목적지로만
+            // 잡는다. 핀(주황·파란 점)은 범위에서 빼서 선택을 바꿔도 지도가 튀지 않게 한다.
+            var pointsByID: [String: [FloatPoint]] = [:]
+            var boundsPoints: [FloatPoint] = []
+            for candidate in parent.candidates {
+                let points = candidate.points.map { katecPoint(sdk, $0) }
+                pointsByID[candidate.id] = points
+                boundsPoints.append(contentsOf: points)
+            }
+
+            // 비선택 후보: 후보별 고정 색(추천=파랑, 최단=연보라, 무료=민트)으로 얇게(3.0)·반투명(0.60) 먼저 그려 아래에 둔다.
+            // 선택이 바뀌어도 같은 후보는 같은 색으로 남는다(0.7.187).
+            let unselected = parent.candidates.filter { $0.id != selectedID }
+            for candidate in unselected {
+                let points = pointsByID[candidate.id] ?? []
+                guard points.count > 1 else { continue }
+                let line = KNMapCreatePolyline()
+                for point in points {
+                    KNMapPolylineAddPoint(line, point)
+                }
+                line.lineColor = KakaoRecommendedRoutePlanner.fixedUIColor(for: candidate.id).withAlphaComponent(0.60)
+                line.lineWidth = 3.0
+                line.priority = 5
+                KNMapAddPolyline(map, line)
+            }
+
+            // 선택한 후보: 그 후보의 고정 색 그대로, 두껍게(7.5)·불투명(1.0)·높은 zIndex로 맨 위에 그린다.
+            if let selected {
+                let routePoints = pointsByID[selected.id] ?? []
+                if routePoints.count > 1 {
+                    let line = KNMapCreatePolyline()
+                    for point in routePoints {
+                        KNMapPolylineAddPoint(line, point)
+                    }
+                    line.lineColor = KakaoRecommendedRoutePlanner.fixedUIColor(for: selected.id)
+                    line.lineWidth = 7.5
+                    line.priority = 10
+                    KNMapAddPolyline(map, line)
+                }
+
+                // 출발지 점(파랑 원). 선택 경로 첫 좌표를 출발지로 표시한다.
+                if let startPoint = routePoints.first {
+                    let startMarker = KNMapCreateMarker(startPoint)
+                    startMarker.icon = Self.startIcon()
+                    startMarker.priority = 19
+                    KNMapAddMarker(map, startMarker)
+                }
+
+                // 주황 핀: 선택한 경로의 자동 경유지.
+                for (index, coordinate) in selected.autoWaypoints.enumerated() {
+                    let point = katecPoint(sdk, coordinate)
+                    let marker = KNMapCreateMarker(point)
+                    marker.icon = Self.waypointIcon()
+                    marker.tag = index + 1
+                    marker.priority = 20
+                    KNMapAddMarker(map, marker)
+                }
+            }
+
+            let destinationPoint = katecPoint(sdk, parent.destination)
+            boundsPoints.append(destinationPoint)
+            let destinationMarker = KNMapCreateMarker(destinationPoint)
+            destinationMarker.icon = Self.destinationIcon()
+            destinationMarker.priority = 21
+            KNMapAddMarker(map, destinationMarker)
+
+            guard let first = boundsPoints.first else { return }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for point in boundsPoints {
+                minX = min(minX, point.x); maxX = max(maxX, point.x)
+                minY = min(minY, point.y); maxY = max(maxY, point.y)
+            }
+            // 핀이 가장자리에 붙지 않도록 여유를 둔다(최소 약 700m).
+            // 두 후보 경로를 모두 포함하므로 선택을 바꿔도 지도가 튀지 않는다.
+            let padX = max((maxX - minX) * 0.12, 700)
+            let padY = max((maxY - minY) * 0.12, 700)
+            KNMapFitRegion(map,
+                           FloatPoint(x: minX - padX, y: minY - padY),
+                           FloatPoint(x: maxX + padX, y: maxY + padY))
+            #endif
+        }
+
+        #if canImport(KNSDK)
+        /// WGS84 좌표를 KNSDK 지도(KNMapView)가 쓰는 KATEC 평면 좌표로 바꾼다.
+        private func katecPoint(_ sdk: KNSDK, _ coordinate: CLLocationCoordinate2D) -> FloatPoint {
+            let katec = KNConvertWGS84ToKATEC(sdk, coordinate.longitude, coordinate.latitude)
+            return FloatPoint(x: Float(katec.x), y: Float(katec.y))
+        }
+
+        /// 출발지 점 아이콘(파랑 원 + 흰 테두리, 지름 16pt).
+        private static func startIcon() -> UIImage {
+            badgeIcon(fill: .systemBlue, symbol: nil, diameter: 16, borderWidth: 2)
+        }
+
+        /// 자동 경유지 핀 아이콘(주황 원 + 흰 테두리 + 흰 mappin, 지름 30pt).
+        private static func waypointIcon() -> UIImage {
+            badgeIcon(fill: .systemOrange, symbol: "mappin", diameter: 30, borderWidth: 2.5)
+        }
+
+        /// 최종 목적지 핀 아이콘(빨강 원 + 흰 테두리 + 흰 flag.fill, 지름 32pt).
+        private static func destinationIcon() -> UIImage {
+            badgeIcon(fill: .systemRed, symbol: "flag.fill", diameter: 32, borderWidth: 2.5)
+        }
+
+        /// KNMapMarker.icon에 넘길 핀 배지를 투명 배경 위에 실제 RGB 색으로 직접 그린다.
+        /// SF Symbol을 그대로 넘기면 KNSDK가 템플릿/라벨 색(검은 원 + 회색 기호)으로 그려
+        /// 주황·빨강이 사라지므로, 원형 배지·흰 테두리·흰 기호를 비트맵으로 굽는다.
+        private static func badgeIcon(fill: UIColor,
+                                      symbol: String?,
+                                      diameter: CGFloat,
+                                      borderWidth: CGFloat) -> UIImage {
+            let size = CGSize(width: diameter, height: diameter)
+            let format = UIGraphicsImageRendererFormat()
+            format.opaque = false
+            format.scale = max(UIScreen.main.scale, 2)
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+                let cg = context.cgContext
+                let bounds = CGRect(origin: .zero, size: size)
+                let fillColor = fill.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark))
+                // 흰 테두리 원
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fillEllipse(in: bounds.insetBy(dx: borderWidth / 2, dy: borderWidth / 2))
+                // 안쪽 컬러 원
+                cg.setFillColor(fillColor.cgColor)
+                cg.fillEllipse(in: bounds.insetBy(dx: borderWidth, dy: borderWidth))
+                guard let symbol, let glyph = whiteSymbol(symbol, pointSize: diameter * 0.55) else { return }
+                let glyphSize = glyph.size
+                glyph.draw(in: CGRect(x: (diameter - glyphSize.width) / 2,
+                                      y: (diameter - glyphSize.height) / 2,
+                                      width: glyphSize.width,
+                                      height: glyphSize.height))
+            }
+            return image.withRenderingMode(.alwaysOriginal)
+        }
+
+        /// SF Symbol을 흰색 글리프로 굽는다.
+        /// 심볼을 기본(검은) 색으로 그린 뒤 sourceIn 블렌드로 흰색을 덮어, 틴트·팔레트 API의
+        /// 렌더링 모드 차이에 기대지 않고 알파 모양만 남긴다.
+        private static func whiteSymbol(_ symbol: String, pointSize: CGFloat) -> UIImage? {
+            let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .bold)
+            guard let base = UIImage(systemName: symbol, withConfiguration: config) else { return nil }
+            let size = base.size
+            guard size.width > 0, size.height > 0 else { return base }
+            let format = UIGraphicsImageRendererFormat()
+            format.opaque = false
+            format.scale = max(UIScreen.main.scale, 2)
+            return UIGraphicsImageRenderer(size: size, format: format).image { context in
+                base.draw(in: CGRect(origin: .zero, size: size))
+                context.cgContext.setBlendMode(.sourceIn)
+                context.cgContext.setFillColor(UIColor.white.cgColor)
+                context.cgContext.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+        #endif
+
+        /// 선택 후보·후보 경로·핀이 바뀐 경우에만 다시 그리도록 짧은 키를 만든다.
+        private func routeKey() -> String {
+            let selectedID = parent.selected?.id ?? ""
+            let parts = parent.candidates.map { candidate -> String in
+                let first = candidate.points.first.map { "\($0.latitude),\($0.longitude)" } ?? ""
+                let last = candidate.points.last.map { "\($0.latitude),\($0.longitude)" } ?? ""
+                let autos = candidate.autoWaypoints
+                    .map { "\($0.latitude),\($0.longitude)" }.joined(separator: ";")
+                return "\(candidate.id):\(candidate.points.count)|\(first)|\(last)|\(autos)"
+            }.joined(separator: "||")
+            return "\(selectedID)#\(parts)#\(parent.destination.latitude),\(parent.destination.longitude)"
+        }
+    }
+}

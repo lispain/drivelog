@@ -1,0 +1,2078 @@
+import Foundation
+import Combine
+import CoreLocation
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var vin: String = ""
+    @Published var vehicleName: String = "모델Y"
+    @Published var batteryCapacityText: String = ""
+    @Published var statusText: String = "대기 중"
+    /// 선택된 탭(0 주행 · 1 목적지 · 2 내비 · 3 주행기록 · 4 설정). 목적지 전송 성공 시 주행 탭으로 돌아간다(0.7.137).
+    /// 0.7.144: 3번째 탭 '내비'가 추가돼 주행기록·설정 탭이 3·4로 밀렸다.
+    @Published var selectedTab: Int = 0 {
+        didSet {
+            guard oldValue != selectedTab else { return }
+            refreshLocationUsage()
+        }
+    }
+    @Published var isLogging = false
+    @Published var isRecordingTrip = false
+    /// 진행 중인 구간의 실시간 거리·시간. 구간이 확정되기 전에도 주행 화면의
+    /// '이번 구간'·'주행 시간'이 채워지도록 샘플마다 갱신한다.
+    @Published var activeTripDistanceKm: Double = 0
+    @Published var activeTripDurationSeconds: Double = 0
+    /// 진행 중인 구간의 실시간 평균 전비(Wh/km). 거리가 짧거나 power가 없으면 nil.
+    @Published var activeTripAverageWhPerKm: Double?
+    @Published var lastSample: VehicleSample?
+    /// BLE 샘플이 최근(12초 이내)에 들어왔는지. 상단 '연결됨' 배지와 PiP 주행 판단에 쓴다.
+    /// 샘플 수신 때와 1초 타이머에서 갱신한다.
+    @Published private(set) var isBLESampleFresh = false
+    /// 주행 연속 판정(0.7.125). BLE 샘플이 12초 넘게 공백이어도 차가 계속 달리고 있다고
+    /// 볼 수 있으면(기록 중 + 직전 기어 D/R/N + 공백 5분 미만 또는 최근 30초 안 폰 GPS >= 8 km/h)
+    /// true를 유지해 계기판 속도·기어·단속 안내·잠금화면을 끊지 않는다.
+    /// 샘플이 신선하면 항상 true다. 상단 상태바의 '연결 대기 중'은
+    /// isBLESampleFresh(엄격한 12초 기준)를 따로 본다.
+    @Published private(set) var isDrivingContinuity = false
+    /// 차량 정보 줄(배터리·주행가능·도착 예상, 이번 구간·주행 시간·누적거리) 표시 여부(0.7.149).
+    /// 탑승 직후 기어가 '-'/P이고 BLE 폴링 공백이 12초를 넘겨도(주행 연속 판정 전)
+    /// 값이 '-'로 깜빡이지 않도록, 주행 연속이거나 최근 120초 안 샘플이 있고
+    /// 서비스가 아직 연결 상태면 true를 유지한다. 진짜 하차·종료 후에만 false.
+    @Published private(set) var hasVehicleInfoVisible = false
+    private static let sampleFreshSeconds: TimeInterval = 12
+    /// 0.7.149: 주행 연속이 아니어도 샘플 후 이 시간(초)까지는 차량 정보를 유지한다.
+    private static let vehicleInfoGraceSeconds: TimeInterval = 120
+    /// BLE 공백이 이 시간(초) 미만이면 도보 속도여도 주행 연속으로 본다(0.7.125).
+    /// 0.7.148: 긴 신호대기 등 주행 중 BLE 공백이 30초를 넘겨도 끊기지 않게
+    /// 30초 → 5분(300초)으로 늘렸다.
+    private static let drivingGapMaxSeconds: TimeInterval = 300
+    /// 이 속도(km/h) 이상이면 공백 5분이 지나도 자동차 주행 중으로 본다(0.7.125).
+    /// (최근 30초 안의 폰 GPS 위치가 남아 있을 때만)
+    private static let phoneDrivingSpeedKmh: Double = 8
+    /// 폰 GPS 최신 위치. BLE 샘플이 멈춰도 경로안내·지도 현위치가 이어지게 화면이 본다.
+    @Published var lastPhoneLocation: CLLocation?
+    @Published var legs: [TripLeg] = [] {
+        didSet { cachedLegsDescending = nil }
+    }
+    @Published var pairAsOwner = false
+    @Published var kakaoKey: String = "" {
+        didSet {
+            guard oldValue != kakaoKey else { return }
+            scheduleKeychainSave(kakaoKey, account: "kakao-rest-key")
+        }
+    }
+    /// 카카오내비 KNSDK 초기화용 네이티브 앱 키 (REST 키와 다름, 같은 카카오 앱에서 발급)
+    @Published var kakaoNativeKey: String = "" {
+        didSet {
+            guard oldValue != kakaoNativeKey else { return }
+            scheduleKeychainSave(kakaoNativeKey, account: "kakao-native-key")
+        }
+    }
+    @Published var isSendingDestination = false
+    @Published var destinationStatus = ""
+    @Published var sendRecords: [SendRecord] = [] {
+        didSet {
+            cachedSendRecordsDescending = nil
+            cachedRecentSendRecords = nil
+            cachedLatestSendRecord = nil
+        }
+    }
+    /// 정렬 캐시. 렌더·샘플마다 전체 정렬하지 않도록 sendRecords/legs가 바뀔 때만 비운다.
+    private var cachedSendRecordsDescending: [SendRecord]?
+    private var cachedRecentSendRecords: [SendRecord]?
+    /// 바깥 nil = 미계산, 안쪽 nil = 기록 없음.
+    private var cachedLatestSendRecord: SendRecord??
+    private var cachedLegsDescending: [TripLeg]?
+    /// 이번 앱 실행(AppModel 인스턴스 생애) 중에 사용자가 실제로 목적지를 전송했거나
+    /// 내비 모드에서 목적지·경유지를 고른 그룹 ID. 메모리 전용(UserDefaults 저장 안 함)이라
+    /// 앱을 다시 켜면 빈 집합으로 시작한다. Dashboard가 차량 BLE 연결 전에 지난 실행의
+    /// 옛 전송 기록을 목적지 배너로 자동 복구하지 않게 하는 데 쓴다(0.7.126).
+    private(set) var sessionSentGroupIds: Set<UUID> = []
+    // 같은 값 재대입 시 디바운스 저장 예약이 일어나지 않게 oldValue 가드를 둔다(카카오 키와 동일).
+    @Published var homeName: String = "집" { didSet { if oldValue != homeName { saveSetting(homeName, "homeName") } } }
+    @Published var homeAddress: String = "" { didSet { if oldValue != homeAddress { saveSetting(homeAddress, "homeAddress") } } }
+    @Published var homeLatitudeText: String = "" { didSet { if oldValue != homeLatitudeText { saveSetting(homeLatitudeText, "homeLatitude") } } }
+    @Published var homeLongitudeText: String = "" { didSet { if oldValue != homeLongitudeText { saveSetting(homeLongitudeText, "homeLongitude") } } }
+    @Published var companyName: String = "회사" { didSet { if oldValue != companyName { saveSetting(companyName, "companyName") } } }
+    @Published var companyAddress: String = "" { didSet { if oldValue != companyAddress { saveSetting(companyAddress, "companyAddress") } } }
+    @Published var companyLatitudeText: String = "" { didSet { if oldValue != companyLatitudeText { saveSetting(companyLatitudeText, "companyLatitude") } } }
+    @Published var companyLongitudeText: String = "" { didSet { if oldValue != companyLongitudeText { saveSetting(companyLongitudeText, "companyLongitude") } } }
+    @Published var activeRouteText = ""
+
+    /// 사용자가 방금 '기록 중지'를 눌렀을 때, 이 시간 동안은 자동 시작을 건너뛰다.
+    /// (앱이 강제 종료되면 초기화되는 메모리 값이라 충분하다.)
+    private var autoStartSuppressedUntil: Date?
+    private static let autoStartSuppression: TimeInterval = 10 * 60
+
+    /// 글자마다 UserDefaults/Keychain에 쓰지 않도록 키별로 0.5초 디바운스한다.
+    /// 메모리 값은 즉시 바뀌므로 화면·전송 동작에는 영향이 없고, 저장만 늦어진다.
+    private var pendingSettingSaves: [String: Task<Void, Never>] = [:]
+    private var pendingKeychainSaves: [String: Task<Void, Never>] = [:]
+
+    private func saveSetting(_ value: String, _ key: String) {
+        pendingSettingSaves[key]?.cancel()
+        pendingSettingSaves[key] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.pendingSettingSaves[key] = nil
+            guard UserDefaults.standard.string(forKey: key) != value else { return }
+            UserDefaults.standard.set(value, forKey: key)
+        }
+    }
+
+    private func scheduleKeychainSave(_ value: String, account: String) {
+        pendingKeychainSaves[account]?.cancel()
+        pendingKeychainSaves[account] = nil
+        // 비운 경우는 옛 키가 남지 않도록 즉시 지운다.
+        if value.isEmpty {
+            KeychainStore.delete(account: account)
+            return
+        }
+        pendingKeychainSaves[account] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.pendingKeychainSaves[account] = nil
+            let data = Data(value.utf8)
+            guard KeychainStore.load(account: account) != data else { return }
+            KeychainStore.save(data, account: account)
+        }
+    }
+
+    // 진행 중 경로 상태. 경유지 자동 전환 거리(기본 2km, 설정 2~10km)에 쓴다.
+    // 앱이 재시작돼도 자동 전환이 이어지도록 UserDefaults에 저장한다.
+    // (기존에는 메모리 값이라 앱을 다시 열면 경로가 사라져 자동 전환이 안 됐다.)
+    private var routeStops: [StopDraft] = []
+    private var routeIndex = 0
+    private var routeAutoSwitch = true
+    /// 팝업에서 고른 경로 조건(RECOMMEND 큰길 우선 · TIME 최단 시간 · FREE 무료 도로, 0.7.190).
+    /// 자동 전환 최종 목적지 ETA 재조회에도 같은 조건을 쓴다.
+    private var routePriority: String = "RECOMMEND"
+    /// 경로 시작 시 설정한 자동 전환 거리(m). 기본 2km.
+    private var routeAutoSwitchMeters: Double = 2000
+    /// 경유지별 자동 전환 거리(m). 경유지(정차지) 순서와 같고, 없거나 넘치면 routeAutoSwitchMeters를 쓴다.
+    private var routeAutoSwitchMetersPerStop: [Double]?
+    private var routeGroupId = UUID()
+    /// 현재 정차지 전송이 성공했는지. 실패하면 자동 재시도하고,
+    /// 성공 전에는 다음 목적지로 넘어가지 않는다.
+    private var routeCurrentSent = false
+    /// 전송 세대. 새 경로를 보내거나 취소하면 올라가서, 늦게 끝난 옛 전송
+    /// (경유지 재시도 등)이 새 목적지 기록·상태를 덮지 못하게 한다.
+    private var routeGeneration = 0
+    private var lastRouteSendAttemptAt: Date?
+    private var lastAutoSwitchDiagLogAt: Date?
+    /// 미전송 정차지 자동 재시도 상태(0.7.180). 같은 정차지는 차량이 연결(.connected)돼
+    /// 있을 때만, 실패 후 20초 간격으로 최대 2회까지만 자동 재시도한다.
+    private var routeRetryKey: String?
+    private var routeAutoRetryCount = 0
+    private var routeAutoRetrySuspended = false
+    private var lastRouteSendFailureAt: Date?
+    private var routeRetryBlockedLogKey: String?
+    /// 실패한 정차지에 대해 자동으로 다시 보내는 최대 횟수.
+    private static let maxDestinationAutoRetries = 2
+    /// 전송 실패·시간 초과 뒤 다음 자동 재시도까지 최소 간격(초).
+    private static let destinationRetryCooldownSeconds: TimeInterval = 20
+    /// 앱 재시작 때 저장된 미전송 정차지가 이 시간(초)보다 오래됐으면 자동 재전송하지 않는다.
+    private static let staleUnsentStopAutoRetryMaxAgeSeconds: TimeInterval = 6 * 3600
+    var hasActiveRoute: Bool { !routeStops.isEmpty && routeIndex < routeStops.count - 1 }
+
+    // MARK: 최종 목적지 ETA · 저장 경로 요약 · 폰 GPS fallback (0.7.182)
+
+    /// 진행 중인 경유 경로 요약(앱 재시작 직후·BLE 샘플 도착 전 빈 화면 방지).
+    struct ActiveRoutePlanSummary: Equatable {
+        var currentName: String
+        var finalName: String
+        /// 현재 정차지가 몇 번째 경유지인지(1부터).
+        var waypointNumber: Int
+        /// 경유지 수(최종 목적지 제외).
+        var waypointTotal: Int
+        var autoSwitch: Bool
+    }
+
+    /// 진행 중인 경유 경로가 있으면 지금 정차지·최종 목적지 요약을 돌려준다.
+    var activeRoutePlanSummary: ActiveRoutePlanSummary? {
+        guard hasActiveRoute, routeIndex < routeStops.count - 1 else { return nil }
+        return ActiveRoutePlanSummary(
+            currentName: routeStops[routeIndex].place.name,
+            finalName: routeStops.last?.place.name ?? "",
+            waypointNumber: routeIndex + 1,
+            waypointTotal: max(1, routeStops.count - 1),
+            autoSwitch: routeAutoSwitch)
+    }
+
+    /// 0.8.5: 하단 목적지 바 1줄 고정 압축용 요약(자동 전환으로 최종 목적지가 아직 남아 있을 때만).
+    struct ActiveRouteBarInfo: Equatable {
+        var finalName: String
+        var currentName: String
+        var currentRoad: String
+        /// 현재 정차지 순번(1부터, 최종 목적지 포함).
+        var step: Int
+        /// 전체 정차지 수(최종 목적지 포함).
+        var total: Int
+    }
+
+    /// 자동 전환 경로에서 최종 목적지가 아직 남아 있을 때의 하단 바 요약(0.8.5).
+    /// 하단 바에는 최종 목적지 이름·단계 배지(`2/3`)를, 펼친 상세 패널에는 지금 향하는 정차지 이름을 보여 준다.
+    var activeRouteBarInfo: ActiveRouteBarInfo? {
+        guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count,
+              let final = routeStops.last else { return nil }
+        let current = routeStops[routeIndex].place
+        return ActiveRouteBarInfo(finalName: final.place.name,
+                                  currentName: current.name,
+                                  currentRoad: current.roadAddress,
+                                  step: routeIndex + 1,
+                                  total: routeStops.count)
+    }
+
+    // MARK: 자동 전환 경로 누적 거리·시간 (0.7.182)
+
+    /// 경유지 자동 전환 경로의 출발 시각. 정차지가 바뀌어도 리셋하지 않는다.
+    private var routeStartedAt: Date?
+    /// 경로 시작 시점의 차량 누적거리(km). 있으면 누적거리 차이로 주행 거리를 계산한다.
+    private var routeStartOdometerKm: Double?
+    /// 누적거리를 못 쓸 때 위치 이동으로 합산하는 경로 주행 거리(km).
+    private var routeTrackedKm: Double = 0
+    private var routeLastPosition: CLLocation?
+
+    /// 자동 전환 경로의 출발 이후 경과 시간(초).
+    /// 정차지 자동 전환·재전송으로 끊기지 않고 경로 시작부터 이어진다. 자동 전환이 꺼졌거나 경로가 없으면 nil.
+    var autoSwitchRouteElapsedSeconds: Double? {
+        guard routeAutoSwitch, !routeStops.isEmpty, let start = routeStartedAt else { return nil }
+        return max(0, Date().timeIntervalSince(start))
+    }
+
+    /// 자동 전환 경로의 출발 이후 누적 주행 거리(km).
+    /// 차량 누적거리(odometer) 차이를 우선 쓰고, 없으면 위치 이동 합을 쓴다.
+    /// 자동 전환이 꺼졌거나 경로가 없으면 nil.
+    var autoSwitchRouteDrivenKm: Double? {
+        guard routeAutoSwitch, !routeStops.isEmpty, routeStartedAt != nil else { return nil }
+        if let startOdo = routeStartOdometerKm,
+           let currentOdo = displaySample?.odometerKm, currentOdo >= startOdo {
+            return max(0, currentOdo - startOdo, routeTrackedKm)
+        }
+        return max(0, routeTrackedKm)
+    }
+
+    /// 자동 전환 경로 중 위치 이동을 누적한다(누적거리를 못 받을 때 fallback).
+    private func accumulateRouteTrackedDistance(lat: Double, lon: Double) {
+        guard routeAutoSwitch, !routeStops.isEmpty else {
+            routeLastPosition = nil
+            return
+        }
+        let current = CLLocation(latitude: lat, longitude: lon)
+        if let last = routeLastPosition {
+            let step = current.distance(from: last)
+            // 순간이동·GPS 튐(200m 이상)은 버린다.
+            if step >= 1, step <= 200 { routeTrackedKm += step / 1000 }
+        }
+        routeLastPosition = current
+    }
+
+    /// 자동 전환 경로에서 지금 정차지 이후 최종 목적지까지 이어지는 구간의 추정 거리(m).
+    /// 지금 정차지→다음→…→최종 목적지 직선거리 합에 도로 보정 1.25배를 곱한다.
+    /// 자동 전환이 꺼져 있거나 이미 최종 목적지(또는 경로 없음)면 nil.
+    var autoSwitchAfterCurrentDistanceM: Double? {
+        guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count - 1 else { return nil }
+        var total = 0.0
+        for index in routeIndex..<(routeStops.count - 1) {
+            let a = routeStops[index].place
+            let b = routeStops[index + 1].place
+            total += CLLocation(latitude: a.latitude, longitude: a.longitude)
+                .distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
+        }
+        return total * 1.25
+    }
+
+    /// 경유지 자동 전환이 켜진 경로에서 최종 목적지까지 남은 (예상 시간 초, 예상 거리 m).
+    /// - 카카오 길찾기 실측 ETA(5분마다 갱신, 0.7.182)가 이번 정차지 단계의 것이고 아직 신선하면 그 값을 쓰고,
+    ///   받은 시각 이후 경과한 시간만큼 남은 시간·거리를 줄여 보여 준다.
+    /// - 실측 ETA가 없거나 오래됐으면(네트워크 실패·키 없음·오프라인) 현재 정차지까지 남은 값(guide)에
+    ///   남은 구간 직선거리×1.25 추정치를 더해 fallback한다.
+    /// 자동 전환이 아니거나 최종 목적지면 nil.
+    func autoSwitchFinalRemaining(guideDurationSec: Double, guideRemainingM: Double) -> (seconds: Double, meters: Double)? {
+        guard hasActiveRoute, routeAutoSwitch else { return nil }
+        if let eta = finalDestinationETA, eta.routeIndex == routeIndex,
+           eta.routeStopCount == routeStops.count,
+           Date().timeIntervalSince(eta.fetchedAt) < Self.finalETAValidSeconds {
+            let remaining = max(0, eta.etaDate.timeIntervalSinceNow)
+            let ratio = eta.durationSeconds > 0 ? min(1.0, remaining / eta.durationSeconds) : 0
+            return (remaining, eta.distanceMeters * ratio)
+        }
+        guard let afterM = autoSwitchAfterCurrentDistanceM else { return nil }
+        let duration = max(0, guideDurationSec)
+        let meters = max(0, guideRemainingM)
+        var speedMps = (duration > 1 && meters > 10) ? meters / duration : 60 / 3.6
+        speedMps = min(max(speedMps, 5), 35)
+        return (duration + afterM / speedMps, meters + afterM)
+    }
+
+    // MARK: 최종 목적지 실측 ETA (카카오 길찾기, 5분 주기, 0.7.182)
+
+    /// 카카오 길찾기로 받은 자동 전환 경로의 최종 목적지 ETA.
+    struct FinalDestinationETA: Equatable {
+        var routeIndex: Int
+        var routeStopCount: Int
+        var fetchedAt: Date
+        var durationSeconds: Double
+        var distanceMeters: Double
+        /// 조회 시각 기준 최종 도착 예정 시각. 갱신 사이에는 이 시각을 그대로 보여 준다.
+        var etaDate: Date
+    }
+    @Published private(set) var finalDestinationETA: FinalDestinationETA?
+    private var finalETATask: Task<Void, Never>?
+    private var finalETALastAttemptAt = Date.distantPast
+    private var finalETAKey = ""
+    /// 카카오내비 실시간 교통정보 갱신 주기(약 5분)에 맞춘 재조회 간격.
+    private static let finalETARefreshSeconds: TimeInterval = 300
+    /// 조회 실패가 한 번 나도 바로 추정치로 떨어지지 않게 두는 유효 시간.
+    private static let finalETAValidSeconds: TimeInterval = 600
+    private static let etaClockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    /// 자동 전환 경로의 최종 목적지 ETA를 필요할 때만 조회한다.
+    /// 경로 시작·복원·routeIndex 변경 직후 1회, 그 뒤 5분(300초)마다 1회. autoSwitch가 꺼져 있으면 호출하지 않는다.
+    private func refreshFinalDestinationETAIfNeeded() {
+        guard hasActiveRoute, routeAutoSwitch, !kakaoKey.isEmpty else {
+            finalETATask?.cancel()
+            finalETATask = nil
+            finalETAKey = ""
+            finalETALastAttemptAt = .distantPast
+            if finalDestinationETA != nil { finalDestinationETA = nil }
+            return
+        }
+        let priority = routePriority
+        // 경로 조건이 바뀌면 같은 경로라도 ETA를 다시 받도록 key에 포함한다(0.7.190).
+        let key = "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(priority)"
+        let now = Date()
+        if finalETAKey == key, now.timeIntervalSince(finalETALastAttemptAt) < Self.finalETARefreshSeconds {
+            return
+        }
+        guard let origin = finalETAOriginCoordinate() else { return }
+        finalETAKey = key
+        finalETALastAttemptAt = now
+        // 지금 향하는 경유지(routeIndex)부터 최종 목적지 직전까지 남은 경유지를 모두 넣는다(0.7.190).
+        let remainingWaypoints: [DestinationPlace]
+        if routeStops.count >= 2, routeIndex < routeStops.count - 1 {
+            remainingWaypoints = Array(routeStops[routeIndex..<(routeStops.count - 1)]).map(\.place)
+        } else {
+            remainingWaypoints = []
+        }
+        guard let final = routeStops.last?.place else { return }
+        let originPlace = DestinationPlace(name: "현재 위치", roadAddress: "", lotAddress: "",
+                                           latitude: origin.lat, longitude: origin.lon)
+        let apiKey = kakaoKey
+        let keyAtStart = key
+        let priorityLabel = Self.finalETAPriorityLabel(priority)
+        finalETATask?.cancel()
+        finalETATask = Task { [weak self] in
+            let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
+                origin: originPlace, waypoints: remainingWaypoints,
+                destination: final, apiKey: apiKey, priority: priority)
+            guard !Task.isCancelled, let self else { return }
+            guard self.hasActiveRoute, self.routeAutoSwitch, self.finalETAKey == keyAtStart else { return }
+            switch outcome {
+            case .success(let route):
+                let fetchedAt = Date()
+                let eta = FinalDestinationETA(routeIndex: self.routeIndex,
+                                              routeStopCount: self.routeStops.count,
+                                              fetchedAt: fetchedAt,
+                                              durationSeconds: route.durationSeconds,
+                                              distanceMeters: route.distanceMeters,
+                                              etaDate: fetchedAt.addingTimeInterval(route.durationSeconds))
+                self.finalDestinationETA = eta
+                self.appendLog("진단: 최종 목적지 ETA · 카카오 길찾기(\(priorityLabel)) · \(Self.kmText(route.distanceMeters)) · \(Int((route.durationSeconds / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
+            case .failed(let reason):
+                self.appendLog("진단: 최종 목적지 ETA 조회 실패 · 카카오 길찾기(\(priorityLabel)) · \(reason) · 5분 뒤 다시 시도")
+            }
+        }
+    }
+
+    /// 최종 목적지 ETA 조회의 출발지(현재 위치). 폰 GPS 최신 위치 우선, 없으면 차량 샘플 위치.
+    private func finalETAOriginCoordinate() -> (lat: Double, lon: Double)? {
+        if let location = lastPhoneLocation,
+           Date().timeIntervalSince(location.timestamp) < 30,
+           location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 {
+            return (location.coordinate.latitude, location.coordinate.longitude)
+        }
+        if let location = locationManager.lastLocation,
+           Date().timeIntervalSince(location.timestamp) < 30 {
+            return (location.coordinate.latitude, location.coordinate.longitude)
+        }
+        if let sample = lastSample, let lat = sample.latitude, let lon = sample.longitude {
+            return (lat, lon)
+        }
+        return nil
+    }
+
+    /// 최근 30초 안의 폰 GPS가 자동차 주행 속도(8km/h 이상)일 때의 km/h.
+    /// 앱 재시작 직후·BLE 연결 대기 중 첫 BLE 샘플 전 속도계 fallback에 쓴다(0.7.182).
+    var recentPhoneDrivingSpeedKmh: Double? {
+        guard let location = lastPhoneLocation,
+              Date().timeIntervalSince(location.timestamp) < 30,
+              location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100,
+              location.speed >= 0,
+              location.speed * 3.6 >= Self.phoneDrivingSpeedKmh else { return nil }
+        return location.speed * 3.6
+    }
+
+    /// 폰 GPS가 자동차 속도(8km/h 이상)이고 기록 중이거나 진행 중 경로가 복원돼 있으면
+    /// BLE 연결이 없어도(재시작 직후·주행 중 끊김) 단속 안내·속도계를 폰 GPS로 구동한다(0.7.182).
+    /// 걷기·정차 속도(<8km/h)는 기존처럼 제외해 0.7.120 보호 규칙을 지킨다.
+    var hasPhoneDrivingFallback: Bool {
+        guard recentPhoneDrivingSpeedKmh != nil else { return false }
+        return isLogging || isRecordingTrip || hasActiveRoute || !routeStops.isEmpty
+    }
+
+    // MARK: 마지막 정상 주행 표시 상태 복원 (0.7.182)
+
+    /// 마지막 정상 주행 표시 상태. 다른 앱에 다녀오거나 iOS가 앱을 재시작해 BLE가 끊긴 동안
+    /// 첫 샘플이 오기 전에도 속도·기어·배터리·남은 거리/도착 시각·제한속도를 바로 보여 준다.
+    struct DriveDisplaySnapshot: Codable {
+        var savedAt: Date
+        var speedKmh: Double?
+        var gear: Gear
+        var batteryPercent: Int?
+        var rangeKm: Double?
+        var odometerKm: Double?
+        var routeDestination: String?
+        var routeMinutesToArrival: Double?
+        var routeKmToArrival: Double?
+        var routeEnergyAtArrival: Double?
+        var latitude: Double?
+        var longitude: Double?
+        var limitKmh: Int?
+    }
+    private static let displaySnapshotKey = "driveDisplaySnapshot"
+    /// 복원한 마지막 표시 상태(30분 이내만). 새 BLE 샘플이 오면 비운다.
+    @Published private(set) var restoredDisplaySnapshot: DriveDisplaySnapshot?
+    /// 마지막으로 화면에 보였던 제한속도(BLE 재연결 중 fallback).
+    @Published private(set) var cachedLimitKmh: Int?
+    private var lastSnapshotSaveAt = Date.distantPast
+    /// 너무 오래된 상태를 현재처럼 보여 주지 않는다.
+    private static let displaySnapshotMaxAge: TimeInterval = 30 * 60
+
+    /// 화면 표시용 샘플. 새 BLE 샘플이 있으면 그것을, 없으면 복원한 마지막 상태를 돌려준다.
+    var displaySample: VehicleSample? {
+        if let lastSample { return lastSample }
+        guard let s = restoredDisplaySnapshot else { return nil }
+        return VehicleSample(date: s.savedAt, gear: s.gear, speedKmh: s.speedKmh,
+                             odometerKm: s.odometerKm, batteryPercent: s.batteryPercent,
+                             rangeKm: s.rangeKm, powerKw: nil,
+                             routeDestination: s.routeDestination,
+                             routeMinutesToArrival: s.routeMinutesToArrival,
+                             routeKmToArrival: s.routeKmToArrival,
+                             routeEnergyAtArrival: s.routeEnergyAtArrival,
+                             latitude: s.latitude, longitude: s.longitude,
+                             driveStateFresh: false)
+    }
+
+    /// BLE 샘플이 살아 있지 않아 마지막 정상 상태를 대신 보여 주는 중인지(0.7.182).
+    /// - 앱 재시작 직후: 복원한 스냅샷이나 저장된 경유 경로가 있으면 그 값을 보여 준다.
+    /// - 주행 중 다른 앱에 다녀와 BLE가 끊긴 경우: 기록 중·주행 중일 때만 마지막 상태를 유지한다.
+    /// 새 BLE 샘플이 신선하게 들어오면 false가 되어 실제 값으로 바로 바뀐다.
+    var isShowingStaleDisplay: Bool {
+        if isDrivingContinuity { return false }
+        if lastSample != nil { return isLogging || isRecordingTrip || hasActivePiPRoute }
+        return restoredDisplaySnapshot != nil || !routeStops.isEmpty
+    }
+
+    private func loadDisplaySnapshot() {
+        guard let data = UserDefaults.standard.data(forKey: Self.displaySnapshotKey),
+              let snapshot = try? JSONDecoder().decode(DriveDisplaySnapshot.self, from: data),
+              Date().timeIntervalSince(snapshot.savedAt) < Self.displaySnapshotMaxAge else { return }
+        restoredDisplaySnapshot = snapshot
+        cachedLimitKmh = snapshot.limitKmh
+    }
+
+    /// 마지막 정상 표시 상태를 저장한다. 연결 중에는 2초에 한 번만 쓴다.
+    private func saveDisplaySnapshot(from sample: VehicleSample, force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastSnapshotSaveAt) >= 2 else { return }
+        lastSnapshotSaveAt = now
+        let limit = SpeedLimitService.shared.limitKmh
+        if cachedLimitKmh != limit { cachedLimitKmh = limit }
+        let snapshot = DriveDisplaySnapshot(
+            savedAt: now, speedKmh: sample.speedKmh, gear: sample.gear,
+            batteryPercent: sample.batteryPercent, rangeKm: sample.rangeKm,
+            odometerKm: sample.odometerKm, routeDestination: sample.routeDestination,
+            routeMinutesToArrival: sample.routeMinutesToArrival,
+            routeKmToArrival: sample.routeKmToArrival,
+            routeEnergyAtArrival: sample.routeEnergyAtArrival,
+            latitude: sample.latitude, longitude: sample.longitude,
+            limitKmh: limit)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: Self.displaySnapshotKey)
+        }
+    }
+
+    /// 지금 향하는 정차지의 재시도 식별자(그룹 ID + 정차지 순번 + 정차지 ID).
+    private var currentRouteRetryKey: String {
+        guard routeIndex < routeStops.count else { return "" }
+        return "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops[routeIndex].id.uuidString)"
+    }
+
+    /// 배터리 도착 예상 순환의 기준이 되는 경로·정차지 구성 서명.
+    /// 새 경로가 시작되거나 정차지 수(자동 전환 포함)가 바뀌면 값이 달라져,
+    /// 대시보드가 기본 표시인 '최종 목적지'로 되돌리는 데 쓴다.
+    var arrivalBatteryRouteKey: String {
+        "\(routeIndex)/\(routeStops.count)/" + routeStops.map { $0.id.uuidString }.joined(separator: ",")
+    }
+
+    /// 남은 정차지별 도착 예상 배터리(0.7.157). 배터리 칸을 탭하면 경유지 1 → 경유지 2 →
+    /// 최종 목적지 순서로 순환 표시하는 데 쓴다.
+    /// - 현재 정차지: 차량 BLE `active_route_energy_at_arrival` 값을 그대로 쓴다.
+    /// - 뒤 정차지: 차량이 주지 않으므로, 현재 구간 소모율(%/km)로 추정한다.
+    ///   소모율은 (현재% - 현재 정차지 도착%) / 남은 km로 구하고, 못 구하면
+    ///   주행가능 거리에서 역산한다. 구간 거리는 직선거리 × 1.25(도로 보정) 추정이다.
+    /// 경로가 없으면 빈 배열(호출 쪽이 차량 값 하나로 최종 목적지만 표시).
+    func arrivalBatteryStops(sample: VehicleSample) -> [(label: String, percent: Int, isEstimate: Bool)] {
+        guard routeIndex < routeStops.count,
+              let current = sample.batteryPercent else { return [] }
+        let remaining = Array(routeStops[routeIndex...])
+        guard remaining.count > 1 else { return [] }
+        let carArrival = sample.routeEnergyAtArrival.map { max(0, Int($0.rounded())) }
+        // 소모율(%/km) 추정.
+        var ratePerKm: Double?
+        if let carArrival, let km = sample.routeKmToArrival, km > 5, current > carArrival {
+            ratePerKm = Double(current - carArrival) / km
+        } else if let range = sample.rangeKm, range > 10 {
+            ratePerKm = Double(current) / range
+        }
+        guard let rate = ratePerKm.map({ min(max($0, 0.05), 0.6) }) else {
+            return carArrival.map { [(label: stopLabel(index: routeIndex, total: routeStops.count),
+                                       percent: $0, isEstimate: false)] } ?? []
+        }
+        var result: [(label: String, percent: Int, isEstimate: Bool)] = []
+        var cumulativeKm = 0.0
+        var previous: (lat: Double, lon: Double)?
+        if let lat = sample.latitude, let lon = sample.longitude {
+            previous = (lat, lon)
+        } else if let location = lastPhoneLocation {
+            previous = (location.coordinate.latitude, location.coordinate.longitude)
+        }
+        for (offset, stop) in remaining.enumerated() {
+            let index = routeIndex + offset
+            if offset == 0, let km = sample.routeKmToArrival, km > 0 {
+                cumulativeKm = km
+            } else if let previous {
+                let straight = CLLocation(latitude: previous.lat, longitude: previous.lon)
+                    .distance(from: CLLocation(latitude: stop.place.latitude,
+                                               longitude: stop.place.longitude)) / 1000
+                cumulativeKm += straight * 1.25
+            }
+            previous = (stop.place.latitude, stop.place.longitude)
+            if offset == 0, let carArrival {
+                result.append((stopLabel(index: index, total: routeStops.count), carArrival, false))
+            } else {
+                let estimate = max(0, Int((Double(current) - rate * cumulativeKm).rounded()))
+                result.append((stopLabel(index: index, total: routeStops.count), estimate, true))
+            }
+        }
+        return result
+    }
+
+    private func stopLabel(index: Int, total: Int) -> String {
+        index >= total - 1 ? "최종 목적지" : "경유지 \(index + 1)"
+    }
+
+    /// 경유지 자동 전환이 꺼진 '일괄 전송' 모드인가(0.7.111).
+    /// 경유지+최종 목적지를 한 번의 BLE(field 90)로 보내고, 도착하면 차량 재전송 없이
+    /// 앱 안내(routeIndex)만 다음 정차지로 넘긴다. 경유지가 없으면 단일 전송과 같아 false.
+    var isBatchRoute: Bool { routeStops.count > 1 && !routeAutoSwitch }
+    /// 진행 중 경로가 일괄 전송 모드인지(화면 버튼·문구용).
+    var activeRouteIsBatch: Bool { hasActiveRoute && !routeAutoSwitch }
+    /// 일괄 전송 모드에서 현재 정차지에 이 거리(m) 이내로 들어오면 다음 정차지로 앱 안내를 넘긴다.
+    private static let batchWaypointArrivalMeters: Double = 150
+
+    /// PiP 자동 표시 기준이 되는 '설정된 경로' — 경유 경로 진행 중, 전송 재시도 중,
+    /// 앱 길안내(경로)가 살아 있음, 또는 목적지 전송 직후 길찾기 준비 중이면 true.
+    /// 경로가 없으면 주행 중이어도 PiP를 띄우지 않는다.
+    var hasActivePiPRoute: Bool {
+        if hasActiveRoute || isSendingDestination { return true }
+        if !routeStops.isEmpty && !routeCurrentSent { return true }
+        if RouteGuideService.shared.guide != nil { return true }
+        // 샘플마다 전체 전송 기록을 훑지 않고 캐시된 최신 전송 기록을 본다(0.8.8).
+        if let latest = latestSendRecord,
+           Date().timeIntervalSince(latest.sentAt) < 60 { return true }
+        return false
+    }
+
+    /// 경로 유무를 PiPManager에 반영한다(주행 중 경로가 생기면 무장, 없어지면 즉시 내림).
+    private func syncPiPRouteActive() {
+        PiPManager.shared.updateRouteActive(hasActivePiPRoute)
+    }
+
+    /// 1초 타이머용 폰 GPS 속도(m/s). 최근 30초 안의 유효한 위치가 없으면 nil.
+    private func currentPhoneSpeedMps(now: Date = Date()) -> Double? {
+        guard let location = lastPhoneLocation,
+              now.timeIntervalSince(location.timestamp) < 30,
+              location.speed >= 0 else { return nil }
+        return location.speed
+    }
+
+    /// BLE 샘플 신선도(최근 12초 이내 수신)와 주행 연속 상태를 갱신한다.
+    /// 1초 타이머와 샘플 수신 때마다 불리므로, 공백 중 폰 GPS 속도가 바뀌면
+    /// 다음 틱에 바로 하차/주행 연속 상태가 전환된다(0.7.125).
+    private func refreshSampleFreshness(now: Date = Date()) {
+        let fresh = lastSampleAt.map { now.timeIntervalSince($0) < Self.sampleFreshSeconds } ?? false
+        let continuity = isDrivingContinuityNow(fresh: fresh, now: now)
+        setBLESampleFresh(fresh, continuity: continuity)
+        refreshVehicleInfoVisibility(continuity: continuity, now: now)
+    }
+
+    /// 0.7.149: 배터리·주행가능·이번 구간·주행 시간·누적거리 표시 여부를 갱신한다.
+    /// - 주행 연속(isDrivingContinuity)이면 true.
+    /// - 아니어도 기록 중이고 마지막 샘플이 있으며, 서비스가 아직 연결 상태이거나
+    ///   마지막 샘플 후 120초 이내면 true(탑승 직후 기어 '-'/P·짧은 BLE 공백에서 값 유지).
+    /// - 그 밖(하차·기록 중지·120초 이상 공백)은 false로 비운다.
+    private func refreshVehicleInfoVisibility(continuity: Bool, now: Date = Date()) {
+        let visible: Bool
+        if continuity {
+            visible = true
+        } else if isLogging, lastSample != nil, let lastAt = lastSampleAt {
+            visible = service.status == .connected
+                || now.timeIntervalSince(lastAt) < Self.vehicleInfoGraceSeconds
+        } else {
+            visible = false
+        }
+        if hasVehicleInfoVisible != visible { hasVehicleInfoVisible = visible }
+    }
+
+    /// 이 순간을 '차량 연결 상태'로 간주할지(0.7.125).
+    /// - 샘플이 신선하면 정상 연결 상태.
+    /// - 공백이어도 기록 중이고 직전 유효 기어가 D/R/N이며
+    ///   (BLE 공백 5분 미만 또는 최근 30초 이내 폰 GPS 속도 >= 8 km/h)이면
+    ///   주행 중 일시 공백·재연결 구간으로 본다.
+    /// - 직전 기어 P · 기록 중 아님 · 공백 5분 이상 + 도보/정차 속도면 하차 상태(false).
+    private func isDrivingContinuityNow(fresh: Bool, now: Date) -> Bool {
+        if fresh { return true }
+        // 앱 재시작 직후·BLE 끊김 중에도 기록 중이거나 복원된 경로가 있고 폰 GPS가 자동차 속도면
+        // 주행 중으로 본다 → 폰 GPS로 속도계·카카오 단속 안내가 계속/자동 재개된다(0.7.182).
+        if hasPhoneDrivingFallback { return true }
+        guard isLogging, let lastAt = lastSampleAt,
+              let gear = lastSample?.gear,
+              gear == .drive || gear == .reverse || gear == .neutral else { return false }
+        return now.timeIntervalSince(lastAt) < Self.drivingGapMaxSeconds
+    }
+
+    /// BLE 연결 상태가 바뀌면 속도 표시·단속 안내·PiP·잠금화면을 함께 맞춘다(0.7.120).
+    /// 끊기면('연결 대기 중') 폰 GPS로 걸어 다녀도 계기판 속도('-')·단속 안내·경고음·배지·
+    /// 잠금화면/PiP 단속 표시를 멈추고, 차에 다시 타서 샘플이 들어오면 자동으로 재개한다.
+    /// 주행 중 일시 공백(0.7.125)에는 isDrivingContinuity를 true로 유지해 속도·기어·
+    /// 단속 안내·잠금화면 Live Activity를 끊지 않는다. 반대로 하차 판정으로 false가 될 때만
+    /// 단속·제한속도·Live Activity를 정리한다.
+    private func setBLESampleFresh(_ fresh: Bool, continuity: Bool) {
+        let freshChanged = isBLESampleFresh != fresh
+        let continuityChanged = isDrivingContinuity != continuity
+        guard freshChanged || continuityChanged else { return }
+        if freshChanged { isBLESampleFresh = fresh }
+        if continuityChanged {
+            isDrivingContinuity = continuity
+            DriveLiveState.shared.updateVehicleConnected(continuity)
+            KakaoSafetyService.shared.setVehicleConnected(continuity)
+        }
+        refreshLocationUsage()
+        guard continuityChanged, !continuity else { return }
+        // 연결 대기 중(하차): 과속 경고(깜빡임·경고음)도 바로 끈다(0.7.135).
+        OverSpeedWarning.shared.reset()
+        // 연결 대기 중(하차): OSM 단속·도로 제한속도도 비우고, 잠금화면 단속 배지도 바로 지운다.
+        SpeedCameraService.shared.suspendForDisconnect()
+        SpeedLimitService.shared.clear()
+        #if canImport(ActivityKit)
+        // BLE가 끊기면('연결 대기 중') lastSample 유무와 무관하게 잠금화면 Live Activity
+        // (옛 목적지·주행 카드)를 OS 목록까지 즉시 정리한다(0.7.122).
+        LiveActivityManager.shared.end(reason: "BLE 연결 끊김")
+        #endif
+    }
+
+    private struct PersistedRoute: Codable {
+        var stops: [StopDraft]
+        var index: Int
+        var autoSwitch: Bool
+        /// 자동 전환 거리(km). 구버전 저장값에는 없을 수 있어 옵셔널(기본 2km).
+        var autoSwitchKm: Double?
+        /// 경유지별 자동 전환 거리(km). 구버전 저장값에는 없을 수 있어 옵셔널.
+        var autoSwitchKmPerStop: [Double]?
+        /// 팝업에서 고른 경로 조건(RECOMMEND·TIME·FREE, 0.7.190). 구버전 저장값에는 없어 옵셔널(없으면 RECOMMEND).
+        var priority: String?
+        var groupId: UUID
+        var currentSent: Bool
+        var savedAt: Date
+        /// 경유지 자동 전환 경로의 출발 시각·시작 누적거리(0.7.182). 구버전 저장값에는 없다.
+        var startedAt: Date?
+        var startOdometerKm: Double?
+    }
+    private static let routeStateKey = "activeRouteState"
+
+    private func saveRouteState() {
+        guard !routeStops.isEmpty else {
+            UserDefaults.standard.removeObject(forKey: Self.routeStateKey)
+            return
+        }
+        let state = PersistedRoute(stops: routeStops, index: routeIndex,
+                                   autoSwitch: routeAutoSwitch,
+                                   autoSwitchKm: routeAutoSwitchMeters / 1000,
+                                   autoSwitchKmPerStop: routeAutoSwitchMetersPerStop.map { list -> [Double] in
+                                       var kmList: [Double] = []
+                                       for meters in list { kmList.append(meters / 1000) }
+                                       return kmList
+                                   },
+                                   priority: routePriority,
+                                   groupId: routeGroupId, currentSent: routeCurrentSent,
+                                   savedAt: Date(),
+                                   startedAt: routeStartedAt,
+                                   startOdometerKm: routeStartOdometerKm)
+        if let data = try? JSONEncoder().encode(state) {
+            UserDefaults.standard.set(data, forKey: Self.routeStateKey)
+        }
+    }
+
+    private func restoreRouteState() {
+        guard let data = UserDefaults.standard.data(forKey: Self.routeStateKey),
+              let state = try? JSONDecoder().decode(PersistedRoute.self, from: data),
+              !state.stops.isEmpty, state.index < state.stops.count,
+              Date().timeIntervalSince(state.savedAt) < 24 * 3600 else { return }
+        // 도착 확정·안내 종료된 그룹의 저장 경로는 복원하지 않는다.
+        // (집 도착 뒤 앱을 다시 열면 옛 경유지가 안내 대기 중으로 되살아나던 문제)
+        // 단, 경유지 도착 래치만으로는 최종 목적지 자동 전환을 막지 않도록
+        // 마지막 정차지인 경우에만 버린다. 안내 종료는 사용자가 끝낸 것이라 무조건 버린다.
+        let defaults = UserDefaults.standard
+        let arrivedGroup = defaults.string(forKey: "guidanceArrivedGroupId") ?? ""
+        let endedGroup = defaults.string(forKey: "guidanceEndedGroupId") ?? ""
+        if endedGroup == state.groupId.uuidString
+            || (arrivedGroup == state.groupId.uuidString && state.index >= state.stops.count - 1) {
+            defaults.removeObject(forKey: Self.routeStateKey)
+            appendLog("진단: 도착·종료된 저장 경유 경로 버림")
+            return
+        }
+        routeStops = state.stops
+        routeIndex = state.index
+        routeAutoSwitch = state.autoSwitch
+        routePriority = Self.normalizedRoutePriority(state.priority ?? "RECOMMEND")
+        routeAutoSwitchMeters = (state.autoSwitchKm ?? 2) * 1000
+        routeAutoSwitchMetersPerStop = state.autoSwitchKmPerStop?.map { $0 * 1000 }
+        routeGroupId = state.groupId
+        routeCurrentSent = state.currentSent
+        // 0.7.182: 경로 시작 시각·시작 누적거리도 복원해 재시작 후에도 이번 구간·주행 시간이 이어진다.
+        routeStartedAt = state.startedAt ?? state.savedAt
+        routeStartOdometerKm = state.startOdometerKm
+        routeTrackedKm = 0
+        routeLastPosition = nil
+        resetRouteRetryState()
+        if !state.currentSent,
+           Date().timeIntervalSince(state.savedAt) >= Self.staleUnsentStopAutoRetryMaxAgeSeconds {
+            // 오래된 미전송 정차지는 앱 시작·재연결 때 자동으로 다시 보내지 않는다(0.7.180).
+            // 표시는 남겨 두고 '경로 취소'나 다시 전송으로만 처리하게 한다.
+            routeAutoRetrySuspended = true
+            appendLog("진단: 오래된 미전송 정차지 자동 재시도 보류 · \(routeStops[routeIndex].place.name)")
+        }
+        updateActiveRouteText()
+        startLocationForDestination()
+        startLiveTicker()
+        syncPiPRouteActive()
+        appendLog("진단: 저장된 경유 경로 복원 · \(routeIndex + 1)/\(routeStops.count) · 자동전환=\(routeAutoSwitch) · 경로조건=\(routePriority) · 현재전송됨=\(routeCurrentSent)")
+        if let location = locationManager.lastLocation {
+            checkAutoSwitch(location: location, source: "복원")
+        }
+    }
+
+    /// 이름·주소가 모두 비었거나 좌표가 0,0인 목적지는 보내지 않는다.
+    /// 그대로 보내면 차가 주소를 다시 검색해 A·B·C·D 후보 목록을 띄운다.
+    private func isSendable(_ place: DestinationPlace) -> Bool {
+        let name = place.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = place.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !(name.isEmpty && address.isEmpty) else { return false }
+        return place.latitude != 0 || place.longitude != 0
+    }
+
+    let service = TeslaBLEService()
+    let recorder = TripRecorder()
+    let locationManager = LocationManager()
+    let logStore = LogStore()
+    let tripHistory = TripHistoryStore()
+    /// 진단 로그가 하나라도 있는지. 설정 화면의 '진단 로그 공유/지우기' 활성화에 쓴다.
+    /// 0.7.139: 로그 한 줄마다 logText 전체를 @Published로 전파하지 않고 이 Bool만 바꾼다.
+    @Published private(set) var hasLogs = false
+    /// 실제로 로그를 보거나 내보낼 때만 `refreshLogText()`·`makeLogFile()`로 채운다.
+    private(set) var logText: String = ""
+
+    private var cancellables = Set<AnyCancellable>()
+    private var liveTickerTask: Task<Void, Never>?
+    /// 앱이 앞에 떠 있는지(scenePhase != .background). 위치 프로필 계산에 쓴다(0.7.144).
+    private var appInForeground = true
+    private var lastSampleStaleLogAt: Date?
+    private var lastSampleAt: Date?
+
+    init() {
+        vin = service.savedVIN ?? ""
+        if let data = KeychainStore.load(account: "kakao-rest-key") {
+            kakaoKey = String(data: data, encoding: .utf8) ?? ""
+        }
+        if let data = KeychainStore.load(account: "kakao-native-key") {
+            kakaoNativeKey = String(data: data, encoding: .utf8) ?? ""
+        }
+        legs = recorder.legs
+        recorder.vehicleName = vehicleName
+
+        // 주행기록 상태가 바뀌면 이 모델을 보고 있는 화면도 다시 그린다.
+        tripHistory.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        recorder.onLog = { [weak self] message in self?.appendLog(message) }
+        KakaoSafetyService.shared.onLog = { [weak self] message in self?.appendLog(message) }
+        SpeedCameraService.shared.onLog = { [weak self] message in self?.appendLog(message) }
+        RouteGuideService.shared.onLog = { [weak self] message in self?.appendLog(message) }
+        service.onStatusChange = { [weak self] status in
+            guard let self else { return }
+            let text: String
+            switch status {
+            case .idle: text = "대기 중"
+            case .connecting: text = "차량 연결 중..."
+            case .pairing: text = "페어링 요청 중... 차량 화면에서 카드키를 대고 승인하세요"
+            case .connected: text = "연결됨, 기록 중"
+            case .paired: text = "키 등록 완료. 상태 탭에서 기록 시작을 누르세요"
+            case .info(let message): text = message
+            case .failed(let message): text = message
+            }
+            // 같은 문구를 다시 대입해 @Published 전파·재렌더를 일으키지 않는다(0.7.165).
+            if self.statusText != text { self.statusText = text }
+        }
+        service.onSample = { [weak self] sample in
+            guard let self else { return }
+            // 늦게 도착한 옛 샘플이 최신 화면·구간 값을 되돌리지 않게 버린다.
+            // 누적거리는 뒤로 갈 수 없으므로, 눈에 띄게 줄어든 샘플도 옛 응답으로 본다.
+            if let last = self.lastSample {
+                let outOfOrder = sample.date <= last.date
+                let odometerRegressed = (sample.odometerKm ?? .infinity) < (last.odometerKm ?? -.infinity) - 0.05
+                if outOfOrder || odometerRegressed {
+                    if self.lastSampleStaleLogAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
+                        self.lastSampleStaleLogAt = Date()
+                        self.appendLog("진단: 옛 BLE 샘플 버림 · 순서역행=\(outOfOrder) 누적거리역행=\(odometerRegressed)")
+                    }
+                    return
+                }
+            }
+            if let last = self.lastSampleAt {
+                let gap = sample.date.timeIntervalSince(last)
+                if gap > 10 {
+                    self.appendLog("진단: BLE 샘플 공백 \(Int(gap))초 후 재개 (기어 \(sample.gear.label))")
+                }
+            }
+            self.lastSampleAt = sample.date
+            self.refreshSampleFreshness(now: Date())
+            var sample = sample
+            // 위치는 폰 GPS를 우선한다. 차량 BLE locationState는 주행 중 15초에 한 번만
+            // 새로 읽으므로 그대로 쓰면 위치가 최대 15초 낡아, 단속카메라 안내와 경로
+            // 안내가 15초마다 뚝뚝 끊긴다. 폰 GPS(10m 단위, 기준 0.6초)가 살아 있으면
+            // 그 좌표로 덮어쓰고, 폰 GPS가 없거나 오래/부정확할 때만 차량 위치를 쓴다.
+            let phone = self.locationManager.lastLocation
+            let phoneFresh = phone.map { sample.date.timeIntervalSince($0.timestamp) < 20 } ?? false
+            let phoneAccurate = phone.map { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 } ?? false
+            if let phone, phoneFresh, phoneAccurate {
+                sample.latitude = phone.coordinate.latitude
+                sample.longitude = phone.coordinate.longitude
+            } else if sample.latitude == nil, let phone {
+                // 차량 위치도 이번 턴에 못 받았으면, 정확도가 낮더라도 폰 GPS로 채운다.
+                sample.latitude = phone.coordinate.latitude
+                sample.longitude = phone.coordinate.longitude
+            }
+            // 표시 보장 2중 캐시: 서비스 캐시를 우회한 샘플(재연결 직후 등)이 와도
+            // 직전 기어·누적거리를 유지해 화면에서 사라지지 않게 한다.
+            if sample.gear == .unknown, let lastGear = self.lastSample?.gear {
+                sample.gear = lastGear
+            }
+            if sample.odometerKm == nil {
+                sample.odometerKm = self.lastSample?.odometerKm
+            }
+            // 배터리·주행가능 값이 빠진 샘플(chargeState 누락 등)이 와도 직전 유효값을 유지해
+            // 계기판 배터리·주행가능이 '-'로 깜빡이지 않게 한다(0.7.111).
+            if sample.batteryPercent == nil {
+                sample.batteryPercent = self.lastSample?.batteryPercent
+            }
+            if sample.rangeKm == nil {
+                sample.rangeKm = self.lastSample?.rangeKm
+            }
+            let wasDrivingGear = self.lastSample?.gear.isDriving ?? false
+            self.lastSample = sample
+            // 새 BLE 샘플이 왔으니 복원 상태는 비우고 마지막 정상 상태를 갱신한다(0.7.182).
+            if self.restoredDisplaySnapshot != nil { self.restoredDisplaySnapshot = nil }
+            self.saveDisplaySnapshot(from: sample)
+            // 기어가 P → D/R로 바뀐 순간(또는 그 반대) 위치 정밀도 프로필을 바로 맞춘다(0.7.144).
+            if sample.gear.isDriving != wasDrivingGear { self.refreshLocationUsage() }
+            // 자동 전환 경로의 누적 주행 거리 fallback(0.7.182).
+            if let lat = sample.latitude, let lon = sample.longitude {
+                self.accumulateRouteTrackedDistance(lat: lat, lon: lon)
+            }
+            // 화면 밖 표시(PiP)용 공유 상태와 단속·제한속도 서비스를 여기서 구동한다.
+            // 대시보드 뷰가 떠 있지 않거나 앱이 백그라운드여도 갱신이 이어진다.
+            DriveLiveState.shared.updateVehicleSpeed(sample.speedKmh)
+            if let lat = sample.latitude, let lon = sample.longitude {
+                KakaoSafetyService.shared.startIfNeeded(nativeKey: self.kakaoNativeKey)
+                SpeedLimitService.shared.update(lat: lat, lon: lon)
+                SpeedCameraService.shared.update(
+                    lat: lat, lon: lon,
+                    // 단속 판정도 화면·PiP와 같이 GPS 우선 속도를 쓴다.
+                    speedKmh: DriveLiveState.shared.displaySpeedKmh ?? sample.speedKmh,
+                    roadLimitKmh: SpeedLimitService.shared.limitKmh)
+            }
+            // 과속 깜빡임·경고음 단일 판정(설정 퍼센트)을 샘플마다 맞춘다(0.7.135).
+            self.updateOverSpeedWarning(sampleSpeedKmh: sample.speedKmh)
+            if let leg = self.recorder.handle(sample) {
+                self.legs = self.recorder.legs
+                self.handleFinalizedLeg(leg)
+            }
+            self.refreshRecordingState()
+            self.refreshActiveTrip()
+            // 폰 위치 콜백이 백그라운드에서 멈춰도 BLE 샘플 위치로 자동 전환을 판정한다.
+            if let lat = sample.latitude, let lon = sample.longitude {
+                self.checkAutoSwitch(
+                    location: CLLocation(latitude: lat, longitude: lon), source: "BLE샘플")
+            }
+            // PiP 왼쪽 기어 배지·하단 정보 바(배터리/이번 구간)에 쓸 공유 상태.
+            DriveLiveState.shared.updateGear(sample.gear)
+            DriveLiveState.shared.updateBattery(sample.batteryPercent)
+            DriveLiveState.shared.updateActiveTripDistance(
+                self.isRecordingTrip ? self.activeTripDistanceKm : nil)
+            // PiP 자동 표시는 주행 중이고 설정된 경로가 있을 때만: 경로 유무를 먼저 반영하고
+            // 주행 상태(기어 D·R 또는 구간 기록 중)를 갱신한다.
+            self.syncPiPRouteActive()
+            PiPManager.shared.updateDriving(sample.gear.isDriving || self.recorder.isRecording)
+            #if canImport(ActivityKit)
+            // 잠금화면 표시에도 실제 안내·단속 상태를 넘긴다(0.7.119).
+            // 전에는 guide·camera를 늘 nil로 넘겨서, 대시보드 화면이 아닐 때는 단속이 끝나도
+            // 잠금화면에 마지막 단속 배지가 남았다(이제 camera nil이면 목적지 유무와 무관하게 비운다).
+            // BLE 미연결('연결 대기 중')이면 잠금화면에도 단속 표시를 넘기지 않는다(0.7.120).
+            // 주행 중 일시 공백(0.7.125)에는 isDrivingContinuity로 계속 넘긴다.
+            var liveCamera: CameraAlert? = DriveSettings.cameraAlerts && self.isDrivingContinuity
+                ? (KakaoSafetyService.shared.alert ?? SpeedCameraService.shared.alert)
+                : nil
+            // 잠금화면 과속 표시도 SDK 판정(onViolation)이 아니라 설정 퍼센트
+            // 단일 판정을 따른다(0.7.135).
+            liveCamera?.isOverSpeed = OverSpeedWarning.shared.isActive
+            LiveActivityManager.shared.update(sample: sample,
+                                              speedLimit: SpeedLimitService.shared.limitKmh,
+                                              guide: RouteGuideService.shared.guide,
+                                              camera: liveCamera)
+            #endif
+        }
+        logText = logStore.text
+        let hasAnyLog = !logStore.isEmpty
+        if hasLogs != hasAnyLog { hasLogs = hasAnyLog }
+        service.onLog = { [weak self] message in
+            self?.appendLog(message)
+        }
+        #if canImport(ActivityKit)
+        LiveActivityManager.shared.onLog = { [weak self] message in
+            self?.appendLog(message)
+        }
+        // 이전 실행(앱 재시작)에서 OS에 남은 좀비 Live Activity(옛 목적지·주행 카드)를 정리한다(0.7.122).
+        LiveActivityManager.shared.end(reason: "앱 재시작 초기화")
+        #endif
+        #if canImport(CallKit)
+        // 통화 중 내비 음성 안내를 쉬게 하려고 앱을 열 때부터 통화를 감시한다.
+        _ = CallObserver.shared
+        #endif
+        homeName = UserDefaults.standard.string(forKey: "homeName") ?? homeName
+        homeAddress = UserDefaults.standard.string(forKey: "homeAddress") ?? ""
+        homeLatitudeText = UserDefaults.standard.string(forKey: "homeLatitude") ?? ""
+        homeLongitudeText = UserDefaults.standard.string(forKey: "homeLongitude") ?? ""
+        companyName = UserDefaults.standard.string(forKey: "companyName") ?? companyName
+        companyAddress = UserDefaults.standard.string(forKey: "companyAddress") ?? ""
+        companyLatitudeText = UserDefaults.standard.string(forKey: "companyLatitude") ?? ""
+        companyLongitudeText = UserDefaults.standard.string(forKey: "companyLongitude") ?? ""
+        sendRecords = Self.loadSendRecords()
+        locationManager.onLocation = { [weak self] location in
+            Task { @MainActor in
+                guard let self else { return }
+                // 좌표·정확도·속도가 직전과 완전히 같으면 재대입하지 않아 불필요한 재렌더를 막는다.
+                // 단, 속도 신선도 판정(최근 30초)이 낡지 않도록 25초가 지나면 한 번은 갱신한다.
+                if let previous = self.lastPhoneLocation,
+                   previous.coordinate.latitude == location.coordinate.latitude,
+                   previous.coordinate.longitude == location.coordinate.longitude,
+                   previous.horizontalAccuracy == location.horizontalAccuracy,
+                   previous.speed == location.speed,
+                   location.timestamp.timeIntervalSince(previous.timestamp) < 25 {
+                    // 같은 위치 재대입 생략
+                } else {
+                    self.lastPhoneLocation = location
+                }
+                DriveLiveState.shared.updateGPSSpeed(
+                    metersPerSecond: location.speed,
+                    horizontalAccuracy: location.horizontalAccuracy,
+                    speedAccuracy: location.speedAccuracy)
+                // BLE 샘플이 멈춰도 이번 구간 거리·단속 안내가 폰 GPS로 이어지게 한다.
+                self.recorder.accumulatePhoneLocation(location)
+                self.refreshRecordingState()
+                self.refreshActiveTrip()
+                if self.isRecordingTrip {
+                    DriveLiveState.shared.updateActiveTripDistance(self.activeTripDistanceKm)
+                }
+                if location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 {
+                    // 단속 음성 필터(경로선 이탈 판정)가 KNSDK 현위치(KATEC)와 짝지어 쓸 폰 GPS 좌표.
+                    ActiveRouteSafetyFilter.shared.updatePosition(
+                        lat: location.coordinate.latitude, lon: location.coordinate.longitude)
+                    // 자동 전환 경로의 누적 주행 거리 fallback(0.7.182).
+                    self.accumulateRouteTrackedDistance(lat: location.coordinate.latitude,
+                                                        lon: location.coordinate.longitude)
+                    // BLE 미연결('연결 대기 중')에는 걸어 다니는 폰 GPS로 단속 안내를 구동하지 않는다(0.7.120).
+                    // 주행 중 일시 공백(0.7.125)·앱 재시작·BLE 끊김 중 폰 GPS 주행(0.7.182)에는
+                    // 단속 안내를 폰 GPS로 계속/자동 재개한다.
+                    // 사용자가 직접 연 내비 모드(KNNaviView)는 SDK 안내를 유지한다.
+                    if self.isDrivingContinuity || self.hasPhoneDrivingFallback
+                        || KakaoSafetyService.shared.isNaviModeActive {
+                        KakaoSafetyService.shared.startIfNeeded(nativeKey: self.kakaoNativeKey)
+                    }
+                    if self.isDrivingContinuity || self.hasPhoneDrivingFallback {
+                        SpeedLimitService.shared.update(lat: location.coordinate.latitude,
+                                                        lon: location.coordinate.longitude)
+                        SpeedCameraService.shared.update(
+                            lat: location.coordinate.latitude, lon: location.coordinate.longitude,
+                            speedKmh: DriveLiveState.shared.displaySpeedKmh
+                                ?? self.recentPhoneDrivingSpeedKmh,
+                            roadLimitKmh: SpeedLimitService.shared.limitKmh)
+                        // GPS 속도가 바뀐 순간에도 판정이 바로 따라가게 한다(0.7.135).
+                        self.updateOverSpeedWarning()
+                    }
+                }
+                self.checkAutoSwitch(location: location, source: "폰GPS")
+            }
+        }
+        vehicleName = UserDefaults.standard.string(forKey: "vehicleName") ?? vehicleName
+        batteryCapacityText = UserDefaults.standard.string(forKey: "batteryCapacity") ?? ""
+        recorder.vehicleName = vehicleName
+        loadDisplaySnapshot()
+        restoreRouteState()
+        // 기록 자동 시작은 autoStartLogging()이 맡는다(설정 토글·방금 중지한 경우를 반영).
+    }
+
+    /// 과속 경고 단일 판정(0.7.135): 깜빡임과 경고음이 같은 기준을 쓴다.
+    /// 기준은 사용자가 설정한 퍼센트 하나뿐이다. 단속 카메라(카카오 우선, 없으면 OSM)가
+    /// 잡힌 상태에서 표시 속도 >= 제한속도 × (1 + 설정 퍼센트)이면 경고가 켜지고,
+    /// 켜지는 순간 앱 비프가 울리며 켜져 있는 동안 반복된다.
+    /// BLE 샘플(주행 중 0.2초)과 폰 GPS 콜백 양쪽에서 불러 판정이 늦지 않게 한다.
+    private func updateOverSpeedWarning(sampleSpeedKmh: Double? = nil) {
+        guard DriveSettings.cameraAlerts, isDrivingContinuity || hasPhoneDrivingFallback,
+              let camera = KakaoSafetyService.shared.alert ?? SpeedCameraService.shared.alert,
+              let limit = camera.limitKmh ?? SpeedLimitService.shared.limitKmh,
+              let speed = DriveLiveState.shared.displaySpeedKmh ?? sampleSpeedKmh
+                  ?? recentPhoneDrivingSpeedKmh else {
+            OverSpeedWarning.shared.update(active: false, limitKmh: nil)
+            return
+        }
+        let active = speed >= Double(limit) * DriveSettings.overSpeedFactor
+        OverSpeedWarning.shared.update(active: active, limitKmh: limit)
+    }
+
+    func requestPairing() {
+        guard vin.count == 17 else { statusText = "VIN은 17자리여야 합니다"; return }
+        service.saveVIN(vin)
+        Task { await service.requestPairing(vin: vin, asOwner: pairAsOwner) }
+    }
+
+    func toggleLogging() {
+        if isLogging {
+            stopLogging()
+        } else {
+            guard vin.count == 17 else { statusText = "VIN은 17자리여야 합니다"; return }
+            beginLogging(auto: false)
+        }
+    }
+
+    /// 앱 시작·포그라운드 복귀·단축어(drivelog://start)에서 부른다.
+    /// 설정이 꺼져 있거나 방금 사용자가 '중지'를 누른 직후에는 건너뛴다.
+    /// - Parameter forced: 단축어처럼 사용자가 직접 부른 경우에는 설정·중지 억제를 무시한다.
+    @discardableResult
+    func autoStartLogging(forced: Bool = false) -> Bool {
+        // 앱 시작·포그라운드 복귀 때마다 기록된 구간을 주행기록에 반영한다.
+        syncTripHistoryFromRecorder()
+        guard vin.count == 17 else {
+            if forced { statusText = "VIN 17자리를 먼저 등록해 주세요" }
+            return false
+        }
+        guard !isLogging else { return false }
+        guard forced || DriveSettings.autoConnectOnLaunch else { return false }
+        if !forced, let until = autoStartSuppressedUntil, Date() < until { return false }
+        beginLogging(auto: true)
+        return true
+    }
+
+    /// drivelog://start, drivelog:// 같은 주소를 단축어·자동화에서 열었을 때.
+    func handleOpenURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "drivelog" else { return }
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard host.isEmpty || host == "start" || path == "start" else { return }
+        autoStartLogging(forced: true)
+    }
+
+    private func beginLogging(auto: Bool) {
+        if auto { statusText = "자동으로 연결하는 중..." }
+        service.saveVIN(vin)
+        UserDefaults.standard.set(vehicleName, forKey: "vehicleName")
+        UserDefaults.standard.set(batteryCapacityText, forKey: "batteryCapacity")
+        UserDefaults.standard.set(true, forKey: "wasLogging")
+        recorder.vehicleName = vehicleName
+        recorder.batteryCapacityKwh = Double(batteryCapacityText) ?? 0
+        locationManager.requestPermission()
+        startLiveTicker()
+        service.startLogging(vin: vin)
+        isLogging = true
+        refreshLocationUsage()
+        autoStartSuppressedUntil = nil
+    }
+
+    /// 기록 중지. 바로 다시 자동 시작되지 않도록 잠깐 억제한다.
+    /// - Parameter suppressAutoStart: 차와 멀어져 자동으로 멈출 때는 false — 돌아와 앱을 열면 다시 연결되게.
+    private func stopLogging(suppressAutoStart: Bool = true) {
+        liveTickerTask?.cancel()
+        liveTickerTask = nil
+        service.stopLogging()
+        if let leg = recorder.finishCurrentTrip() {
+            legs = recorder.legs
+            handleFinalizedLeg(leg)
+        }
+        isRecordingTrip = false
+        refreshActiveTrip()
+        DriveLiveState.shared.updateActiveTripDistance(nil)
+        // 기록을 멈췄으면 자동 PiP도 내린다.
+        PiPManager.shared.updateDriving(false)
+        syncPiPRouteActive()
+        #if canImport(ActivityKit)
+        // 기록 중지 시 잠금화면 Live Activity(옛 목적지·주행 카드)도 즉시 정리한다(0.7.122).
+        LiveActivityManager.shared.end(reason: "기록 중지")
+        #endif
+        if isLogging { isLogging = false }
+        setBLESampleFresh(false, continuity: false)
+        refreshVehicleInfoVisibility(continuity: false)
+        if hasActiveRoute || (!routeStops.isEmpty && !routeCurrentSent) { startLiveTicker() }
+        UserDefaults.standard.set(false, forKey: "wasLogging")
+        // 기록 중지 뒤에는 위치 프로필을 다시 계산한다: 백그라운드에서는 멈추고,
+        // 앞에 떠 있을 때만 거리 표시용 저정밀도(10m)로 남는다(0.7.144).
+        refreshLocationUsage()
+        if suppressAutoStart {
+            autoStartSuppressedUntil = Date().addingTimeInterval(Self.autoStartSuppression)
+        }
+    }
+
+    /// BLE 샘플 도착과 무관하게 1초마다 주행 시간·구간 거리를 다시 계산하고,
+    /// 샘플이 오래 끊기면 진단 로그를 남긴다(경로안내 멈춤 원인 추적용).
+    /// 주차 60초 경과·BLE 공백 60초+정지 상태에서는 새 샘플 없이도 구간을 마감하고,
+    /// 차와 120초 이상 멀어졌으면 백그라운드 로깅·카카오 단속 안내를 자동으로 멈춘다.
+    private func startLiveTicker() {
+        liveTickerTask?.cancel()
+        liveTickerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, self.isLogging || self.hasActiveRoute
+                        || (!self.routeStops.isEmpty && !self.routeCurrentSent) else { continue }
+                // 위치 콜백이 끊겨도 1초마다 마지막 폰 위치로 자동 전환을 다시 판정한다.
+                if let location = self.lastPhoneLocation,
+                   Date().timeIntervalSince(location.timestamp) < 30 {
+                    self.checkAutoSwitch(location: location, source: "타이머")
+                }
+                self.retryUnsentRouteStopIfNeeded()
+                // 자동 전환 경로의 최종 목적지 ETA(카카오 길찾기) — 시작·정차지 변경 직후와 5분마다(0.7.182).
+                self.refreshFinalDestinationETAIfNeeded()
+                // BLE 샘플 신선도(연결 배지)와 PiP용 경로 유무를 1초마다 반영한다.
+                self.refreshSampleFreshness()
+                self.syncPiPRouteActive()
+                // 주행·경로·탭 상태가 바뀌면 위치 정밀도 프로필도 1초 안에 맞춘다(0.7.144).
+                self.refreshLocationUsage()
+                guard self.isLogging else { continue }
+
+                let now = Date()
+                let phoneSpeed = self.currentPhoneSpeedMps(now: now)
+                // 주차 60초 경과 또는 BLE 공백 60초 + 폰 GPS 정지/도보이면 새 샘플 없이도 구간 마감.
+                if let leg = self.recorder.finishIfParkedOrStale(now: now, phoneSpeedMps: phoneSpeed) {
+                    self.legs = self.recorder.legs
+                    self.handleFinalizedLeg(leg)
+                }
+                self.refreshRecordingState()
+                self.refreshActiveTrip()
+                if self.isRecordingTrip {
+                    DriveLiveState.shared.updateActiveTripDistance(self.activeTripDistanceKm)
+                } else {
+                    DriveLiveState.shared.updateActiveTripDistance(nil)
+                }
+                // PiP 주행 상태도 신선한 BLE 기어·기록 여부로 다시 맞춘다(끊긴 옛 기어 D로
+                // 무한정 '주행 중'을 유지하지 않게). 주행 연속 구간(0.7.125)에는 유지한다.
+                let gearDriving = self.isDrivingContinuity
+                    && (self.lastSample?.gear.isDriving ?? false)
+                PiPManager.shared.updateDriving(gearDriving || self.recorder.isRecording)
+
+                if let last = self.lastSampleAt {
+                    let stale = now.timeIntervalSince(last)
+                    if stale > 10,
+                       self.lastSampleStaleLogAt.map({ now.timeIntervalSince($0) > 30 }) ?? true {
+                        self.lastSampleStaleLogAt = now
+                        self.appendLog("진단: BLE 샘플 \(Int(stale))초째 없음 · 폰 GPS로 안내/구간 갱신 중 · 기록중=\(self.recorder.isRecording)")
+                    }
+                    // 차와 완전히 멀어짐: 120초 이상 BLE 샘플 없음 + 구간 기록 끝 + 경로 없음 +
+                    // 주행 속도 없음. 이때만 백그라운드 로깅과 카카오 단속 안내를 자동 종료한다.
+                    if stale >= 120, !self.recorder.isRecording,
+                       !self.hasActivePiPRoute, (phoneSpeed ?? 0) < 1.5 {
+                        self.appendLog("진단: BLE \(Int(stale))초째 없음·구간 종료·경로 없음 — 자동 기록 중지")
+                        KakaoSafetyService.shared.stop()
+                        self.stopLogging(suppressAutoStart: false)
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
+    /// 구간 기록 상태가 실제로 바뀔 때만 @Published에 대입한다(0.7.139).
+    private func refreshRecordingState() {
+        let recording = recorder.isRecording
+        if isRecordingTrip != recording {
+            isRecordingTrip = recording
+            refreshLocationUsage()
+        }
+    }
+
+    /// 진행 중 구간의 실시간 거리·시간을 화면에 반영한다.
+    /// 기록이 끝났으면 0으로 되돌려 다음 구간 전까지 빈 값이 남지 않게 한다.
+    /// 0.2초 샘플마다 불려도 표시 단위(거리 0.01km·시간 1초)가 바뀔 때만 @Published에 대입한다(0.7.139).
+    private func refreshActiveTrip() {
+        guard recorder.isRecording else {
+            if activeTripDistanceKm != 0 { activeTripDistanceKm = 0 }
+            if activeTripDurationSeconds != 0 { activeTripDurationSeconds = 0 }
+            if activeTripAverageWhPerKm != nil { activeTripAverageWhPerKm = nil }
+            return
+        }
+        // 같은 구간 안에서는 거리가 뒤로 튀지 않게 단조 증가로 유지한다(옛 샘플·GPS 흔들림 차단).
+        let distance = max(activeTripDistanceKm, recorder.currentTripDistanceKm)
+        if distance - activeTripDistanceKm >= 0.01 {
+            activeTripDistanceKm = distance
+        }
+        let duration = recorder.currentTripDurationSeconds
+        if Int(duration) != Int(activeTripDurationSeconds) {
+            activeTripDurationSeconds = duration
+        }
+        let average = recorder.currentTripAverageWhPerKm
+        if activeTripAverageWhPerKm != average {
+            activeTripAverageWhPerKm = average
+        }
+    }
+
+    func searchPlaces(keyword: String) async -> [DestinationPlace] {
+        let near = locationManager.lastLocation.map {
+            (lat: $0.coordinate.latitude, lon: $0.coordinate.longitude)
+        }
+        let key = kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            destinationStatus = "설정에서 카카오 REST 키를 먼저 넣어 주세요"
+            return []
+        }
+        do {
+            let places = try await KakaoPlaceSearch.search(keyword: keyword, apiKey: key, near: near)
+            destinationStatus = "검색 결과 \(places.count)개"
+            return places
+        } catch {
+            destinationStatus = error.localizedDescription
+            return []
+        }
+    }
+
+    /// 주소 한 줄을 카카오 주소 검색으로 좌표로 바꾼다. 집/회사 설정에서 쓴다.
+    func geocodeAddress(_ address: String) async -> DestinationPlace? {
+        let query = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        do {
+            return try await KakaoPlaceSearch.geocode(address: query, apiKey: kakaoKey)
+        } catch {
+            destinationStatus = error.localizedDescription
+            return nil
+        }
+    }
+
+    var homePlace: DestinationPlace? {
+        place(name: homeName, address: homeAddress,
+              latitudeText: homeLatitudeText, longitudeText: homeLongitudeText)
+    }
+
+    var companyPlace: DestinationPlace? {
+        place(name: companyName, address: companyAddress,
+              latitudeText: companyLatitudeText, longitudeText: companyLongitudeText)
+    }
+
+    private func place(name: String, address: String,
+                       latitudeText: String, longitudeText: String) -> DestinationPlace? {
+        guard let lat = Double(latitudeText), let lon = Double(longitudeText) else { return nil }
+        return DestinationPlace(name: name.isEmpty ? address : name,
+                                roadAddress: address, lotAddress: "",
+                                latitude: lat, longitude: lon)
+    }
+
+    func startLocationForDestination() {
+        locationManager.requestPermission()
+        refreshLocationUsage()
+    }
+
+    /// 앱의 포그라운드/백그라운드 전환을 반영한다(0.7.144, 0.7.147 보완).
+    /// 백그라운드에서도 주행·기록·경로 안내 중에는 위치 업데이트를 유지하고,
+    /// 주차 중이고 기록도 경로 안내도 없을 때만 멈춰 배터리를 아낸다.
+    func handleScenePhase(isForeground: Bool) {
+        guard appInForeground != isForeground else { return }
+        appInForeground = isForeground
+        refreshLocationUsage()
+    }
+
+    /// 지금 필요한 위치 정밀도를 계산해 LocationManager에 반영한다(0.7.144 → 0.7.147).
+    /// - 정밀(최고 정확도): 구간 기록 중 · 기어 D/R 주행 중 · 경로 안내/경유 경로 있음 · 앞화면의 내비 탭.
+    /// - 보통(10m): 앱이 앞에 있거나 기록 중인데 주차 중일 때. 거리 표시·검색·기록 유지용.
+    /// - 꺼짐: 백그라운드에서 주차 중이고 기록도 경로 안내도 없을 때만(위치 업데이트 자체를 멈춘다).
+    ///
+    /// 0.7.147 회귀 수정: 예전에는 `high`만 보고 백그라운드 유지 여부를 정해,
+    /// BLE 샘플이 잠깐 낡아 isDrivingContinuity·기어(D/R)가 풀리면 기록 중이어도
+    /// 위치 업데이트가 멈췄다. 그러면 iOS가 앱을 정지·종료해 복귀 시 앱이 콜드 스타트되고
+    /// 수신 정보·경로 안내 세션이 끊겼다. 이제는 기록 중(isLogging·isRecordingTrip)이거나
+    /// 주행(D/R)·활성 경로 안내 중이면 백그라운드에서도 위치 업데이트를 끊지 않는다.
+    func refreshLocationUsage() {
+        let gearDriving = isDrivingContinuity && (lastSample?.gear.isDriving ?? false)
+        let parkedSample = lastSample?.gear == .park
+        let naviForeground = appInForeground && selectedTab == 2
+        // 활성 경로 안내: 경유 경로 진행·전송 재시도·앱 길안내(REST/SDK) 살아 있음·카카오 목적지 안내 중.
+        let routeGuidance = hasActivePiPRoute || hasActiveRoute || !routeStops.isEmpty
+            || KakaoSafetyService.shared.hasActiveTripDestination
+        // 앱이 백그라운드로 내려가도 위치 업데이트를 유지해야 하는 상태.
+        let keepInBackground = isLogging || isRecordingTrip || gearDriving || routeGuidance
+        // 최고 정확도가 필요한 상태: 기록 중 구간 · 기어 D/R 주행 · 활성 경로 안내 · 앞화면 내비 탭,
+        // 또는 기록 중이면서 주차(P)는 아닌 상태.
+        let high = isRecordingTrip || gearDriving || hasActivePiPRoute || naviForeground
+            || (isLogging && !parkedSample)
+        let active = high || keepInBackground || appInForeground
+        // 저정밀 대기 상태에서의 자동 일시정지는 앱이 앞에 있을 때만 허용한다.
+        // 백그라운드 유지 중에는 iOS가 앱을 잠들게 두지 않도록 끈다(0.7.147).
+        locationManager.configure(active: active, highAccuracy: high, allowAutoPause: appInForeground)
+    }
+
+    func distanceText(to place: DestinationPlace) -> String? {
+        guard let location = locationManager.lastLocation else { return nil }
+        let meters = location.distance(
+            from: CLLocation(latitude: place.latitude, longitude: place.longitude))
+        if meters < 1000 { return String(format: "%.0fm", meters) }
+        return String(format: "%.1fkm", meters / 1000)
+    }
+
+    /// 경유지 + 최종 목적지 전송.
+    /// - 자동 전환 켜짐: 첫 정차지를 지금 보내고 나머지는 autoSwitchKm km 전에 자동 전송한다.
+    /// - 자동 전환 꺼짐(일괄 모드): 경유지+최종 목적지를 한 번에 보내고, 도착 시 앱 안내만 넘긴다.
+    func sendRoute(waypoints: [StopDraft], final: StopDraft,
+                   autoSwitch: Bool,
+                   autoSwitchKm: Double = DriveSettings.waypointAutoSwitchKm,
+                   autoSwitchKmPerStop: [Double]? = nil,
+                   priority: String = "RECOMMEND") {
+        routeGeneration += 1
+        routeStops = waypoints + [final]
+        routeIndex = 0
+        routeAutoSwitch = autoSwitch
+        // 팝업에서 고른 경로 조건(추천·최단 시간·무료 도로)을 저장해 최종 목적지 ETA에도 쓴다(0.7.190).
+        routePriority = Self.normalizedRoutePriority(priority)
+        // 출퇴근 즐겨찾기는 1~5km(0.7.154), 목적지 화면 슬라이더는 2~10km라서 하한을 1km로 둔다.
+        routeAutoSwitchMeters = min(max(autoSwitchKm, 1), 10) * 1000
+        // 경유지별로 다른 자동 전환 거리가 오면 정차지 순서대로 저장한다(혼합 도로 방어).
+        if let list = autoSwitchKmPerStop {
+            var metersList: [Double] = []
+            for km in list { metersList.append(min(max(km, 1), 10) * 1000) }
+            routeAutoSwitchMetersPerStop = metersList
+        } else {
+            routeAutoSwitchMetersPerStop = nil
+        }
+        routeGroupId = UUID()
+        routeCurrentSent = false
+        // 자동 전환 경로의 주행 거리·시간은 정차지 전환과 무관하게 경로 시작부터 이어진다(0.7.182).
+        routeStartedAt = Date()
+        routeStartOdometerKm = displaySample?.odometerKm
+        routeTrackedKm = 0
+        routeLastPosition = nil
+        lastRouteSendAttemptAt = nil
+        resetRouteRetryState()
+        saveRouteState()
+        startLocationForDestination()
+        startLiveTicker()
+        syncPiPRouteActive()
+        appendLog("진단: 경유 경로 시작 · 정차지 \(routeStops.count)개 · 자동전환=\(autoSwitch) (\(Self.kmText(routeAutoSwitchMeters)) 전) · 경로조건=\(routePriority)\(isBatchRoute ? " · 일괄 전송" : "")")
+        if isBatchRoute {
+            sendBatchStops()
+        } else {
+            sendCurrentStop()
+        }
+    }
+
+    /// 경로 조건 문자열을 RECOMMEND·TIME·FREE 중 하나로 정리한다(그 밖의 값은 RECOMMEND).
+    private static func normalizedRoutePriority(_ priority: String) -> String {
+        switch priority {
+        case "TIME", "FREE": return priority
+        default: return "RECOMMEND"
+        }
+    }
+
+    /// 최종 목적지 ETA 진단 로그에 표시할 경로 조건 이름(0.7.190).
+    private static func finalETAPriorityLabel(_ priority: String) -> String {
+        switch priority {
+        case "TIME": return "최단 시간"
+        case "FREE": return "무료 도로"
+        default: return "큰길 우선"
+        }
+    }
+
+    /// 정차지 index에 적용되는 자동 전환 거리(m). 경유지별 값이 있으면 그 값을, 없으면 공통 값을 쓴다.
+    private func switchMeters(at index: Int) -> Double {
+        if let list = routeAutoSwitchMetersPerStop, index >= 0, index < list.count {
+            return list[index]
+        }
+        return routeAutoSwitchMeters
+    }
+
+    /// 현재 향하는 정차지에 적용되는 자동 전환 거리(m).
+    private var currentSwitchMeters: Double { switchMeters(at: routeIndex) }
+
+    func sendNextStop() {
+        // 전송 중에 자동 전환과 버튼이 겹쳐 두 번 보내면 routeIndex가 건너뛰어
+        // 엉뚱한 목적지가 나가므로, 보내는 중이면 무시한다.
+        guard hasActiveRoute, !isSendingDestination else { return }
+        routeIndex += 1
+        resetRouteRetryState()
+        if isBatchRoute {
+            // 일괄 전송 모드: 차에는 이미 경유지+최종 목적지가 모두 들어가 있다.
+            // BLE 재전송 없이 앱 안내와 상태만 다음 정차지로 바로 넘긴다.
+            routeCurrentSent = true
+            saveRouteState()
+            recordSend(stop: routeStops[routeIndex], index: routeIndex, total: routeStops.count)
+            updateActiveRouteText()
+            syncPiPRouteActive()
+            destinationStatus = "\(routeStops[routeIndex].place.name) 안내로 전환했어요 (차량 경로는 그대로)"
+            service.onLog?("일괄 전송 모드: 버튼으로 앱 안내만 \(routeIndex + 1)/\(routeStops.count) \(routeStops[routeIndex].place.name)(으)로 전환")
+            return
+        }
+        routeCurrentSent = false
+        saveRouteState()
+        syncPiPRouteActive()
+        sendCurrentStop()
+    }
+
+    /// 도착 확정·안내 종료 때 저장된 경유 경로까지 지운다.
+    /// 메모리 상태만 접으면 앱 재실행 때 restoreRouteState가 옛 경유지를 되살린다.
+    func clearPersistedRouteState(reason: String) {
+        let hadRoute = !routeStops.isEmpty
+            || UserDefaults.standard.data(forKey: Self.routeStateKey) != nil
+        routeGeneration += 1
+        routeStops = []
+        routeIndex = 0
+        routeCurrentSent = false
+        routePriority = "RECOMMEND"
+        routeStartedAt = nil
+        routeStartOdometerKm = nil
+        routeTrackedKm = 0
+        routeLastPosition = nil
+        lastRouteSendAttemptAt = nil
+        resetRouteRetryState()
+        activeRouteText = ""
+        saveRouteState()
+        syncPiPRouteActive()
+        if hadRoute {
+            appendLog("진단: 저장된 경유 경로 삭제 · \(reason)")
+        }
+    }
+
+    func cancelRoute() {
+        routeGeneration += 1
+        if isSendingDestination { isSendingDestination = false }
+        routeStops = []
+        routeIndex = 0
+        routeCurrentSent = false
+        routePriority = "RECOMMEND"
+        routeStartedAt = nil
+        routeStartOdometerKm = nil
+        routeTrackedKm = 0
+        routeLastPosition = nil
+        resetRouteRetryState()
+        saveRouteState()
+        if !activeRouteText.isEmpty { activeRouteText = "" }
+        syncPiPRouteActive()
+        if destinationStatus != "경로를 취소했어요" { destinationStatus = "경로를 취소했어요" }
+    }
+
+    private func sendCurrentStop() {
+        guard routeIndex < routeStops.count else { return }
+        let stop = routeStops[routeIndex]
+        let index = routeIndex
+        let total = routeStops.count
+        guard vin.count == 17 else {
+            lastRouteSendAttemptAt = Date()
+            destinationStatus = "VIN은 17자리여야 합니다"; return
+        }
+        guard isSendable(stop.place) else {
+            // 이름·주소·좌표가 빈 목적지를 보내면 차가 주소 검색을 다시 해
+            // A·B·C·D 후보 목록을 띄우므로 여기서 막는다.
+            lastRouteSendAttemptAt = Date()
+            destinationStatus = "\(stop.place.name) 주소·좌표가 비어 있어 전송하지 않았어요"
+            service.onLog?("목적지 전송 건너뜀: 주소·좌표 비어 있음 · \(stop.place.name) · \(stop.place.address)")
+            return
+        }
+        service.saveVIN(vin)
+        lastRouteSendAttemptAt = Date()
+        let generation = routeGeneration
+        isSendingDestination = true
+        destinationStatus = "\(stop.place.name) 전송 중..."
+        updateActiveRouteText()
+        Task {
+            defer {
+                // 성공·실패·세대 변경 어느 경로로 끝나도(시간 초과로 정리될 때도) 이 세대의
+                // '전송 중' 표시는 여기서 반드시 끈다(0.7.179).
+                if generation == routeGeneration {
+                    isSendingDestination = false
+                    updateActiveRouteText()
+                    self.syncPiPRouteActive()
+                }
+            }
+            do {
+                try await service.sendDestination(vin: vin, place: stop.place)
+                // 그 사이 새 목적지를 보냈으면 옛 전송 완료가 새 상태를 덮지 않는다.
+                guard generation == routeGeneration else { return }
+                // 목적지 탭에서 전송에 성공하면 주행 탭으로 자동 전환(0.7.137).
+                if selectedTab == 1 { selectedTab = 0 }
+                routeCurrentSent = true
+                saveRouteState()
+                recordSend(stop: stop, index: index, total: total)
+                #if canImport(ActivityKit)
+                LiveActivityManager.shared.start(destination: stop.place.name,
+                                                 sample: lastSample, reason: "목적지 전송")
+                #endif
+                self.syncPiPRouteActive()
+                PiPManager.shared.prepareIfEnabled()
+                if index < total - 1 {
+                    destinationStatus = routeAutoSwitch
+                        ? "\(stop.place.name) 전송 완료. \(Self.kmText(switchMeters(at: index))) 전에 다음 목적지를 자동 전송해요"
+                        : "\(stop.place.name) 전송 완료."
+                } else {
+                    destinationStatus = "\(stop.place.name) 전송 완료"
+                    routeStops = []
+                    routeIndex = 0
+                    routeCurrentSent = false
+                    saveRouteState()
+                    activeRouteText = ""
+                }
+            } catch {
+                guard generation == routeGeneration else { return }
+                // 실패해도 경로는 버리지 않는다. 다만 자동 재시도는 차량이 연결돼 있을
+                // 때만, 실패 후 20초 간격으로 최대 2회까지만 한다(0.7.180).
+                let suspended = registerRouteSendFailure(generation: generation, name: stop.place.name)
+                if suspended {
+                    destinationStatus = "\(stop.place.name) 전송 실패 — 자동 재시도를 멈췄어요. 차량 연결을 확인한 뒤 다시 보내 주세요"
+                    service.onLog?("목적지 BLE 전송 실패: \(error.localizedDescription) · \(stop.place.name)")
+                } else {
+                    destinationStatus = "전송 실패(자동 재시도 예정): \(error.localizedDescription)"
+                    service.onLog?("목적지 BLE 전송 실패: \(error.localizedDescription) · 20초 후 재시도")
+                }
+            }
+        }
+        scheduleDestinationSendTimeout(generation: generation, name: stop.place.name)
+    }
+
+    /// 경유지 자동 전환이 꺼져 있을 때 routeStops 전체(경유지 + 최종 목적지)를
+    /// field 90 `waypoints` 한 문자열로 묶어 차에 한 번에 보낸다(0.7.111).
+    /// 첫 정차지의 전송 기록만 남기고, 앱 안내는 기존처럼 그룹의 stopIndex로
+    /// 현재 정차지를 따라간다. 도착하면 checkAutoSwitch가 앱 안내만 다음 정차지로 넘긴다.
+    private func sendBatchStops() {
+        guard !routeStops.isEmpty else { return }
+        let stops = routeStops
+        let total = stops.count
+        guard vin.count == 17 else {
+            lastRouteSendAttemptAt = Date()
+            destinationStatus = "VIN은 17자리여야 합니다"; return
+        }
+        if let invalid = stops.first(where: { !isSendable($0.place) }) {
+            lastRouteSendAttemptAt = Date()
+            destinationStatus = "\(invalid.place.name) 주소·좌표가 비어 있어 전송하지 않았어요"
+            service.onLog?("목적지 일괄 전송 건너뜀: 주소·좌표 비어 있음 · \(invalid.place.name) · \(invalid.place.address)")
+            return
+        }
+        service.saveVIN(vin)
+        lastRouteSendAttemptAt = Date()
+        let generation = routeGeneration
+        isSendingDestination = true
+        destinationStatus = "경유지 \(total - 1)곳+최종 목적지 일괄 전송 중..."
+        updateActiveRouteText()
+        Task {
+            defer {
+                // 성공·실패·세대 변경 어느 경로로 끝나도(시간 초과로 정리될 때도) 이 세대의
+                // '전송 중' 표시는 여기서 반드시 끈다(0.7.179).
+                if generation == routeGeneration {
+                    isSendingDestination = false
+                    updateActiveRouteText()
+                    self.syncPiPRouteActive()
+                }
+            }
+            do {
+                try await service.sendDestinations(vin: vin, places: stops.map(\.place))
+                guard generation == routeGeneration else { return }
+                // 목적지 탭에서 일괄 전송에 성공하면 주행 탭으로 자동 전환(0.7.137).
+                if selectedTab == 1 { selectedTab = 0 }
+                routeCurrentSent = true
+                saveRouteState()
+                recordSend(stop: stops[0], index: 0, total: total)
+                #if canImport(ActivityKit)
+                LiveActivityManager.shared.start(destination: stops[0].place.name,
+                                                 sample: lastSample, reason: "목적지 일괄 전송")
+                #endif
+                self.syncPiPRouteActive()
+                PiPManager.shared.prepareIfEnabled()
+                destinationStatus = "경유지 \(total - 1)곳과 최종 목적지를 한 번에 전송했어요. \(stops[0].place.name) 도착하면 다음 목적지 안내로 자동 전환돼요"
+            } catch {
+                guard generation == routeGeneration else { return }
+                let suspended = registerRouteSendFailure(generation: generation, name: stops[0].place.name)
+                if suspended {
+                    destinationStatus = "\(stops[0].place.name) 전송 실패 — 자동 재시도를 멈췄어요. 차량 연결을 확인한 뒤 다시 보내 주세요"
+                    service.onLog?("목적지 BLE 일괄 전송 실패: \(error.localizedDescription) · \(stops[0].place.name)")
+                } else {
+                    destinationStatus = "전송 실패(자동 재시도 예정): \(error.localizedDescription)"
+                    service.onLog?("목적지 BLE 일괄 전송 실패: \(error.localizedDescription) · 20초 후 재시도")
+                }
+            }
+        }
+        scheduleDestinationSendTimeout(generation: generation, name: stops[0].place.name)
+    }
+
+    private func updateActiveRouteText() {
+        guard hasActiveRoute else {
+            if !activeRouteText.isEmpty { activeRouteText = "" }
+            return
+        }
+        let current = routeStops[routeIndex]
+        let next = routeStops[routeIndex + 1]
+        var text = "현재: \(current.place.name) → 다음: \(next.place.name)"
+        if let location = locationManager.lastLocation {
+            let meters = location.distance(from: CLLocation(
+                latitude: current.place.latitude, longitude: current.place.longitude))
+            text += String(format: " · 경유지까지 %.1fkm", meters / 1000)
+        }
+        text += routeAutoSwitch ? " · \(Self.kmText(currentSwitchMeters)) 전 자동 전환" : " · 일괄 전송(도착 시 자동 전환)"
+        if activeRouteText != text { activeRouteText = text }
+    }
+
+    /// 현재 경유지 설정 거리(routeAutoSwitchMeters) 이내면 다음 목적지를 자동 전송한다.
+    /// 폰 GPS 콜백·BLE 샘플·1초 타이머 세 경로에서 모두 호출돼,
+    /// 어느 한쪽이 멈춰도(BLE 공백, 백그라운드 위치 정지) 판정이 이어진다.
+    /// 일괄 전송 모드(자동 전환 꺼짐)에서는 BLE 재전송 없이 앱 안내만 다음 정차지로 넘긴다.
+    private func checkAutoSwitch(location: CLLocation, source: String) {
+        guard hasActiveRoute else { return }
+        let current = routeStops[routeIndex]
+        let meters = location.distance(from: CLLocation(
+            latitude: current.place.latitude, longitude: current.place.longitude))
+        updateActiveRouteText()
+        // 3km 안쪽부터는 판정 상태를 30초 간격으로 남겨, 안 됐을 때 원인을 볼 수 있게 한다.
+        if meters <= 3000,
+           lastAutoSwitchDiagLogAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
+            lastAutoSwitchDiagLogAt = Date()
+            appendLog("진단: 경유 자동전환 판정 · 경유지까지 \(Int(meters))m · 출처=\(source) · 자동=\(routeAutoSwitch) · 전송중=\(isSendingDestination) · 현재전송됨=\(routeCurrentSent) · 정확도=\(Int(location.horizontalAccuracy))m")
+        }
+        guard routeCurrentSent, !isSendingDestination else { return }
+        // 정확도가 너무 낮으면 엉뚱한 위치로 조기 전환할 수 있어 건너뛴다.
+        if location.horizontalAccuracy > 200 { return }
+        if !routeAutoSwitch {
+            // 일괄 전송 모드: 현재 정차지 150m 이내 진입 시 차량에 다시 보내지 않고
+            // 앱 routeIndex만 다음 정차지로 넘겨 TBT·단속 안내·상태 표시를 차량 내비와 맞춘다.
+            if meters <= Self.batchWaypointArrivalMeters {
+                advanceBatchStop(meters: meters, source: source)
+            }
+            return
+        }
+        let threshold = currentSwitchMeters
+        if meters <= threshold {
+            service.onLog?("경유지 \(Self.kmText(threshold)) 이내 (\(Int(meters))m · \(source)), 다음 목적지 자동 전송")
+            sendNextStop()
+        }
+    }
+
+    /// 일괄 전송 모드에서 경유지 도착 시 차량 BLE 재전송 없이 앱 안내만 다음 정차지로 넘긴다.
+    private func advanceBatchStop(meters: Double, source: String) {
+        guard hasActiveRoute, !routeAutoSwitch else { return }
+        let completed = routeStops[routeIndex]
+        routeIndex += 1
+        routeCurrentSent = true
+        resetRouteRetryState()
+        saveRouteState()
+        let stop = routeStops[routeIndex]
+        let index = routeIndex
+        let total = routeStops.count
+        service.onLog?("경유지 도착(\(Int(meters))m · \(source)) — 차량 재전송 없이 앱 안내를 \(index + 1)/\(total) \(stop.place.name)(으)로 전환 (\(completed.place.name) 경유)")
+        recordSend(stop: stop, index: index, total: total)
+        updateActiveRouteText()
+        syncPiPRouteActive()
+    }
+
+    /// 자동 전환 거리를 화면·로그 문구에 쓰이는 짧은 문자열로 만든다(2km·3.5km).
+    static func kmText(_ meters: Double) -> String {
+        let km = meters / 1000
+        if abs(km - km.rounded()) < 0.01 { return "\(Int(km.rounded()))km" }
+        return String(format: "%.1fkm", km)
+    }
+
+    /// 목적지 BLE 전송 응답을 기다리는 최대 시간(초). 차량 연결이 끊긴 채 응답이 오지 않아도
+    /// isSendingDestination이 잠긴 채 남지 않도록 이 시간 뒤 시간 초과로 정리한다(0.7.179).
+    private static let destinationSendTimeoutSeconds: TimeInterval = 25
+
+    /// 전송 응답이 제한 시간 안에 끝나지 않으면 '전송 중' 표시를 내리고 실패로 정리한다(0.7.179).
+    /// 늦게 끝날 수 있는 원래 전송 Task의 결과는 세대(routeGeneration)를 올려 무시한다.
+    private func scheduleDestinationSendTimeout(generation: Int, name: String) {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.destinationSendTimeoutSeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            guard self.routeGeneration == generation, self.isSendingDestination else { return }
+            self.service.onLog?("목적지 BLE 전송 시간 초과(\(Int(Self.destinationSendTimeoutSeconds))초) · 응답 없음 · \(name)")
+            // 워치독 발동도 실패 1회로 집계해, 시간 초과 → 즉시 재시도 무한 루프를 막는다(0.7.180).
+            let suspended = self.registerRouteSendFailure(generation: generation, name: name)
+            self.routeGeneration += 1
+            self.isSendingDestination = false
+            self.destinationStatus = suspended
+                ? "\(name) 전송 실패 — 자동 재시도를 멈췄어요. 차량 연결을 확인한 뒤 다시 보내 주세요"
+                : "전송 실패(차량 응답 시간 초과): 차량 연결을 확인하세요"
+            self.updateActiveRouteText()
+            self.syncPiPRouteActive()
+        }
+    }
+
+    /// 새 정차지·새 경로를 보낼 때 자동 재시도 횟수와 중단 상태를 초기화한다(0.7.180).
+    private func resetRouteRetryState() {
+        routeRetryKey = currentRouteRetryKey
+        routeAutoRetryCount = 0
+        routeAutoRetrySuspended = false
+        lastRouteSendFailureAt = nil
+        routeRetryBlockedLogKey = nil
+    }
+
+    /// 전송 실패·시간 초과를 한 번만 집계한다. 같은 정차지를 최대 2회까지 자동
+    /// 재시도한 뒤에도 실패하면 자동 재시도를 멈추고 대기 상태만 남긴다(0.7.180).
+    /// - Returns: 자동 재시도를 멈췄으면 true.
+    @discardableResult
+    private func registerRouteSendFailure(generation: Int, name: String) -> Bool {
+        guard generation == routeGeneration else { return routeAutoRetrySuspended }
+        lastRouteSendAttemptAt = Date()
+        lastRouteSendFailureAt = Date()
+        routeCurrentSent = false
+        saveRouteState()
+        guard routeAutoRetryCount >= Self.maxDestinationAutoRetries else { return false }
+        let alreadySuspended = routeAutoRetrySuspended
+        routeAutoRetrySuspended = true
+        if !alreadySuspended {
+            service.onLog?("진단: 미전송 정차지 자동 재시도 중단(\(Self.maxDestinationAutoRetries)회 실패) · \(name)")
+        }
+        return true
+    }
+
+    /// 현재 정차지 전송이 실패한 상태면 자동으로 다시 보낸다(0.7.180).
+    /// - 차량이 BLE로 연결(.connected)돼 있을 때만 시도한다. 연결이 끊겨 있으면
+    ///   25초 타임아웃을 반복하지 않고 연결이 돌아올 때까지 보류한다.
+    /// - 같은 정차지는 최대 2회까지만 자동 재시도하고, 실패 후에는 20초 이상 기다린다.
+    private func retryUnsentRouteStopIfNeeded() {
+        guard !routeStops.isEmpty, routeIndex < routeStops.count,
+              !routeCurrentSent, !isSendingDestination else { return }
+        let key = currentRouteRetryKey
+        if routeRetryKey != key {
+            routeRetryKey = key
+            routeAutoRetryCount = 0
+            routeAutoRetrySuspended = false
+            lastRouteSendFailureAt = nil
+            routeRetryBlockedLogKey = nil
+        }
+        guard !routeAutoRetrySuspended else { return }
+        let name = routeStops[routeIndex].place.name
+        guard service.status == .connected else {
+            if routeRetryBlockedLogKey != key {
+                routeRetryBlockedLogKey = key
+                appendLog("진단: 미전송 정차지 자동 재시도 보류 · 차량 미연결 · \(name)")
+            }
+            return
+        }
+        guard routeAutoRetryCount < Self.maxDestinationAutoRetries else {
+            routeAutoRetrySuspended = true
+            service.onLog?("진단: 미전송 정차지 자동 재시도 중단(\(Self.maxDestinationAutoRetries)회 실패) · \(name)")
+            return
+        }
+        if let failedAt = lastRouteSendFailureAt,
+           Date().timeIntervalSince(failedAt) < Self.destinationRetryCooldownSeconds { return }
+        if let last = lastRouteSendAttemptAt,
+           Date().timeIntervalSince(last) < Self.destinationRetryCooldownSeconds { return }
+        routeAutoRetryCount += 1
+        appendLog("진단: 미전송 정차지 재시도 · \(routeIndex + 1)/\(routeStops.count) \(name)\(isBatchRoute ? " (일괄)" : "") · \(routeAutoRetryCount)/\(Self.maxDestinationAutoRetries)")
+        if isBatchRoute {
+            sendBatchStops()
+        } else {
+            sendCurrentStop()
+        }
+    }
+
+    private func recordSend(stop: StopDraft, index: Int, total: Int) {
+        let record = SendRecord(
+            groupId: routeGroupId,
+            sentAt: Date(),
+            stopIndex: index,
+            stopCount: total,
+            isWaypoint: index < total - 1,
+            autoSwitch: routeAutoSwitch,
+            kind: stop.kind,
+            placeName: stop.place.name,
+            roadAddress: stop.place.roadAddress,
+            lotAddress: stop.place.lotAddress,
+            latitude: stop.place.latitude,
+            longitude: stop.place.longitude,
+            isAutoRouteWaypoint: stop.isAutoRouteWaypoint
+        )
+        sendRecords.append(record)
+        sessionSentGroupIds.insert(routeGroupId)
+        Self.saveSendRecords(sendRecords)
+    }
+
+    var sendRecordsDescending: [SendRecord] {
+        if let cached = cachedSendRecordsDescending { return cached }
+        let sorted = sendRecords.sorted { $0.sentAt > $1.sentAt }
+        cachedSendRecordsDescending = sorted
+        return sorted
+    }
+
+    /// 가장 최근 전송 기록. 샘플마다 호출되므로 전체 정렬 없이 max 탐색 결과를 캐시한다(0.8.8).
+    var latestSendRecord: SendRecord? {
+        if let cached = cachedLatestSendRecord { return cached }
+        let latest = sendRecords.max { $0.sentAt < $1.sentAt }
+        cachedLatestSendRecord = latest
+        return latest
+    }
+
+    /// 주행 중 경유지를 끼워 넣을 때 쓸 현재 최종 목적지.
+    /// 목적지 하나로 가는 중이면 마지막 전송 기록(최종 목적지)을 그대로
+    /// 최종 목적지로 채워, 경유지만 검색해 추가하면 바로 전송할 수 있게 한다.
+    /// 이미 경유 경로가 진행 중이거나 도착·안내 종료된 목적지는 채우지 않는다.
+    func currentFinalStopForWaypoint() -> StopDraft? {
+        guard !hasActiveRoute,
+              let record = sendRecordsDescending.first(where: { !$0.isWaypoint }),
+              Date().timeIntervalSince(record.sentAt) < 12 * 3600 else { return nil }
+        let defaults = UserDefaults.standard
+        let arrivedGroup = defaults.string(forKey: "guidanceArrivedGroupId") ?? ""
+        let endedGroup = defaults.string(forKey: "guidanceEndedGroupId") ?? ""
+        guard arrivedGroup != record.groupId.uuidString,
+              endedGroup != record.groupId.uuidString else { return nil }
+        return StopDraft(place: record.place, kind: record.kind)
+    }
+
+    // MARK: - 내비 모드(KNNaviView)에서 고른 목적지·경유지 반영 (0.7.118)
+
+    /// 지금 앱이 안내 중인 목적지 그룹의 정차지 기록(경유지 → 최종 목적지 순).
+    /// 12시간이 지난 기록이나 도착·안내 종료된 그룹은 쓰지 않는다.
+    private func currentNaviRouteRecords() -> [SendRecord] {
+        guard let latest = sendRecordsDescending.first,
+              Date().timeIntervalSince(latest.sentAt) < 12 * 3600 else { return [] }
+        let defaults = UserDefaults.standard
+        let arrived = defaults.string(forKey: "guidanceArrivedGroupId") ?? ""
+        let ended = defaults.string(forKey: "guidanceEndedGroupId") ?? ""
+        if arrived == latest.groupId.uuidString || ended == latest.groupId.uuidString { return [] }
+        return sendRecords.filter { $0.groupId == latest.groupId }
+            .sorted { $0.stopIndex < $1.stopIndex }
+    }
+
+    /// 내비 모드에서 새 목적지·경유지를 고르면 지금 진행 중이던 BLE 경유 경로 자동 전송 상태를 정리한다.
+    /// 새 경로는 내비 모드(KNSDK)가 기준이므로 예전 경로의 자동 전환이 뒤늦게 차로 나가지 않게 한다.
+    private func clearBleRouteForNaviPick() {
+        guard !routeStops.isEmpty || isSendingDestination || !activeRouteText.isEmpty else { return }
+        routeGeneration += 1
+        isSendingDestination = false
+        routeStops = []
+        routeIndex = 0
+        routeCurrentSent = false
+        lastRouteSendAttemptAt = nil
+        resetRouteRetryState()
+        activeRouteText = ""
+        saveRouteState()
+    }
+
+    /// 내비 모드(KNNaviView) 안에서 고른 장소를 앱 목적지 상태와 주행기록에 반영한다(0.7.118).
+    /// - role == .waypoint: 지금 최종 목적지를 그대로 두고 경유지로 앞에 추가한다.
+    /// - role == .destination: 최종 목적지를 이 장소로 바꾼다.
+    /// - 차량으로의 BLE 전송은 하지 않는다. 내비 모드 안에서 이미 경로(KNTrip)가 잡혔기 때문이다.
+    /// - 반환: 내비 경로(KNTrip)를 맞출 때 쓸 최종 목적지와 경유지 목록.
+    @discardableResult
+    func applyNaviPickedPlace(_ place: DestinationPlace, role: NaviPlaceRole,
+                              kind: StopKind = .place)
+    -> (goal: DestinationPlace, vias: [DestinationPlace], groupId: UUID) {
+        let picked = StopDraft(place: place, kind: kind)
+        let previous = currentNaviRouteRecords()
+        var stops: [StopDraft] = []
+        if role == .waypoint, let final = previous.last {
+            // 기존 경유지 → 새 경유지 → (같은) 최종 목적지 순으로 둔다.
+            for record in previous.dropLast() {
+                stops.append(StopDraft(place: record.place, kind: record.kind))
+            }
+            stops.append(picked)
+            stops.append(StopDraft(place: final.place, kind: final.kind))
+        } else {
+            stops = [picked]
+        }
+        let groupId = UUID()
+        let total = stops.count
+        let now = Date()
+        for (index, stop) in stops.enumerated() {
+            let record = SendRecord(
+                groupId: groupId,
+                sentAt: now.addingTimeInterval(Double(index) * 0.001),
+                stopIndex: index,
+                stopCount: total,
+                isWaypoint: index < total - 1,
+                autoSwitch: false,
+                kind: stop.kind,
+                placeName: stop.place.name,
+                roadAddress: stop.place.roadAddress,
+                lotAddress: stop.place.lotAddress,
+                latitude: stop.place.latitude,
+                longitude: stop.place.longitude,
+                naviPicked: true
+            )
+            sendRecords.append(record)
+        }
+        Self.saveSendRecords(sendRecords)
+        sessionSentGroupIds.insert(groupId)
+        clearBleRouteForNaviPick()
+        let goal = stops[total - 1].place
+        let vias = stops.dropLast().map(\.place)
+        destinationStatus = role == .waypoint
+            ? "내비 모드 경유지 추가: \(place.name)"
+            : "내비 모드 목적지 설정: \(place.name)"
+        appendLog("진단: 내비 모드 \(role == .waypoint ? "경유지 추가" : "목적지 설정") · \(place.name)\(kind == .place ? "" : " · \(kind.rawValue)") · 경유지 \(vias.count)곳 · 최종 \(goal.name)")
+        // 이미 기록된 구간의 이름 연결도 방금 고른 장소 기준으로 다시 맞춘다.
+        syncTripHistoryFromRecorder()
+        syncPiPRouteActive()
+        return (goal, vias, groupId)
+    }
+
+    /// 최근 전송 목록용. 집/회사는 처음부터 넣지 않는다.
+    /// (주행기록 이름 연결용 내부 전송 기록은 그대로 유지한다.)
+    /// 0.7.191: 같은 목적지는 가장 최근 1개만 남기고 최대 20개까지 보여 준다.
+    /// 0.8.4: 카카오 추천경로로 자동으로 잡은 경유지는 최근 전송에 보이지 않는다.
+    /// (구버전 저장 기록은 이름이 `추천경로 경유지`로 시작하는 경유지도 함께 거른다.)
+    var recentSendRecords: [SendRecord] {
+        if let cached = cachedRecentSendRecords { return cached }
+        let places = sendRecordsDescending.filter {
+            $0.kind == .place
+                && $0.isAutoRouteWaypoint != true
+                && !($0.isWaypoint && $0.placeName.hasPrefix("추천경로 경유지"))
+        }
+        var seen = Set<String>()
+        var result: [SendRecord] = []
+        for record in places {
+            let key = Self.sendRecordDedupeKey(record)
+            guard seen.insert(key).inserted else { continue }
+            result.append(record)
+            if result.count >= 20 { break }
+        }
+        cachedRecentSendRecords = result
+        return result
+    }
+
+    /// 최근 전송 목록에서 같은 목적지를 판별하는 키(0.7.191).
+    /// 이름은 trim·공백 축약·소문자로 정규화하고, 주소는 trim한 도로명(없으면 지번)을 쓴다.
+    /// 주소가 비어 있으면 좌표를 소수 4자리(약 10m)로 반올림해 대신한다.
+    private static func sendRecordDedupeKey(_ record: SendRecord) -> String {
+        let name = record.placeName
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .lowercased()
+        let road = record.roadAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lot = record.lotAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = road.isEmpty ? lot : road
+        let place = address.isEmpty
+            ? String(format: "%.4f,%.4f", record.latitude, record.longitude)
+            : address
+        return "\(name)|\(place)"
+    }
+
+    /// 최근 전송 목록에서 지운다. 화면의 중복 제거는 표시용이라 내부 `sendRecords`(주행기록 이름 연결용)는
+    /// 그대로 두고 해당 id만 지운다.
+    func deleteSendRecord(id: UUID) {
+        // 지울 기록이 없으면 재대입(@Published 전파)과 재저장을 모두 생략한다.
+        guard sendRecords.contains(where: { $0.id == id }) else { return }
+        sendRecords.removeAll { $0.id == id }
+        Self.saveSendRecords(sendRecords)
+    }
+
+    private static let sendRecordsKey = "sendRecords"
+
+    private static func loadSendRecords() -> [SendRecord] {
+        guard let data = UserDefaults.standard.data(forKey: sendRecordsKey),
+              let records = try? JSONDecoder().decode([SendRecord].self, from: data)
+        else { return [] }
+        return records
+    }
+
+    private static func saveSendRecords(_ records: [SendRecord]) {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: sendRecordsKey)
+        }
+    }
+
+    func clearLog() {
+        logStore.clear()
+        logText = ""
+        if hasLogs { hasLogs = false }
+    }
+
+    /// 설정 화면 등에서 실제로 진단 로그를 볼 때 최신 내용으로 채운다(0.7.139).
+    func refreshLogText() {
+        logText = logStore.text
+        let hasAny = !logText.isEmpty
+        if hasLogs != hasAny { hasLogs = hasAny }
+    }
+
+    func makeLogFile() -> URL? {
+        refreshLogText()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tesla-logger-log.txt")
+        do { try logText.write(to: url, atomically: true, encoding: .utf8); return url }
+        catch { return nil }
+    }
+
+    func resetKey() {
+        guard !isLogging else { statusText = "기록을 먼저 중지하세요"; return }
+        service.resetKey()
+        statusText = "키를 지웠습니다. 차량에서도 키를 삭제하고 다시 페어링하세요"
+    }
+
+    func deleteLegs(at offsets: IndexSet) {
+        let sorted = legsDescending
+        let removed = offsets.compactMap { sorted.indices.contains($0) ? sorted[$0] : nil }
+        recorder.deleteLegs(at: offsets, sortedDescending: sorted)
+        legs = recorder.legs
+        tripHistory.removeLegs(matching: removed)
+    }
+
+    var legsDescending: [TripLeg] {
+        if let cached = cachedLegsDescending { return cached }
+        let sorted = legs.sorted { $0.startAt > $1.startAt }
+        cachedLegsDescending = sorted
+        return sorted
+    }
+
+    // MARK: - 주행기록 반영
+
+    /// 주행 구간이 새로 확정되면 주행기록에 반영한다.
+    private func handleFinalizedLeg(_ leg: TripLeg) {
+        tripHistory.sync(appLegs: [leg], sends: sendRecords,
+                         home: homePlace, company: companyPlace)
+        appendLog("주행 구간 확정: \(String(format: "%.2f", leg.distanceKm))km")
+    }
+
+    /// 기록기(recorder)에 쌓인 앱 주행 구간 중 아직 주행기록에 없는 구간을 모두 반영한다.
+    func syncTripHistoryFromRecorder() {
+        tripHistory.sync(appLegs: legs, sends: sendRecords,
+                         home: homePlace, company: companyPlace)
+    }
+
+    /// 다른 화면(추천경로 등)에서도 진단 로그 한 줄을 남길 수 있게 공개한다.
+    func appendLog(_ message: String) {
+        logStore.add(message)
+        if !hasLogs { hasLogs = true }
+    }
+
+}
