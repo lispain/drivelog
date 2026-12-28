@@ -30,9 +30,8 @@ enum GeoMath {
 
 // MARK: - 과속 단속 카메라 안내
 //
-// 카카오 단속 안내는 KakaoSafety.swift(KNSDK 안전운행 모드)가 담당한다.
-// 네이티브 앱 키가 없거나 인증에 실패하면 이 OpenStreetMap speed_camera 조회로 대체한다.
-// 국내 커버리지는 카카오보다 좁을 수 있다.
+// 단속 카메라 안내는 KakaoSafety.swift(KNSDK 안전운행 모드)가 담당한다.
+// 네이티브 앱 키가 없거나 인증에 실패하면 단속 안내가 켜지지 않는다.
 
 struct CameraAlert {
     var distanceM: Double
@@ -44,142 +43,6 @@ struct CameraAlert {
     var sectionRemainM: Int? = nil
     /// 뒤에서 찍는(후면) 단속 카메라. 구간 단속이 아닐 때만 참이 된다.
     var isBackward: Bool = false
-}
-
-@MainActor
-final class SpeedCameraService: ObservableObject {
-    /// PiP 타이머가 대시보드 뷰 없이 직접 읽을 수 있게 공유한다.
-    static let shared = SpeedCameraService()
-    @Published var alert: CameraAlert?
-    var onLog: ((String) -> Void)?
-    private var lastUpdate: (lat: Double, lon: Double, speedKmh: Double?,
-                             roadLimitKmh: Int?, overSpeedFactor: Double)?
-    private var lastDiagText = ""
-
-    private struct Camera { var lat: Double; var lon: Double; var limitKmh: Int?; var name: String }
-    private var cameras: [Camera] = []
-    private var fetchLat = 0.0, fetchLon = 0.0
-    private var lastFetch: Date = .distantPast
-    private var prevLat: Double?, prevLon: Double?
-    private var heading: Double?
-
-    func update(lat: Double, lon: Double, speedKmh: Double?, roadLimitKmh: Int?,
-                overSpeedFactor: Double = DriveSettings.overSpeedFactor) {
-        // BLE 미연결('연결 대기 중')에는 폰 GPS만으로 단속 안내를 돌리지 않는다(0.7.120).
-        guard DriveLiveState.shared.isVehicleConnected else { return }
-        lastUpdate = (lat, lon, speedKmh, roadLimitKmh, overSpeedFactor)
-        if let pLat = prevLat, let pLon = prevLon,
-           GeoMath.distanceM(lat1: pLat, lon1: pLon, lat2: lat, lon2: lon) > 15 {
-            heading = GeoMath.bearing(lat1: pLat, lon1: pLon, lat2: lat, lon2: lon)
-            prevLat = lat; prevLon = lon
-        } else if prevLat == nil {
-            prevLat = lat; prevLon = lon
-        }
-
-        let movedFromFetch = GeoMath.distanceM(lat1: fetchLat, lon1: fetchLon, lat2: lat, lon2: lon)
-        if movedFromFetch > 1000 || Date().timeIntervalSince(lastFetch) > 180 {
-            lastFetch = Date(); fetchLat = lat; fetchLon = lon
-            fetchCameras(lat: lat, lon: lon)
-        }
-        recompute(lat: lat, lon: lon, speedKmh: speedKmh, roadLimitKmh: roadLimitKmh,
-                  overSpeedFactor: overSpeedFactor)
-    }
-
-    /// 차량 BLE가 끊겼을 때('연결 대기 중') OSM 단속 배지·경고음도 멈춘다(0.7.120).
-    /// 다시 연결되면 AppModel이 update를 다시 불러 자연스럽게 재개된다.
-    func suspendForDisconnect() {
-        lastUpdate = nil
-        if alert != nil {
-            AlertSound.shared.cameraCleared()
-            alert = nil
-        }
-    }
-
-    private func fetchCameras(lat: Double, lon: Double) {
-        Task {
-            let query = "[out:json];node(around:2500,\(lat),\(lon))[highway=speed_camera];out tags 100;"
-            guard let url = URL(string: "https://overpass-api.de/api/interpreter") else { return }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.httpBody = "data=\(query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")".data(using: .utf8)
-            request.timeoutInterval = 15
-            guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let elements = json["elements"] as? [[String: Any]] else {
-                self.logDiag("OSM 단속 조회 실패")
-                return
-            }
-            self.cameras = elements.compactMap { element in
-                guard let cLat = element["lat"] as? Double, let cLon = element["lon"] as? Double else { return nil }
-                let tags = element["tags"] as? [String: String] ?? [:]
-                let limit = tags["maxspeed"].flatMap { Int($0.filter(\.isNumber)) }
-                return Camera(lat: cLat, lon: cLon, limitKmh: limit, name: tags["name"] ?? "과속 단속 카메라")
-            }
-            self.logDiag("OSM 단속 조회: 카메라 \(self.cameras.count)개")
-            // 조회가 끝나기 전 recompute는 빈 목록으로 끝났으므로,
-            // 마지막 위치 기준으로 바로 다시 계산해 아이콘이 뜨게 한다.
-            if let last = self.lastUpdate {
-                self.recompute(lat: last.lat, lon: last.lon, speedKmh: last.speedKmh,
-                               roadLimitKmh: last.roadLimitKmh,
-                               overSpeedFactor: last.overSpeedFactor)
-            }
-        }
-    }
-
-    private func logDiag(_ text: String) {
-        guard text != lastDiagText else { return }
-        lastDiagText = text
-        onLog?("진단: \(text)")
-    }
-
-    private func recompute(lat: Double, lon: Double, speedKmh: Double?, roadLimitKmh: Int?,
-                           overSpeedFactor: Double) {
-        guard DriveLiveState.shared.isVehicleConnected else {
-            if alert != nil {
-                AlertSound.shared.cameraCleared()
-                alert = nil
-            }
-            return
-        }
-        // 고정 800m 대신 설정한 고속도로/국도·시내 거리를 쓴다.
-        // 카메라 제한속도(없으면 현재 도로 제한속도)가 90km/h 이상이면 고속도로 기준.
-        var best: (camera: Camera, distance: Double, limit: Int?)?
-        let maxPossible = max(CameraAlertDistance.maxDistance(isHighway: true),
-                              CameraAlertDistance.maxDistance(isHighway: false))
-        for camera in cameras {
-            let distance = GeoMath.distanceM(lat1: lat, lon1: lon, lat2: camera.lat, lon2: camera.lon)
-            guard distance <= maxPossible else { continue }
-            if let heading, distance > 60 {
-                let toCamera = GeoMath.bearing(lat1: lat, lon1: lon, lat2: camera.lat, lon2: camera.lon)
-                guard GeoMath.angleDiff(heading, toCamera) < 70 else { continue }
-            }
-            let limit = camera.limitKmh ?? roadLimitKmh
-            let isHighway = CameraAlertDistance.isHighway(limitKmh: limit)
-            guard distance <= CameraAlertDistance.maxDistance(isHighway: isHighway) else { continue }
-            if best == nil || distance < best!.distance { best = (camera, distance, limit) }
-        }
-        guard let best else {
-            if alert != nil {
-                AlertSound.shared.cameraCleared()
-                alert = nil
-            }
-            return
-        }
-        let camera = best.camera, distance = best.distance, limit = best.limit
-        // 과속 판정은 설정 퍼센트 기준 하나로 통일한다(>=, 0.7.135).
-        let over = limit.map { (speedKmh ?? 0) >= Double($0) * overSpeedFactor } ?? false
-        // 표시값(카메라·제한속도·과속·미터 단위 거리)이 그대로면 @Published를 다시 대입하지 않는다(0.7.164).
-        let unchanged = alert.map {
-            $0.name == camera.name && $0.limitKmh == limit && $0.isOverSpeed == over
-                && Int($0.distanceM.rounded()) == Int(distance.rounded())
-        } ?? false
-        if !unchanged {
-            alert = CameraAlert(distanceM: distance, limitKmh: limit, name: camera.name, isOverSpeed: over)
-        }
-        // 카메라 접근 안내만 여기서 낸다. 과속 경고음은 거리 조건 없이
-        // OverSpeedWarning 단일 판정(설정 퍼센트)이 켜지는 순간 울린다(0.7.135).
-        AlertSound.shared.cameraApproach(name: camera.name, limitKmh: limit, distanceM: distance)
-    }
 }
 
 // MARK: - 카카오 길찾기 경로 안내 (경로 비교 팝업)

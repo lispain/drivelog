@@ -9,9 +9,8 @@ import UIKit
 // PiP·라이브 액티비티처럼 화면 밖 표시가 읽는 값은 여기 모아 둔다.
 // 차량 속도(BLE 샘플)와 폰 GPS 속도를 각각 받아, GPS를 우선으로 보여 준다
 // (2026-12-18 사용자 확정: "gps우선으로").
-// 단속 카메라는 카카오 안전운행(KakaoSafetyService.shared)을 우선하고
-// 없으면 OSM(SpeedCameraService.shared), 도로 제한속도는
-// SpeedLimitService.shared에서 PiP 타이머가 직접 읽는다.
+// 단속 카메라는 카카오 안전운행(KakaoSafetyService.shared)의 alert만 쓴다.
+// PiP 타이머가 직접 읽는다.
 
 @MainActor
 final class DriveLiveState: ObservableObject {
@@ -244,7 +243,6 @@ struct PiPFrameState: Equatable {
     var isSection: Bool
     var isBackward: Bool
     var sectionAvgSpeedKmh: Int?
-    var roadLimitKmh: Int?
     // 경로 안내(TBT)
     var nextGuidance: String?
     /// 카카오 guides[].type(화살표 세분화용)
@@ -457,7 +455,6 @@ struct PiPMinimalView: View {
         var parts: [String] = []
         if let battery = state.batteryPercent { parts.append("배터리 \(battery)%") }
         if let trip = state.tripDistanceKm { parts.append(String(format: "이번 구간 %.1f km", trip)) }
-        if parts.isEmpty, let limit = state.roadLimitKmh { parts.append("제한속도 \(limit) km/h") }
         return parts.isEmpty ? "경로 안내 없음" : parts.joined(separator: " · ")
     }
 
@@ -465,7 +462,7 @@ struct PiPMinimalView: View {
     private var cameraCard: some View {
         HStack(spacing: 12) {
             CameraAlertIcon(
-                limitKmh: state.cameraLimitKmh ?? state.roadLimitKmh,
+                limitKmh: state.cameraLimitKmh,
                 distanceM: state.cameraDistanceM,
                 isSection: state.isSection,
                 isBackward: state.isBackward,
@@ -558,7 +555,7 @@ final class PiPHostView: UIView {
 //
 // AVPictureInPictureController + AVSampleBufferDisplayLayer에
 // SwiftUI 뷰(PiPMinimalView)를 ImageRenderer로 그려 4fps 프레임으로 넣는다.
-// 타이머가 공유 상태(DriveLiveState·카카오/OSM 단속·제한속도)를 직접 읽으므로
+// 타이머가 공유 상태(DriveLiveState·카카오 단속)를 직접 읽으므로
 // 대시보드 뷰가 떠 있지 않거나 앱이 백그라운드여도 갱신된다.
 // 오디오 세션은 .playback + .mixWithOthers라 재생 중인 음악이 줄거나 끊기지 않는다.
 // 재생 컨트롤은 requiresLinearPlayback + 비공개 키 controlsStyle=1로 숨기기를
@@ -882,12 +879,11 @@ final class PiPManager: NSObject, ObservableObject,
         let speed = DriveLiveState.shared.displaySpeedKmh
         // BLE 미연결('연결 대기 중')에는 PiP에도 단속 표시를 띄우지 않는다(0.7.120).
         let camera: CameraAlert? = DriveSettings.cameraAlerts && DriveLiveState.shared.isVehicleConnected
-            ? (KakaoSafetyService.shared.alert ?? SpeedCameraService.shared.alert)
+            ? KakaoSafetyService.shared.alert
             : nil
-        let roadLimit = SpeedLimitService.shared.limitKmh
-        let limit = camera?.limitKmh ?? roadLimit
         // 과속 표시도 번쩍임과 같은 기준: 설정 퍼센테이지 이상 속도에서만.
-        let over = limit.map { (speed ?? 0) >= Double($0) * DriveSettings.overSpeedFactor }
+        // 제한속도는 단속 카메라의 제한속도만 쓴다(없으면 과속 표시 없음).
+        let over = camera?.limitKmh.map { (speed ?? 0) >= Double($0) * DriveSettings.overSpeedFactor }
             ?? false
         // 과속 번쩍임: 단속구간에서 설정 퍼센테이지 이상 속도면 경고음 옵션이
         // 꺼져 있어도 무조건 번쩍인다. 위상은 0.5초마다 토글하고 프레임 상태에
@@ -912,7 +908,6 @@ final class PiPManager: NSObject, ObservableObject,
             isSection: camera?.isSection ?? false,
             isBackward: camera?.isBackward ?? false,
             sectionAvgSpeedKmh: camera?.sectionAvgSpeedKmh,
-            roadLimitKmh: roadLimit,
             nextGuidance: guide?.nextGuidance,
             nextGuideType: guide?.nextGuideType,
             nextSymbol: guide?.nextSymbol,

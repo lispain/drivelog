@@ -16,7 +16,7 @@ struct DriveLogActivityAttributes: ActivityAttributes {
         var nextGuidance: String = ""
         var nextDistanceM: Int = 0
         var arrivalTimeText: String = ""
-        // 단속 경고 (카카오 안전운행 우선, 없으면 지도 데이터)
+        // 단속 경고 (카카오 안전운행)
         var cameraName: String = ""
         var cameraDistanceM: Int = 0
         var cameraLimitKmh: Int = 0

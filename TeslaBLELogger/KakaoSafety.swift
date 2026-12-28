@@ -13,7 +13,7 @@ import UIKit
 //  - route: RouteGuideService(카카오 길찾기 REST)의 실제 안내 경로선(routePoints)
 //  - lastKatec: KNSDK가 알려 준 현위치 KATEC 좌표
 //  - currentLatLon: 그 현위치에 대응하는 폰 GPS의 WGS84 좌표
-//  - roadIsHighway / roadLimitKmh: 지금 달리는 도로가 고속도로·자동차전용도로인지
+//  - roadIsHighway: 지금 달리는 도로가 고속도로·자동차전용도로인지
 //  - hasActiveAlert: 화면·PiP에 표시 중인 단속 배지(alert)가 있는지
 final class ActiveRouteSafetyFilter {
     static let shared = ActiveRouteSafetyFilter()
@@ -23,7 +23,6 @@ final class ActiveRouteSafetyFilter {
         var lastKatec: (x: Double, y: Double)?
         var currentLatLon: (lat: Double, lon: Double)?
         var roadIsHighway: Bool
-        var roadLimitKmh: Int?
         var hasActiveAlert: Bool
         /// 화면 단속 배지가 마지막으로 활성 상태였던 시각(0.7.119).
         /// 배지가 꺼진 뒤에도 유지해, 지점을 통과하며 SDK가 통과음(.alram)을 내는
@@ -49,7 +48,6 @@ final class ActiveRouteSafetyFilter {
     private var lastKatec: (x: Double, y: Double)?
     private var currentLatLon: (lat: Double, lon: Double)?
     private var roadIsHighway = false
-    private var roadLimitKmh: Int?
     private var hasActiveAlert = false
     private var lastActiveAlertAt: Date?
     /// 0.8.7: SDK가 "안내를 종료합니다" 종료 멘트를 재생하도록 허용한 마지막 시각.
@@ -188,10 +186,9 @@ final class ActiveRouteSafetyFilter {
         currentLatLon = (lat, lon)
     }
 
-    func updateRoad(isHighway: Bool, limitKmh: Int?) {
+    func updateRoad(isHighway: Bool) {
         lock.lock(); defer { lock.unlock() }
         roadIsHighway = isHighway
-        roadLimitKmh = limitKmh
     }
 
     func setHasActiveAlert(_ has: Bool) {
@@ -217,7 +214,7 @@ final class ActiveRouteSafetyFilter {
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
         return Snapshot(route: route, lastKatec: lastKatec, currentLatLon: currentLatLon,
-                        roadIsHighway: roadIsHighway, roadLimitKmh: roadLimitKmh,
+                        roadIsHighway: roadIsHighway,
                         hasActiveAlert: hasActiveAlert, lastActiveAlertAt: lastActiveAlertAt,
                         guideSafetyKeys: guideSafetyKeys,
                         vehicleConnected: vehicleConnected, naviModeActive: naviModeActive)
@@ -606,7 +603,6 @@ final class KakaoSafetyService: NSObject, ObservableObject,
 
     /// 화면 단속 배지·0.2초 보간·통과음 유예를 모두 비운다.
     private func clearAlertForDisconnect() {
-        if alert != nil { AlertSound.shared.cameraCleared() }
         alert = nil
         alertCandidateKey = ""
         alertDecrementM = 0
@@ -1544,13 +1540,13 @@ final class KakaoSafetyService: NSObject, ObservableObject,
                 if Self.isOffRouteSafety(safety) { return false }
                 // 아래 기준은 화면 단속 배지(updateAlert)의 makeCandidate와 1:1로 맞춘다.
                 let roadIsHighway = roadSnapshot.roadIsHighway
-                let mainRoad = roadIsHighway || (roadSnapshot.roadLimitKmh ?? 0) >= 70
+                let mainRoad = roadIsHighway
                 let inGuide = roadSnapshot.guideSafetyKeys.contains(Self.safetyKey(safety))
                 let camera = safety as? KNSafety_Camera
                 let rawLimit = Int(camera?.speedLimit ?? 0)
                 let cameraLimit = rawLimit > 0 ? rawLimit : nil
                 // 옆 도로 저속 카메라 멘트 차단:
-                // 고속도로·자동차전용도로 또는 국도(제한 70km/h 이상) 본선 주행 중
+                // 고속도로·자동차전용도로 본선 주행 중
                 // 경로상 목록에 없는 주변 카메라(!inGuide)이거나 고속도로 주행일 때
                 // 60km/h 이하·어린이보호구역 카메라는 본선 카메라가 아니라고 보고 멘트를 내지 않는다.
                 if camera != nil, mainRoad {
@@ -1750,12 +1746,11 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         }
 
         // 현재 도로가 고속도로·자동차전용도로인지. 경로상 도로 종별(KNRoadType_Highway == 0,
-        // 도시고속도로 포함), 도로명에 "고속" 포함, 지금 도로의 제한속도가 90km/h 이상 중 하나면 고속도로로 본다.
-        let roadLimit = SpeedLimitService.shared.limitKmh
-        let roadIsHighway = currentRoadIsHighway(limitKmh: roadLimit)
+        // 도시고속도로 포함) 또는 도로명에 "고속" 포함이면 고속도로로 본다.
+        let roadIsHighway = currentRoadIsHighway()
         if isOnHighway != roadIsHighway { isOnHighway = roadIsHighway }
         // 배경 스레드의 음성 필터가 같은 도로 종별을 보도록 스냅샷에 남긴다.
-        ActiveRouteSafetyFilter.shared.updateRoad(isHighway: roadIsHighway, limitKmh: roadLimit)
+        ActiveRouteSafetyFilter.shared.updateRoad(isHighway: roadIsHighway)
 
         // 구간 진행 중(KNSafety_Section 또는 구간 코드)이면 구간 상태를 켠다.
         let hasSectionProgress = entries.contains { entry in
@@ -1794,16 +1789,16 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             }
             let rawLimit = Int(camera?.speedLimit ?? 0)
             let cameraLimit = rawLimit > 0 ? rawLimit : nil
-            // KNSafety_Section에 제한속도가 없을 수 있어 직전 구간 시점 카메라 제한속도, 없으면 도로 제한속도로 폴백.
-            let limit = cameraLimit ?? (isSection ? (lastSectionLimitKmh ?? roadLimit) : nil)
+            // KNSafety_Section에 제한속도가 없을 수 있어 직전 구간 시점 카메라 제한속도를 쓴다.
+            let limit = cameraLimit ?? (isSection ? lastSectionLimitKmh : nil)
             let isHighway = CameraAlertDistance.isHighway(limitKmh: limit, roadIsHighway: roadIsHighway)
 
             // 옆 도로 저속 이면도로 카메라 오인식 방지:
-            // 고속도로·자동차전용도로(또는 본선 제한속도 70km/h 이상)인데 주변 목록에만 있고
+            // 고속도로·자동차전용도로인데 주변 목록에만 있고
             // 제한속도가 60km/h 이하(진출 램프 포함, 어린이보호구역 코드 포함)면 본선 카메라가 아니라고 보고 뺀다.
             // 제한속도를 모르는(0/nil) 카메라는 거르지 않는다(nil을 0으로 치환하면 <=60에 걸려 버린다).
             if entry.inAround && !entry.inGuide {
-                let mainRoad = roadIsHighway || (roadLimit ?? 0) >= 70
+                let mainRoad = roadIsHighway
                 let slowSide = (limit.map { $0 <= 60 } ?? false)
                     || safety.code == .childrenProtectionZone
                 if mainRoad && slowSide { return nil }
@@ -1851,7 +1846,6 @@ final class KakaoSafetyService: NSObject, ObservableObject,
                 lastSectionLimitKmh = nil
                 sectionProgress = nil
             }
-            if alert != nil { AlertSound.shared.cameraCleared() }
             alert = nil
             alertCandidateKey = ""
             alertDecrementM = 0
@@ -2008,20 +2002,18 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     }
 
     /// 지금 도로가 고속도로(또는 자동차전용도로·도시고속도로)인지(0.7.130).
-    /// 경로상 도로 종별(KNRoadType_Highway == 0), 도로명에 "고속" 포함, 제한속도 90km/h 이상 중
-    /// 하나라도 맞으면 고속도로로 본다.
-    private func currentRoadIsHighway(limitKmh: Int?) -> Bool {
+    /// 경로상 도로 종별(KNRoadType_Highway == 0) 또는 도로명에 "고속" 포함이면 고속도로로 본다.
+    private func currentRoadIsHighway() -> Bool {
         if (currentRoadType?.rawValue ?? -1) == 0 { return true }
         if let name = currentRoadName, name.contains("고속") { return true }
-        return (limitKmh ?? 0) >= CameraAlertDistance.highwaySpeedLimitKmh
+        return false
     }
 
-    /// 현재 도로 종별·제한속도를 단속 필터 스냅샷에 반영한다.
+    /// 현재 도로 종별을 단속 필터 스냅샷에 반영한다.
     private func refreshRoadSnapshot() {
-        let roadLimit = SpeedLimitService.shared.limitKmh
-        let roadIsHighway = currentRoadIsHighway(limitKmh: roadLimit)
+        let roadIsHighway = currentRoadIsHighway()
         if isOnHighway != roadIsHighway { isOnHighway = roadIsHighway }
-        ActiveRouteSafetyFilter.shared.updateRoad(isHighway: roadIsHighway, limitKmh: roadLimit)
+        ActiveRouteSafetyFilter.shared.updateRoad(isHighway: roadIsHighway)
     }
 
     /// 화면 단속 목록과 음성 필터가 같은 카메라를 같은 키로 맞추기 위한 키(코드+좌표).
@@ -2175,7 +2167,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     }
 }
 #else
-/// KNSDK를 못 불러온 빌드용 스텁. OSM 안내로 대체된다.
+/// KNSDK를 못 불러온 빌드용 스텁.
 @MainActor
 final class KakaoSafetyService: ObservableObject {
     static let shared = KakaoSafetyService()
