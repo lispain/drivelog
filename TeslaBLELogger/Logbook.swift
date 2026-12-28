@@ -1288,7 +1288,7 @@ struct LogbookView: View {
     }
 
     private func refresh() {
-        let added = store.sync(appLegs: model.legs, sends: model.sendRecords,
+        let added = store.sync(appLegs: model.legs, sends: model.userSendRecords,
                                home: model.homePlace, company: model.companyPlace)
         store.autoRegisterAll()
         if added > 0 {
@@ -1669,7 +1669,8 @@ struct LogbookView: View {
             guard meters <= 1000 else { return }
             if best[name] == nil || meters < best[name]! { best[name] = meters }
         }
-        for send in model.sendRecords {
+        // 차에서 자동 수신한 목적지(isCarAuto)는 사용자가 보낸 기록이 아니므로 뺀다(0.8.9).
+        for send in model.userSendRecords {
             add(name: send.placeName, latitude: send.latitude, longitude: send.longitude)
         }
         if let home = model.homePlace {

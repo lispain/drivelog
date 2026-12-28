@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreLocation
 #if canImport(ActivityKit)
 import ActivityKit
 #endif
@@ -404,6 +405,63 @@ private final class DetailTimelineCache {
     var ids: [String] = []
 }
 
+/// 차에서 직접 지정한 목적지(차 목적지 문자열)를 자동으로 받아 안내하기 위한 상태(0.8.9).
+/// 참조 타입이라 샘플마다 갱신해도 화면 갱신을 일으키지 않는다.
+private final class CarDestinationAdoptState {
+    /// 다른 목적지로 보이는 차 목적지 문자열과 처음 본 시각(반영 지연·일시 값 거르기).
+    var pendingRaw = ""
+    var pendingKey = ""
+    var pendingSince: Date?
+    /// 마지막으로 자동 수신을 시도한 문자열과 시각.
+    var lastAttemptKey = ""
+    var lastAttemptAt: Date?
+    /// 검색 결과가 없거나 모호했던 문자열과 시각. 같은 이름은 이 간격 동안 다시 시도하지 않는다.
+    var failedKey = ""
+    var failedAt: Date?
+    /// 지금 카카오 검색 중인 문자열(중복 요청 방지).
+    var resolvingKey = ""
+    /// 같은 로그를 매 샘플 되풀이하지 않게 마지막 문구와 시각을 기억한다.
+    var lastLogKey = ""
+    var lastLogAt: Date?
+    /// 차 목적지 문자열이 이만큼 유지돼야 차에서 지정한 새 목적지로 본다(이전 값 잔상 방지).
+    static let settleSeconds: TimeInterval = 1.5
+    /// 검색 결과가 없거나 모호했던 이름의 재시도 금지 간격(초).
+    static let failureCooldown: TimeInterval = 10 * 60
+}
+
+/// 과속 경고 붉은 면광(0.8.9, 시안 1).
+/// 목적지 바 아래부터 배터리 행 위까지 좌우 화면 끝까지 닿는 구역에, 테두리 없이 사방이 부드럽게
+/// 번지는 붉은 면광을 깐다. 가운데까지 은은하게 퍼지되 속도 숫자·기어·단속 표지판의 가독성을
+/// 해치지 않도록 뒤쪽 레이어에 깔고, 번쩍임은 바깥쪽 opacity 펄스로 조절한다.
+private struct OverSpeedGlowBackdrop: View {
+    var body: some View {
+        Rectangle()
+            .fill(
+                RadialGradient(
+                    gradient: Gradient(stops: [
+                        .init(color: DriveTheme.red.opacity(0.46), location: 0.0),
+                        .init(color: DriveTheme.red.opacity(0.56), location: 0.55),
+                        .init(color: DriveTheme.red.opacity(0.72), location: 1.0),
+                    ]),
+                    center: .center,
+                    startRadius: 16,
+                    endRadius: 300
+                )
+            )
+            .mask(
+                // 사방 가장자리를 부드럽게 거두는 페더 마스크(둥근 사각을 블러).
+                // 좌우는 화면 끝까지 이어지고, 위아래는 이웃(목적지 바·배터리 행) 앞에서 사그라든다.
+                RoundedRectangle(cornerRadius: 40, style: .continuous)
+                    .fill(Color.white)
+                    .padding(.horizontal, -4)
+                    .padding(.vertical, 12)
+                    .blur(radius: 20)
+            )
+            .clipped()
+            .allowsHitTesting(false)
+    }
+}
+
 struct DashboardView: View {
     @EnvironmentObject var model: AppModel
     /// 앱이 앞에 있는 동안만 자동 잠금을 막기 위해 본다.
@@ -487,6 +545,8 @@ struct DashboardView: View {
     /// 판단에 쓰지 않고 이 메모리 집합만 인정한다. 한 번 확인한 뒤부터는 주행 요청 일시 실패
     /// (`driveStateFresh == false`) 샘플에서 안내가 끊기지 않게 보호한다.
     @State private var sessionCarConfirmedGroupIds: Set<UUID> = []
+    /// 차에서 직접 지정한 목적지 자동 수신 상태(0.8.9). 디바운스·실패 쿨다운·검색 중 표시를 담는다.
+    @State private var carAdoptState = CarDestinationAdoptState()
     /// 차 목적지가 비어 보이기 시작한 시각. 한두 샘플만 비어 오는 경우에
     /// 바로 안내를 끄지 않으려고 잠깐 센다.
     @State private var carDestinationMissingSince: Date?
@@ -1532,17 +1592,14 @@ struct DashboardView: View {
             // 단속 아이콘(우하단 기준)·차선 안내의 저장된 위치가 그대로 맞도록 한다.
             Color.clear
                 .allowsHitTesting(false)
-            // 설정 퍼센테이지 이상 속도에서만 속도계 영역 전체를 빨갛게 번쩍인다(0.7.130: 원형 게이지 제거,
-            // 0.7.138: 원형 글로우 대신 상단 목적지 배너 아래·하단 배터리 위까지 속도계 사각 영역 전체).
+            // 설정 퍼센테이지 이상 속도에서만 속도계 영역을 빨갛게 번쩍인다(0.7.130: 원형 게이지 제거).
+            // 0.8.9: 딱 떨어지는 둥근 사각 테두리 박스를 없애고, 목적지 바 아래부터 배터리 행 위까지
+            // 좌우 화면 끝까지 닿는 사각 구역에 테두리 없이 사방이 부드럽게 번지는 붉은 면광을 깐다(시안 1).
+            // 면광은 속도 숫자·기어·차선·단속 표지판 뒤 레이어에 둔다.
             if cameraWarningActive {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(DriveTheme.red.opacity(0.42))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .strokeBorder(DriveTheme.red.opacity(0.85), lineWidth: 3)
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .opacity(cameraPulseOn ? 1 : 0.15)
+                OverSpeedGlowBackdrop()
+                    .padding(.horizontal, -(38 + DashboardMetrics.horizontalPadding))
+                    .opacity(cameraPulseOn ? 1 : 0.18)
                     .animation(.easeInOut(duration: 0.55)
                         .repeatForever(autoreverses: true), value: cameraPulseOn)
                     .onAppear { cameraPulseOn = true }
@@ -1925,6 +1982,9 @@ struct DashboardView: View {
         if kakaoSafety.naviRoutePrompt != nil { return }
         // 연결 직후 첫 샘플에서도 밤사이 안내가 되살아나지 않게 먼저 정리한다.
         expireStaleGuidanceIfNeeded(now: sample.date, gear: sample.gear)
+        // 0.8.9: 차에서 직접 지정한 목적지 자동 수신. 앱이 안내 중인 목적지가 없거나 차 목적지와 다를 때
+        // 디바운스·캐시를 거쳐 즐겨찾기(집·회사·프리셋·최근 보낸 곳) → 카카오 검색으로 좌표를 찾아 안내한다.
+        considerCarDestinationAdoption(sample: sample)
         guard let destination = latestDestination() else {
             if routeGuide.guide != nil { routeGuide.clear() }
             return
@@ -1992,12 +2052,17 @@ struct DashboardView: View {
             }
         }
 
-        // 차가 들고 있는 목적지와 앱이 안내할 목적지가 명백히 다르면 앱 안내를 바로 정리한다.
+        // 차가 들고 있는 목적지와 앱이 안내할 목적지가 명백히 다르면 앱 안내를 정리한다.
         // (차에서 직접 다른 곳을 찍었거나, 어젯밤 테스트 기록이 최신 기록으로 남아 있을 때)
         // 이번 응답에 driveState가 실제로 온 샘플에서만 판정한다(0.7.119).
+        // 0.8.9: 차에서 직접 지정한 목적지일 수 있으니 바로 접지 않는다. 자동 수신이 진행 중이거나
+        // 차 값이 이전 정차지 잔상이면 유지하고, 수신에 실패했을 때만 기존처럼 안전운행 모드로 내린다.
         if !naviPicked, carStateKnown, sample.gear.isDriving, carHasDestination, gracePassed,
            !destinationMatches(car: sample.routeDestination ?? "", record: destination) {
-            clearMismatchedGuidance(destination)
+            let carRaw = sample.routeDestination ?? ""
+            if !keepsGuidanceOnCarMismatch(car: carRaw, sample: sample, destination: destination) {
+                clearMismatchedGuidance(destination, carDestination: carRaw)
+            }
         }
 
         if sample.gear == .park {
@@ -2069,13 +2134,14 @@ struct DashboardView: View {
         let confirmedThisRun = sessionCarConfirmedGroupIds.contains(destination.groupId)
         let guidanceStarted = routeGuide.guide != nil
         if !sentThisRun && !confirmedThisRun && !guidanceStarted {
-            guard sample.driveStateFresh,
-                  carDestinationIsSet(sample),
-                  destinationMatches(car: sample.routeDestination ?? "", record: destination) else {
+            guard sample.driveStateFresh, carDestinationIsSet(sample) else { return nil }
+            let carRaw = sample.routeDestination ?? ""
+            guard destinationMatches(car: carRaw, record: destination) else {
+                // 0.8.9: 차에서 직접 지정한 다른 목적지다. 자동 수신이 처리하므로 지금은 옛 기록을
+                // 되살리지 않는다(수신에 성공하면 applyCarDestination이 바로 안내를 시작한다).
                 return nil
             }
-            sessionCarConfirmedGroupIds.insert(destination.groupId)
-            if guidanceCarConfirmedGroupId != groupId { guidanceCarConfirmedGroupId = groupId }
+            confirmCarDestination(destination, sample: sample)
             return destination
         }
         // 이번 실행에서 차 목적지 일치를 확인해 안내가 시작된 목적지(또는 이번 실행에서 직접 보낸
@@ -2085,8 +2151,9 @@ struct DashboardView: View {
             return destination
         }
         // 전송 직후 유예 동안은 차에 목적지가 아직 반영되지 않았거나 이전 값일 수 있어 그대로 안내한다.
-        if sentThisRun,
-           sample.date.timeIntervalSince(destination.sentAt) < Self.guidanceSwitchGrace {
+        // 0.8.9: 앱 재시작 뒤 복원된 경로도 전송 직후(30초)면 차 값이 아직 이전 값일 수 있어 같이 유예한다
+        // (그동안에는 sentThisRun이 false라 불일치 한 번에 안내가 끊겼다).
+        if sample.date.timeIntervalSince(destination.sentAt) < Self.guidanceSwitchGrace {
             return destination
         }
         // 차 목적지 문자열이 없으면 판정하지 않는다. 다만 주행 데이터를 못 받은 샘플(일시 실패)에서는
@@ -2096,19 +2163,290 @@ struct DashboardView: View {
             if !sample.driveStateFresh { return routeGuide.guide != nil ? destination : nil }
             return destination
         }
-        return destinationMatches(car: sample.routeDestination ?? "", record: destination)
-            ? destination : nil
+        let carRaw = sample.routeDestination ?? ""
+        if destinationMatches(car: carRaw, record: destination) {
+            // 0.8.9: 폰 GPS로 먼저 시작한 복원 안내도 첫 BLE 샘플에서 차 목적지가 일치하면 이번 실행
+            // 확인으로 기록한다(그동안 확인 기록이 없어 다음 번째 어긋난 샘플에 곧장 끊겼다).
+            confirmCarDestination(destination, sample: sample)
+            return destination
+        }
+        // 차에서 직접 다른 목적지를 지정한 경우(0.8.9): 바로 접지 않고 자동 수신을 시도한다.
+        // 자동 수신이 결과 없음·모호로 끝나면 nil을 돌려 기존처럼 안전운행 모드로 내린다.
+        if keepsGuidanceOnCarMismatch(car: carRaw, sample: sample, destination: destination) {
+            return destination
+        }
+        return nil
+    }
+
+    // MARK: 차에서 직접 지정한 목적지 자동 수신 (0.8.9)
+
+    /// 차 목적지가 앱 안내 목적지와 일치하는 것을 확인했다.
+    /// 이번 실행에서 차 목적지와 일치해 안내를 시작한 그룹으로 기록해 둔다(0.7.127).
+    private func confirmCarDestination(_ destination: SendRecord, sample: VehicleSample) {
+        guard sample.driveStateFresh else { return }
+        let groupId = destination.groupId.uuidString
+        if guidanceCarConfirmedGroupId != groupId { guidanceCarConfirmedGroupId = groupId }
+        if !sessionCarConfirmedGroupIds.contains(destination.groupId) {
+            sessionCarConfirmedGroupIds.insert(destination.groupId)
+        }
+    }
+
+    /// 같은 로그를 매 샘플 되풀이하지 않게 남긴다.
+    private func logCarAdoptOnce(_ key: String, _ message: String, now: Date) {
+        let state = carAdoptState
+        if state.lastLogKey == key, let at = state.lastLogAt, now.timeIntervalSince(at) < 20 { return }
+        state.lastLogKey = key
+        state.lastLogAt = now
+        model.appendLog(message)
+    }
+
+    /// 차가 알려 준 목적지 문자열이 지금 안내 중인 경로(같은 전송 그룹)의 다른 정차지와 같은지.
+    /// (자동 전환 직후 차가 아직 이전 정차지를 들고 있는 경우 — 새 목적지가 아니라 반영 지연이다)
+    private func otherStopMatching(car raw: String, destination: SendRecord) -> SendRecord? {
+        let key = Self.normalizedPlaceName(raw)
+        guard !key.isEmpty else { return nil }
+        return model.sendRecords.first {
+            $0.groupId == destination.groupId && $0.id != destination.id
+                && destinationMatches(car: raw, record: $0)
+        }
+    }
+
+    /// 차 목적지가 앱 안내와 다를 때, 지금 안내를 유지해야 하는지 본다.
+    /// - 방금 보낸 목적지(전송 유예 30초)
+    /// - 같은 경로의 다른 정차지 이름(차가 아직 이전 정차지를 들고 있는 반영 지연)
+    /// - 차에서 지정한 새 목적지의 자동 수신(디바운스·검색)이 진행 중
+    /// 이면 true. 수신에 실패했거나 모호하면 false를 돌려 기존처럼 안전운행 모드로 내린다.
+    private func keepsGuidanceOnCarMismatch(car rawCar: String, sample: VehicleSample, destination: SendRecord) -> Bool {
+        let now = sample.date
+        if now.timeIntervalSince(destination.sentAt) < Self.guidanceSwitchGrace { return true }
+        let raw = rawCar.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.normalizedPlaceName(raw)
+        guard !key.isEmpty else { return false }
+        if let other = otherStopMatching(car: raw, destination: destination) {
+            logCarAdoptOnce("prev|\(key)|\(other.placeName)",
+                            "진단: 차 목적지가 이전 정차지 '\(other.placeName)' 값으로 남아 있음 · 안내 유지 · 차='\(raw)' 앱='\(destination.placeName)'",
+                            now: now)
+            return true
+        }
+        if carAdoptState.failedKey == key,
+           now.timeIntervalSince(carAdoptState.failedAt ?? .distantPast) < CarDestinationAdoptState.failureCooldown {
+            return false
+        }
+        // 아직 디바운스 중이거나 자동 수신 검색 중이면 기존 안내를 유지한다.
+        return carAdoptState.pendingKey == key || carAdoptState.resolvingKey == key
+    }
+
+    /// 샘플 하나마다 차 목적지를 보고, 앱이 안내할 목적지와 다르면 차에서 지정한 목적지 자동 수신을 진행한다.
+    /// 같은 문자열은 잠시(1.5초) 유지돼야 새 목적지로 보고, 검색이 실패한 문자열은 10분 동안 다시 시도하지 않는다.
+    private func considerCarDestinationAdoption(sample: VehicleSample) {
+        guard sample.driveStateFresh, sample.gear.isDriving else { return }
+        let raw = (sample.routeDestination ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        let key = Self.normalizedPlaceName(raw)
+        guard !key.isEmpty else { return }
+        let now = sample.date
+        let current = latestDestination()
+        if let current {
+            // 내비 모드에서 직접 고른 목적지는 앱 내비(KNSDK)가 기준이라 차 목적지로 바꾸지 않는다(0.7.118).
+            if current.naviPicked == true { return }
+            if destinationMatches(car: raw, record: current) {
+                confirmCarDestination(current, sample: sample)
+                resetCarAdoptPending()
+                return
+            }
+        }
+        // 방금 보낸 목적지는 차에 아직 반영되지 않았을 수 있어 기다린다.
+        if let current, now.timeIntervalSince(current.sentAt) < Self.guidanceSwitchGrace { return }
+        // 같은 경로의 다른 정차지 이름이면 반영 지연이므로 새 목적지로 받지 않는다.
+        if let current, let other = otherStopMatching(car: raw, destination: current) {
+            logCarAdoptOnce("prev|\(key)|\(other.placeName)",
+                            "진단: 차 목적지가 이전 정차지 '\(other.placeName)' 값으로 남아 있음 · 안내 유지 · 차='\(raw)' 앱='\(current.placeName)'",
+                            now: now)
+            return
+        }
+        // 최근 같은 이름으로 검색이 실패했으면 쿨다운 동안 다시 시도하지 않는다.
+        if carAdoptState.failedKey == key,
+           now.timeIntervalSince(carAdoptState.failedAt ?? .distantPast) < CarDestinationAdoptState.failureCooldown {
+            return
+        }
+        // 반영 지연·일시 값이 아닌지 목적지 문자열이 잠시 유지되는지 본다(디바운스).
+        if carAdoptState.pendingKey != key {
+            carAdoptState.pendingKey = key
+            carAdoptState.pendingRaw = raw
+            carAdoptState.pendingSince = now
+            resetCarAdoptFailed()
+            logCarAdoptOnce("new|\(key)",
+                            "진단: 차 목적지 다름 · 차='\(raw)' 앱='\(current?.placeName ?? "없음")' · 자동 수신 확인 중",
+                            now: now)
+            return
+        }
+        guard let since = carAdoptState.pendingSince else {
+            carAdoptState.pendingSince = now
+            return
+        }
+        guard now.timeIntervalSince(since) >= CarDestinationAdoptState.settleSeconds else { return }
+        guard carAdoptState.resolvingKey != key else { return }
+        startCarDestinationAdoption(carRaw: raw, sample: sample)
+    }
+
+    /// 자동 수신 대기 상태(디바운스)를 비운다.
+    private func resetCarAdoptPending() {
+        carAdoptState.pendingKey = ""
+        carAdoptState.pendingRaw = ""
+        carAdoptState.pendingSince = nil
+    }
+
+    /// 검색 실패 기록을 비운다.
+    private func resetCarAdoptFailed() {
+        carAdoptState.failedKey = ""
+        carAdoptState.failedAt = nil
+    }
+
+    /// 차 목적지 자동 수신: 1순위 저장된 즐겨찾기(집·회사·출퇴근 프리셋·최근 보낸 곳),
+    /// 2순위 카카오 키워드 검색(현재 위치 기준 가까운 순·이름 정확도 우선)으로 좌표를 찾아
+    /// 턴바이턴 + 속도 위 1줄 바 안내를 시작한다.
+    private func startCarDestinationAdoption(carRaw: String, sample: VehicleSample) {
+        let key = Self.normalizedPlaceName(carRaw)
+        guard !key.isEmpty else { return }
+        carAdoptState.lastAttemptKey = key
+        carAdoptState.lastAttemptAt = sample.date
+        // 1순위: 앱에 저장된 즐겨찾기·프리셋·최근 보낸 장소.
+        if let saved = model.savedPlaceForCarDestination(raw: carRaw) {
+            applyCarDestination(carRaw: carRaw, place: saved.place, kind: saved.kind,
+                                matched: saved.matched, sample: sample)
+            return
+        }
+        // 2순위: 카카오 키워드 검색. 키가 없거나 현재 위치를 모르면 좌표를 찾을 수 없다.
+        let origin = carDestinationOrigin(sample: sample)
+        guard !model.kakaoKey.isEmpty, let origin else {
+            failCarDestinationAdoption(carRaw: carRaw,
+                                       reason: model.kakaoKey.isEmpty ? "카카오 키 없음" : "현재 위치 없음",
+                                       sample: sample)
+            return
+        }
+        carAdoptState.resolvingKey = key
+        let kakaoKey = model.kakaoKey
+        let near: (lat: Double, lon: Double) = origin
+        model.appendLog("진단: 차 목적지 자동 수신 검색 · 차='\(carRaw)' · 위치 \(String(format: "%.4f,%.4f", near.lat, near.lon))")
+        Task { @MainActor in
+            let places = (try? await KakaoPlaceSearch.search(keyword: carRaw, apiKey: kakaoKey, near: near)) ?? []
+            if carAdoptState.resolvingKey == key { carAdoptState.resolvingKey = "" }
+            // 검색하는 사이 차 목적지가 바뀌었으면 늦게 온 결과로 안내를 바꾸지 않는다.
+            let latestRaw = (model.lastSample?.routeDestination ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.normalizedPlaceName(latestRaw) == key, carAdoptState.pendingKey == key else { return }
+            let latestSample = model.lastSample ?? sample
+            if let picked = Self.pickCarDestinationPlace(query: carRaw, places: places, near: near) {
+                applyCarDestination(carRaw: carRaw, place: picked, kind: .place,
+                                    matched: "카카오 검색", sample: latestSample)
+            } else {
+                failCarDestinationAdoption(carRaw: carRaw,
+                                           reason: places.isEmpty ? "검색 결과 없음" : "검색 결과 모호",
+                                           sample: latestSample)
+            }
+        }
+    }
+
+    /// 차 목적지 검색·안내 출발에 쓸 현재 위치. 샘플 좌표(폰 GPS 우선) → 마지막 폰 위치 순.
+    private func carDestinationOrigin(sample: VehicleSample) -> (lat: Double, lon: Double)? {
+        if let lat = sample.latitude, let lon = sample.longitude { return (lat, lon) }
+        if let location = model.lastPhoneLocation,
+           location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 {
+            return (location.coordinate.latitude, location.coordinate.longitude)
+        }
+        return nil
+    }
+
+    /// 카카오 키워드 검색 결과에서 차 목적지로 쓸 '명확한 1순위'를 고른다(0.8.9).
+    /// 이름이 검색어와 같거나 포함 관계인 결과만 신뢰하고(주소만 맞는 결과는 뺀다), 현재 위치에서
+    /// 가까운 순으로 고른다. 이름이 정확히 같지 않으면 가까운 한 곳이 분명해야 채택한다.
+    private static func pickCarDestinationPlace(query: String, places: [DestinationPlace],
+                                                near: (lat: Double, lon: Double)) -> DestinationPlace? {
+        let key = normalizedPlaceName(query)
+        guard !key.isEmpty else { return nil }
+        func tier(_ place: DestinationPlace) -> Int {
+            let name = normalizedPlaceName(place.name)
+            if name == key { return 0 }
+            guard min(name.count, key.count) >= 2 else { return 9 }
+            if name.hasPrefix(key) { return 1 }
+            if name.contains(key) || key.contains(name) { return 2 }
+            return 9
+        }
+        let strong = places.map { place -> (place: DestinationPlace, tier: Int, meters: Double) in
+            let meters = GeoMath.distanceM(lat1: near.lat, lon1: near.lon,
+                                           lat2: place.latitude, lon2: place.longitude)
+            return (place: place, tier: tier(place), meters: meters)
+        }.filter { $0.tier <= 2 }
+        guard let bestTier = strong.map({ $0.tier }).min() else { return nil }
+        let pool = strong.filter { $0.tier == bestTier }.sorted { $0.meters < $1.meters }
+        guard let first = pool.first else { return nil }
+        // 이름이 정확히 같은 결과는 가장 가까운 한 곳을 쓴다.
+        if bestTier == 0 { return first.place }
+        // 이름이 포함 관계뿐이면 가까운 한 곳이 분명할 때만(3km 이내·2순위보다 확실히 가까움) 쓴다.
+        if pool.count == 1 { return first.meters <= 3000 ? first.place : nil }
+        return pool[1].meters >= first.meters * 1.5 + 500 ? first.place : nil
+    }
+
+    /// 자동 수신한 목적지로 안내를 시작한다. 이전 경유 경로가 남아 있으면 하단 바·자동 전송이
+    /// 새 목적지와 섞이지 않게 정리하고, 다음 샘플부터 이 목적지가 최신 전송 기록으로 안내된다.
+    private func applyCarDestination(carRaw: String, place: DestinationPlace, kind: StopKind,
+                                     matched: String, sample: VehicleSample) {
+        let record = model.adoptCarDestination(name: carRaw, place: place, kind: kind)
+        resetCarAdoptPending()
+        resetCarAdoptFailed()
+        carAdoptState.resolvingKey = ""
+        // 이전 경유 경로가 남아 있으면 하단 바·자동 전송이 새 목적지와 섞이므로 정리한다.
+        if model.hasActiveRoute || !model.activeRouteText.isEmpty || model.hasRouteStops {
+            model.clearPersistedRouteState(reason: "차에서 지정한 목적지 자동 수신")
+        }
+        guidanceArrivedGroupId = ""
+        guidanceHeldGroupId = ""
+        guidanceEndedGroupId = ""
+        guidanceCarConfirmedGroupId = record.groupId.uuidString
+        sessionCarConfirmedGroupIds.insert(record.groupId)
+        carDestinationMissingSince = nil
+        guidanceParkedAt = 0
+        if let origin = carDestinationOrigin(sample: sample) {
+            routeGuide.update(lat: origin.lat, lon: origin.lon,
+                              destinationName: record.placeName,
+                              destLat: record.latitude, destLon: record.longitude,
+                              apiKey: model.kakaoKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey,
+                              course: recentPhoneCourse,
+                              sessionKey: Self.guidanceSessionKey(record),
+                              suppressStartGuide: false)
+            guidanceGroupId = record.groupId.uuidString
+            guidanceUpdatedAt = sample.date.timeIntervalSince1970
+        }
+        model.appendLog("진단: 차 목적지 자동 수신 · 차='\(carRaw)' → \(place.name) (\(matched)) · "
+                        + String(format: "%.4f,%.4f", place.latitude, place.longitude)
+                        + " → 경로 안내 시작")
+    }
+
+    /// 자동 수신 실패(검색 결과 없음·모호). 같은 이름은 쿨다운 동안 다시 시도하지 않고
+    /// 지금 안내 중인 목적지가 차 목적지와 다르면 기존처럼 앱 안내를 접는다.
+    private func failCarDestinationAdoption(carRaw: String, reason: String, sample: VehicleSample) {
+        let key = Self.normalizedPlaceName(carRaw)
+        resetCarAdoptPending()
+        carAdoptState.resolvingKey = ""
+        carAdoptState.failedKey = key
+        carAdoptState.failedAt = sample.date
+        model.appendLog("진단: 차 목적지 자동 수신 실패 · 차='\(carRaw)' · \(reason) → 안전운행 모드 유지 · "
+                        + "\(Int(CarDestinationAdoptState.failureCooldown / 60))분 동안 재시도 안 함")
+        if let destination = latestDestination(), !destinationMatches(car: carRaw, record: destination) {
+            clearMismatchedGuidance(destination, carDestination: carRaw)
+        }
     }
 
     /// 차 목적지와 앱 안내 목적지가 다를 때 앱 안내만 조용히 정리한다.
     /// 안내를 끝난 것으로 표시하지도(guidanceHeldGroupId를 건드리지 않는다), 팝업을 띄우지도
     /// 않는다. 나중에 차에서 같은 목적지를 다시 잡으면 그대로 이어서 안내한다.
-    private func clearMismatchedGuidance(_ destination: SendRecord) {
+    private func clearMismatchedGuidance(_ destination: SendRecord, carDestination: String) {
         guidanceParkedAt = 0
         carDestinationMissingSince = nil
         // 화면에 떠 있는 앱 안내만 정리한다. 잠금화면은 차가 들고 있는 목적지를 그대로
         // 보여 주므로(update가 차 기준으로 맞춘다) 여기서 되풀이해 지우지 않는다.
         guard routeGuide.guide != nil || routePanelExpanded else { return }
+        // 0.8.9: 왜 앱 안내를 접었는지 진단 로그에 남긴다(그동안 조용히 지워 원인을 알 수 없었다).
+        model.appendLog("진단: 차 목적지 불일치 정리 · 차='\(carDestination)' 앱='\(destination.placeName)' → 앱 안내 접음")
         routePanelExpanded = false
         if routeGuide.guide != nil { routeGuide.clear() }
         #if canImport(ActivityKit)
@@ -2150,23 +2488,12 @@ struct DashboardView: View {
 
     /// 표기 차이를 걷어 낸 목적지 이름. 괄호 안은 지우고 공백·가운뎃점·마침표를 없앤다.
     private static func normalizedPlaceName(_ text: String) -> String {
-        var result = ""
-        var depth = 0
-        for ch in text.lowercased() {
-            if ch == "(" || ch == "[" || ch == "{" { depth += 1; continue }
-            if ch == ")" || ch == "]" || ch == "}" { depth = max(0, depth - 1); continue }
-            if depth > 0 { continue }
-            if ch.isWhitespace || "·.,-/\\'".contains(ch) { continue }
-            result.append(ch)
-        }
-        return result
+        PlaceNameNormalizer.normalized(text)
     }
 
     /// 띄어쓰기·구두점으로 나눈 두 글자 이상 단어.
     private static func placeTokens(_ text: String) -> [String] {
-        text.split(whereSeparator: { $0.isWhitespace || "·,./()[]{}\"'".contains($0) })
-            .map(String.init)
-            .filter { $0.count >= 2 }
+        PlaceNameNormalizer.tokens(text)
     }
 
     /// 차량이 지금 목적지를 들고 있는지. 비어 있는 문자열은 없는 것으로 본다.

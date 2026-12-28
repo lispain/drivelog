@@ -175,6 +175,8 @@ final class AppModel: ObservableObject {
     /// 앱 재시작 때 저장된 미전송 정차지가 이 시간(초)보다 오래됐으면 자동 재전송하지 않는다.
     private static let staleUnsentStopAutoRetryMaxAgeSeconds: TimeInterval = 6 * 3600
     var hasActiveRoute: Bool { !routeStops.isEmpty && routeIndex < routeStops.count - 1 }
+    /// 진행 중인 경유 경로(정차지 목록)가 남아 있는지(0.8.9 — 차 목적지 자동 수신 때 정리 판단).
+    var hasRouteStops: Bool { !routeStops.isEmpty }
 
     // MARK: 최종 목적지 ETA · 저장 경로 요약 · 폰 GPS fallback (0.7.182)
 
@@ -1873,13 +1875,83 @@ final class AppModel: ObservableObject {
         return latest
     }
 
+    /// 차에서 직접 지정한 목적지를 자동 수신해 안내용 전송 기록으로 등록한다(0.8.9).
+    /// - 사용자가 직접 보낸 기록처럼 최근 전송 목록·차계부 자동 연결에 섞이지 않게 `isCarAuto = true`로 남긴다.
+    /// - 이전에 자동 수신한 기록은 지워 목록이 불어나지 않게 한다.
+    /// - 이번 실행에서 사용자가 보낸 목록(sessionSentGroupIds)에는 넣지 않는다.
+    @discardableResult
+    func adoptCarDestination(name: String, place: DestinationPlace, kind: StopKind) -> SendRecord {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = SendRecord(
+            groupId: UUID(),
+            sentAt: Date(),
+            stopIndex: 0,
+            stopCount: 1,
+            isWaypoint: false,
+            autoSwitch: false,
+            purpose: .personal,
+            kind: kind,
+            placeName: trimmed.isEmpty ? place.name : trimmed,
+            roadAddress: place.roadAddress,
+            lotAddress: place.lotAddress,
+            latitude: place.latitude,
+            longitude: place.longitude,
+            isClient: false,
+            clientName: "",
+            isCarAuto: true
+        )
+        sendRecords.removeAll { $0.isCarAuto == true }
+        sendRecords.append(record)
+        Self.saveSendRecords(sendRecords)
+        return record
+    }
+
+    /// 차가 알려 준 목적지 이름과 앱에 저장된 즐겨찾기(집·회사·출퇴근 프리셋·최근 보낸 장소)를 대조한다(0.8.9).
+    /// 일치하면 카카오 검색보다 먼저 그 좌표를 그대로 쓴다.
+    func savedPlaceForCarDestination(raw: String) -> (place: DestinationPlace, kind: StopKind, matched: String)? {
+        let key = PlaceNameNormalizer.normalized(raw)
+        guard !key.isEmpty else { return nil }
+        func nameMatches(_ name: String) -> Bool {
+            let k = PlaceNameNormalizer.normalized(name)
+            guard !k.isEmpty else { return false }
+            if k == key { return true }
+            guard min(k.count, key.count) >= 2 else { return false }
+            return k.contains(key) || key.contains(k)
+        }
+        // 1) 집·회사 (별칭 '집'·'회사'·'사무실' 포함)
+        if let home = homePlace,
+           nameMatches(homeName) || key == "집" || nameMatches(homeAddress) {
+            return (home, .home, "집")
+        }
+        if let company = companyPlace,
+           nameMatches(companyName) || key == "회사" || key == "사무실" || nameMatches(companyAddress) {
+            return (company, .company, "회사")
+        }
+        // 2) 출퇴근 경로 즐겨찾기(프리셋)의 경유지
+        for defaultsKey in ["commuteRoutePresetJSON", "commuteRoutePresetHomeJSON"] {
+            guard let text = UserDefaults.standard.string(forKey: defaultsKey),
+                  let data = text.data(using: .utf8),
+                  let preset = try? JSONDecoder().decode(CommuteRoutePreset.self, from: data) else { continue }
+            for stop in preset.waypoints
+            where nameMatches(stop.place.name) || nameMatches(stop.place.roadAddress) || nameMatches(stop.place.lotAddress) {
+                return (stop.place, stop.kind == .place ? .place : stop.kind, "즐겨찾기 경로")
+            }
+        }
+        // 3) 최근 보낸 장소
+        for record in recentSendRecords
+        where nameMatches(record.placeName) || nameMatches(record.address) {
+            return (record.place, record.kind, "최근 보낸 장소")
+        }
+        return nil
+    }
+
     /// 주행 중 경유지를 끼워 넣을 때 쓸 현재 최종 목적지.
     /// 목적지 하나로 가는 중이면 마지막 전송 기록(최종 목적지)을 그대로
     /// 최종 목적지로 채워, 경유지만 검색해 추가하면 바로 전송할 수 있게 한다.
     /// 이미 경유 경로가 진행 중이거나 도착·안내 종료된 목적지는 채우지 않는다.
     func currentFinalStopForWaypoint() -> (stop: StopDraft, purpose: TripPurpose)? {
         guard !hasActiveRoute,
-              let record = sendRecordsDescending.first(where: { !$0.isWaypoint }),
+              let record = sendRecordsDescending.first(where: { !$0.isWaypoint && $0.isCarAuto != true }),
               Date().timeIntervalSince(record.sentAt) < 12 * 3600 else { return nil }
         let defaults = UserDefaults.standard
         let arrivedGroup = defaults.string(forKey: "guidanceArrivedGroupId") ?? ""
@@ -2019,6 +2091,7 @@ final class AppModel: ObservableObject {
         if let cached = cachedRecentSendRecords { return cached }
         let places = sendRecordsDescending.filter {
             $0.kind == .place
+                && $0.isCarAuto != true
                 && $0.isAutoRouteWaypoint != true
                 && !($0.isWaypoint && $0.placeName.hasPrefix("추천경로 경유지"))
         }
@@ -2119,7 +2192,7 @@ final class AppModel: ObservableObject {
     /// 주행 구간이 새로 확정되면 로그북에 반영하고,
     /// 구글 드라이브 연결 + 자동 백업 설정이 켜져 있으면 해당 월의 두 CSV를 백그라운드로 병합 업로드한다.
     private func handleFinalizedLeg(_ leg: TripLeg) {
-        logbook.sync(appLegs: [leg], sends: sendRecords,
+        logbook.sync(appLegs: [leg], sends: userSendRecords,
                      home: homePlace, company: companyPlace)
         appendLog("주행 구간 확정: \(String(format: "%.2f", leg.distanceKm))km")
         let ym = Self.yearMonth(for: leg.startAt)
@@ -2128,8 +2201,14 @@ final class AppModel: ObservableObject {
 
     /// 기록기(recorder)에 쌓인 앱 주행 구간 중 아직 로그북에 없는 구간을 모두 반영한다.
     func syncLogbookFromRecorder() {
-        logbook.sync(appLegs: legs, sends: sendRecords,
+        logbook.sync(appLegs: legs, sends: userSendRecords,
                      home: homePlace, company: companyPlace)
+    }
+
+    /// 사용자가 직접 보낸 전송 기록만. 차에서 자동 수신한 목적지(isCarAuto)는
+    /// 차계부·주행기록 이름 연결에 사용자가 보낸 것처럼 섞지 않는다(0.8.9).
+    var userSendRecords: [SendRecord] {
+        sendRecords.filter { $0.isCarAuto != true }
     }
 
     /// 앱 시작·포그라운드 복귀 시 백업. 데이터 있는 모든 월을 대상으로 한다.

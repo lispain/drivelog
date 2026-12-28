@@ -108,6 +108,9 @@ struct SendRecord: Identifiable, Codable {
     /// 카카오 추천경로에서 자동으로 잡은 경유지인지(0.8.4). 최근 전송 목록에서는 뺀다.
     /// 구버전 저장 기록에는 없을 수 있어 옵셔널이다.
     var isAutoRouteWaypoint: Bool? = nil
+    /// 차에서 직접 지정한 목적지를 자동 수신해 만든 안내인지(0.8.9).
+    /// 사용자가 직접 보낸 기록처럼 최근 전송·차계부 연결에 섞이지 않게 이 표시로 가른다.
+    var isCarAuto: Bool? = nil
 
     /// 차계부에 기록되는가 (업무용만).
     var logbookIncluded: Bool { purpose == .business }
@@ -120,6 +123,32 @@ struct SendRecord: Identifiable, Codable {
     var place: DestinationPlace {
         DestinationPlace(name: placeName, roadAddress: roadAddress,
                          lotAddress: lotAddress, latitude: latitude, longitude: longitude)
+    }
+}
+
+/// 목적지 이름 대조용 정규화(0.8.9).
+/// 차 목적지(`routeDestination`)와 앱 목적지 이름을 느슨하게 맞출 때(대시보드의 불일치 판정,
+/// 차 목적지 자동 수신의 저장된 장소 대조) 같은 규칙을 쓰도록 한곳에 둔다.
+enum PlaceNameNormalizer {
+    /// 표기 차이를 걷어 낸 목적지 이름. 괄호 안은 지우고 공백·가운뎃점·마침표를 없앤다.
+    static func normalized(_ text: String) -> String {
+        var result = ""
+        var depth = 0
+        for ch in text.lowercased() {
+            if ch == "(" || ch == "[" || ch == "{" { depth += 1; continue }
+            if ch == ")" || ch == "]" || ch == "}" { depth = max(0, depth - 1); continue }
+            if depth > 0 { continue }
+            if ch.isWhitespace || "·.,-/\\'".contains(ch) { continue }
+            result.append(ch)
+        }
+        return result
+    }
+
+    /// 띄어쓰기·구두점으로 나눈 두 글자 이상 단어.
+    static func tokens(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace || "·,./()[]{}\"'".contains($0) })
+            .map(String.init)
+            .filter { $0.count >= 2 }
     }
 }
 
