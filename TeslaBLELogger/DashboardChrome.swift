@@ -153,7 +153,10 @@ struct DashboardDestinationCardView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(Color.white.opacity(0.18))
-                    TurnIcon(symbol: nextSymbol, size: 38, weight: .bold)
+                    // 회전교차로 시계판은 가는 트랙 링이 있어 같은 38pt에서는 작아 보여, 이 아이콘만 46pt로 키운다(0.8.12).
+                    TurnIcon(symbol: nextSymbol,
+                             size: TurnSymbol.roundaboutHour(nextSymbol) != nil ? 46 : 38,
+                             weight: .bold)
                         .foregroundStyle(Color.white)
                 }
                 .frame(width: 72, height: 72)

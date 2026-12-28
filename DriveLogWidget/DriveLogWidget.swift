@@ -6,7 +6,8 @@ private func distText(_ m: Int) -> String {
     m >= 1000 ? String(format: "%.1f km", Double(m) / 1000) : "\(m) m"
 }
 private func guideIcon(_ g: String) -> String {
-    // 유턴은 SF Symbol 대신 한국식 세로 유턴(TurnIcon)으로 그린다.
+    // 회전교차로 출구 안내는 출구 시각을 담은 시계판 아이콘으로, 유턴은 한국식 세로 유턴(TurnIcon)으로 그린다.
+    if let hour = TurnSymbol.roundaboutHour(in: g) { return TurnSymbol.roundabout(hour: hour) }
     if g.contains("유턴") { return TurnSymbol.uturn }
     if g.contains("좌회전") || g.contains("왼쪽") { return "arrow.turn.up.left" }
     if g.contains("우회전") || g.contains("오른쪽") { return "arrow.turn.up.right" }
