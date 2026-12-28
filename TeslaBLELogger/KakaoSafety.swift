@@ -507,6 +507,8 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     private var guidanceActive = false
     /// 같은 목적지 makeTrip 실패 시 재시도 간격(초).
     private static let tripRetryInterval: TimeInterval = 15
+    /// 0.8.11: 경로 상세를 만들 때 본 SDK 경로(routesOnGuide) 구조 서명. 바뀔 때만 진단 로그를 남긴다.
+    private var lastRouteLegSignature = ""
 
     /// 추천경로 확인 팝업이 KNSDK를 먼저 초기화한 경우, 같은 키로 다시 initialize하지 않도록 기록한다.
     func noteInitializedExternally(key: String) {
@@ -1360,7 +1362,6 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         let route = guidance.routesOnGuide?.first
         let cur = routeGuide.curDirection
         let next = routeGuide.nextDirection
-        let directions = route?.mainDirectionList() ?? []
 
         // 경로상 거리(m). KNLocation.dist(to:)는 같은 경로 위 두 지점 사이의 경로 거리를 준다.
         func routeDistance(to direction: KNDirection?) -> Double? {
@@ -1414,24 +1415,113 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             }
         }
 
-        // 경로 상세 목록: KNRoute.mainDirectionList()의 주요 회전구간 중 지금 위치 이후 지점만.
+        // 경로 상세 목록: 지금 위치부터 최종 목적지까지 전체 여정의 주요 회전구간(0.8.11).
+        // 경유지가 있으면 routesOnGuide에 구간별 KNRoute가 여러 개 들어 있으므로, 모든 구간의
+        // mainDirectionList()를 순서대로 이어 붙여 최종 목적지까지 하나의 경로처럼 보여 준다.
+        // 경유지 지점 자체는 따로 표시하지 않는다.
         var steps: [RouteStep] = []
         var index = 0
-        for direction in directions {
-            index += 1
-            let code = Int(direction.rgCode.rawValue)
-            if code == 100 || code == 101 { continue }  // 출발·도착은 목록에서 뺀다
-            guard let distance = routeDistance(to: direction), distance > 15 else { continue }
-            let base = RouteGuide.guidanceText(rgCode: code, includeName: false)
-            let name = Self.directionName(nodeName: direction.nodeName, directionNames: direction.directionNames)
-            steps.append(RouteStep(id: index,
-                                   name: name.isEmpty ? base : name,
-                                   guidance: name.isEmpty ? "" : base,
-                                   guideType: nil,
-                                   distanceM: distance,
-                                   latitude: 0, longitude: 0,
-                                   symbol: RouteGuide.symbolName(rgCode: code)))
+        // 같은 출발·도착을 가진 경로(같은 구간의 대안 경로, 또는 전체 여정의 대안 경로)는 건너뛴다.
+        var legs: [(route: KNRoute, start: (x: Double, y: Double)?, end: (x: Double, y: Double)?)] = []
+        for candidate in (guidance.routesOnGuide ?? []) {
+            let start = Self.legEndpoint(of: candidate.mainDirectionList() ?? [], isEnd: false)
+            let end = Self.legEndpoint(of: candidate.mainDirectionList() ?? [], isEnd: true)
+            let duplicatesLeg = legs.contains { leg in
+                Self.sameEndpoints(start, end, leg.start, leg.end)
+            }
+            let duplicatesTrip = legs.count > 1
+                && Self.sameEndpoints(start, end, legs.first?.start, legs.last?.end)
+            if duplicatesLeg || duplicatesTrip { continue }
+            legs.append((candidate, start, end))
+        }
+        // 진단: 경유지가 있을 때 routesOnGuide가 어떤 구간으로 들어오는지 확인용(0.8.11).
+        let legSignature = legs.map { "\($0.route.totalDist)" }.joined(separator: ",")
+            + " / \(guidance.routesOnGuide?.count ?? 0)"
+        if legSignature != lastRouteLegSignature {
+            lastRouteLegSignature = legSignature
+            let counts = legs.map { ($0.route.mainDirectionList() ?? []).count }
+                .map { String($0) }.joined(separator: "+")
+            onLog?("진단: 경로 상세 구간 \(legs.count)개 · SDK 경로 \(guidance.routesOnGuide?.count ?? 0)개 · 구간별 회전 \(counts)")
+        }
+
+        // 앞 구간까지의 누적 거리. 다음 구간 지점 거리 = 이 값 + 그 구간 시작부터의 거리.
+        var baseDistance = 0.0
+        // 직전 구간의 마지막 안내. 구간 경계에서 같은 지점이 겹쳐 두 번 나오지 않게 하는 데 쓴다.
+        var previousLegLastStep: (name: String, guidance: String, symbol: String, distance: Double)?
+        for (legIndex, leg) in legs.enumerated() {
+            let legRoute = leg.route
+            let directions = legRoute.mainDirectionList() ?? []
+            // 이 구간 시작부터 회전 지점까지의 경로 거리.
+            // 첫 구간은 이 경로의 남은 거리 차이(지금 위치 → 회전 지점)로 구하고, 그 값이
+            // 유효하지 않으면 기존처럼 here.dist(to:)를 쓴다. 경유지가 있어도 같은 경로로
+            // 이어지는 구간(경유지 표시 1000을 포함한 한 경로)에서도 거리가 맞는다.
+            // 뒤 구간은 here와 다른 경로라 그 구간의 전체 거리에서 회전 지점부터 남은 거리를 뺀다.
+            func distanceWithinLeg(_ direction: KNDirection) -> Double {
+                let total = Double(legRoute.totalDist)
+                let remain = Double(legRoute.remainDist(from: direction.location))
+                if legIndex == 0 {
+                    let remainHere = Double(legRoute.remainDist(from: here))
+                    if remainHere > 0, remain >= 0, remain <= total + 50 {
+                        return max(0, remainHere - remain)
+                    }
+                    return max(0, Double(here.dist(to: direction.location)))
+                }
+                if total > 0, remain >= 0, remain <= total + 50 {
+                    return max(0, min(total, total - remain))
+                }
+                // 남은 거리를 못 구하면 이 구간 첫 지점에서의 거리로 대신한다.
+                if let anchor = Self.legEndpoint(of: directions, isEnd: false) {
+                    let pos = direction.location.pos
+                    return max(0, (pos.x - anchor.x) * (pos.x - anchor.x)
+                                 + (pos.y - anchor.y) * (pos.y - anchor.y)).squareRoot()
+                }
+                return 0
+            }
+
+            var legLastStep: (name: String, guidance: String, symbol: String, distance: Double)?
+            var legHasKeptStep = false
+            for direction in directions {
+                index += 1
+                let code = Int(direction.rgCode.rawValue)
+                // 출발·도착(100·101)과 경유지 지점(1000 이상)은 목록에 남기지 않는다.
+                if code == 100 || code == 101 || code >= 1000 { continue }
+                let within = distanceWithinLeg(direction)
+                let distance = legIndex == 0 ? within : baseDistance + within
+                guard distance > 15 else { continue }
+                let base = RouteGuide.guidanceText(rgCode: code, includeName: false)
+                let name = Self.directionName(nodeName: direction.nodeName, directionNames: direction.directionNames)
+                let displayName = name.isEmpty ? base : name
+                let guidanceText = name.isEmpty ? "" : base
+                let symbol = RouteGuide.symbolName(rgCode: code)
+                // 구간 경계에서 바로 앞 구간의 마지막 안내와 같은 지점이면 한 번만 보여 준다.
+                if !legHasKeptStep, let previous = previousLegLastStep,
+                   previous.name == displayName, previous.guidance == guidanceText,
+                   previous.symbol == symbol, abs(previous.distance - distance) <= 30 {
+                    continue
+                }
+                steps.append(RouteStep(id: index,
+                                       name: displayName,
+                                       guidance: guidanceText,
+                                       guideType: nil,
+                                       distanceM: distance,
+                                       latitude: 0, longitude: 0,
+                                       symbol: symbol))
+                legLastStep = (displayName, guidanceText, symbol, distance)
+                legHasKeptStep = true
+                if steps.count >= 40 { break }
+            }
+            if let legLastStep { previousLegLastStep = legLastStep }
             if steps.count >= 40 { break }
+            // 다음 구간의 거리 기준: 첫 구간은 지금 위치에서 이 구간 끝까지 남은 거리,
+            // 뒤 구간은 그 구간의 전체 길이. 둘 다 직전 안내 지점보다 뒤에 있게 맞춘다.
+            let legRemaining: Double
+            if legIndex == 0 {
+                let remain = Double(legRoute.remainDist(from: here))
+                legRemaining = remain > 0 ? remain : (steps.map(\.distanceM).max() ?? 0)
+            } else {
+                legRemaining = max(0, Double(legRoute.totalDist))
+            }
+            baseDistance = max(baseDistance + legRemaining, steps.last?.distanceM ?? 0)
         }
 
         let draft = SdkRouteGuide(
@@ -1467,6 +1557,30 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         return a.rgCode.rawValue == b.rgCode.rawValue
             && abs(a.location.pos.x - b.location.pos.x) < 1.0
             && abs(a.location.pos.y - b.location.pos.y) < 1.0
+    }
+
+    /// 구간(KNRoute)의 출발·도착 지점. 출발(100)·도착(101)·경유지(1000 이상) 표시를 먼저 찾고,
+    /// 없으면 목록의 첫·마지막 회전 지점을 쓴다.
+    private static func legEndpoint(of directions: [KNDirection], isEnd: Bool) -> (x: Double, y: Double)? {
+        let ordered = isEnd ? Array(directions.reversed()) : directions
+        if let marker = ordered.first(where: {
+            let code = Int($0.rgCode.rawValue)
+            return code == 100 || code == 101 || code >= 1000
+        }) {
+            return (marker.location.pos.x, marker.location.pos.y)
+        }
+        guard let edge = ordered.first else { return nil }
+        return (edge.location.pos.x, edge.location.pos.y)
+    }
+
+    /// 두 경로의 출발·도착 지점이 같은지(KATEC 약 50m 이내).
+    private static func sameEndpoints(_ aStart: (x: Double, y: Double)?,
+                                      _ aEnd: (x: Double, y: Double)?,
+                                      _ bStart: (x: Double, y: Double)?,
+                                      _ bEnd: (x: Double, y: Double)?) -> Bool {
+        guard let aStart, let aEnd, let bStart, let bEnd else { return false }
+        return abs(aStart.x - bStart.x) <= 50 && abs(aStart.y - bStart.y) <= 50
+            && abs(aEnd.x - bEnd.x) <= 50 && abs(aEnd.y - bEnd.y) <= 50
     }
 
     // MARK: KNGuidance_SafetyGuideDelegate
