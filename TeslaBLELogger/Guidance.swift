@@ -263,7 +263,8 @@ struct RoutePlannedStep {
 extension RouteGuide {
     /// 카카오 길찾기 guides[].type(없으면 안내 문구)에 맞는 TBT 화살표.
     /// 대시보드·내비 모드·PiP·위젯이 모두 이 함수 하나를 쓰고, 표시할 때는 `TurnIcon`을 거친다.
-    /// 유턴(3 또는 "유턴")만 SF Symbol이 아니라 세로 유턴 토큰(`TurnSymbol.uturn`)을 돌려준다.
+    /// 유턴(3 또는 "유턴")은 세로 유턴 토큰(`TurnSymbol.uturn`), 회전교차로(30~41·70~81 또는
+    /// "회전교차로 N시"·"로터리 N시")는 출구 시계판 토큰(`TurnSymbol.roundabout(hour:)`)을 돌려준다.
     static func symbolName(type: Int?, guidance: String) -> String {
         if let type {
             switch type {
@@ -275,7 +276,8 @@ extension RouteGuide {
             case 24, 25, 26: return "arrow.turn.down.left"
             case 5, 8, 11, 27, 28, 43, 46, 48, 82: return "arrow.up.left"
             case 6, 7, 9, 10, 12, 18, 19, 42, 44, 45, 47, 49, 83: return "arrow.up.right"
-            case 30...41, 70...81: return "arrow.triangle.2.circlepath"
+            case 30...41: return TurnSymbol.roundabout(hour: type - 29)   // 30=1시 … 41=12시
+            case 70...81: return TurnSymbol.roundabout(hour: type - 69)   // 70=1시 … 81=12시
             case 86: return "arrow.merge"
             case 0, 14, 15, 29, 84, 85, 300, 301: return "arrow.up"
             default: break
@@ -284,6 +286,8 @@ extension RouteGuide {
         // type이 없거나 목록에 없는 값이면 안내 문구로 폴백해 세분화한다.
         if guidance.contains("목적지") || guidance.contains("도착") { return "mappin.and.ellipse" }
         if guidance.contains("유턴") { return TurnSymbol.uturn }
+        // "회전교차로 11시"·"로터리 12시"처럼 출구 시각을 알 수 있으면 시계판 토큰을 쓴다.
+        if let hour = TurnSymbol.roundaboutHour(in: guidance) { return TurnSymbol.roundabout(hour: hour) }
         if guidance.contains("로터리") || guidance.contains("회전교차로") { return "arrow.triangle.2.circlepath" }
         if guidance.contains("합류") { return "arrow.merge" }
         // "11시"가 "1시"를 포함하므로 10·11시를 먼저 본다.
@@ -305,7 +309,8 @@ extension RouteGuide {
     // KNRGCode(KNSDKDef.h)를 앱의 기존 회전 아이콘과 한글 안내 문구로 빠짐없이 옮긴다.
     // 계기판 상단 TBT 배너·경로 상세·PiP·잠금화면이 내비 모드(KNNaviView)와 같은 회전을 그린다.
 
-    /// KNRGCode에 맞는 TBT 화살표. 유턴·회차지점은 세로 유턴 토큰(`TurnSymbol.uturn`)을 준다.
+    /// KNRGCode에 맞는 TBT 화살표. 유턴·회차지점은 세로 유턴 토큰(`TurnSymbol.uturn`),
+    /// 회전교차로(30~41·70~81)는 출구 시각을 담은 시계판 토큰(`TurnSymbol.roundabout(hour:)`)을 준다.
     static func symbolName(rgCode: Int) -> String {
         switch rgCode {
         case 101:
@@ -330,8 +335,8 @@ extension RouteGuide {
             case 7...9: return "arrow.turn.up.left"
             default: return TurnSymbol.uturn            // 6시 = 유턴
             }
-        case 30...41, 70...81:
-            return "arrow.triangle.2.circlepath"       // 회전교차로 · 로터리
+        case 30...41: return TurnSymbol.roundabout(hour: rgCode - 29)   // 회전교차로 1~12시
+        case 70...81: return TurnSymbol.roundabout(hour: rgCode - 69)   // 로터리 1~12시
         case 86:
             return "arrow.merge"                        // 합류
         default:
