@@ -480,7 +480,7 @@ struct DashboardSpeedCluster: View {
 
 /// 배터리 칸의 표시 상태(0.7.153 — 3단계에서 2단계로 정리). 탭할 때마다 두 상태를 오간다.
 ///  0: 현재 잔량 + 세로 5칸 막대 / `배터리`
-///  1: 현재 → 도착 예상 + 가로 게이지 바 / `배터리 · 도착 예상`
+///  1: 현재 → 도착 예상 + 가로 게이지 바 / `최종 도착 예상 배터리`
 enum DashboardBatteryDisplayMode: Int {
     case current = 0
     case arrivalWithGauge = 1
@@ -497,7 +497,7 @@ struct DashboardBatteryRowView: View {
     let rangeKm: Double?
     /// 차량 BLE `active_route_energy_at_arrival`에서 온 도착 예상 잔량(%). nil이면 표시하지 않는다.
     var arrivalPercent: Int? = nil
-    /// 도착 예상 대상 라벨(0.7.157). 예: "경유지 1 도착 예상", "최종 목적지 도착 예상(추정)".
+    /// 도착 예상 대상 라벨(0.7.157). 예: "경유지 1 도착 예상 배터리", "최종 도착 예상 배터리".
     var arrivalLabel: String? = nil
     /// 0 현재 · 1 도착 예상 + 가로 게이지.
     var displayMode: Int = DashboardBatteryDisplayMode.current.rawValue
@@ -721,7 +721,7 @@ struct DashboardBatteryRowView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(DriveTheme.textSecondary)
             case .arrivalWithGauge:
-                Text(arrivalLabel ?? "배터리 · 도착 예상")
+                Text(arrivalLabel ?? "도착 예상 배터리")
                     .font(.system(size: 12))
                     .foregroundStyle(DriveTheme.textSecondary)
             }
@@ -736,7 +736,7 @@ struct DashboardBatteryRowView: View {
         case .current:
             return "배터리 \(percent.map { "\($0)%" } ?? "-")"
         case .arrivalWithGauge:
-            return "배터리 \(percent.map { "\($0)%" } ?? "-"), \(arrivalLabel ?? "도착 예상") \(arrivalPercent ?? 0)%"
+            return "배터리 \(percent.map { "\($0)%" } ?? "-"), \(arrivalLabel ?? "도착 예상 배터리") \(arrivalPercent ?? 0)%"
         }
     }
 }

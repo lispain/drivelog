@@ -1629,7 +1629,7 @@ struct DashboardView: View {
         // 0.7.182: BLE 재연결 중·재시작 직후에는 마지막 정상 배터리·주행가능을 그대로 보여 준다.
         // 0.7.157: 탭하면 도착 예상 순환을 돈다. 기본(-1)은 '최종 목적지'이고,
         // 탭하면 최종 목적지 → 현재 → 경유지 1 → 경유지 2 → 최종 목적지로 순환한다.
-        // 현재 정차지는 차량 BLE 값, 뒤 정차지는 소모율 추정(라벨에 '추정' 표시).
+        // 현재 정차지는 차량 BLE 값, 뒤 정차지는 소모율 추정이다.
         let continuity = model.hasVehicleInfoVisible
         let stale = model.isShowingStaleDisplay
         let showsInfo = continuity || stale
@@ -1648,7 +1648,7 @@ struct DashboardView: View {
                                        rangeKm: showsInfo ? sample.rangeKm : nil,
                                        arrivalPercent: selected?.percent,
                                        arrivalLabel: selected.map {
-                                           $0.isEstimate ? "\($0.label) 도착 예상(추정)" : "\($0.label) 도착 예상"
+                                           $0.label == "최종 목적지" ? "최종 도착 예상 배터리" : "\($0.label) 도착 예상 배터리"
                                        },
                                        displayMode: mode) {
             guard !cycle.isEmpty else {
