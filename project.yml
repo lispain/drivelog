@@ -61,7 +61,7 @@ targets:
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "0.8.10"
-        CURRENT_PROJECT_VERSION: "235"
+        CURRENT_PROJECT_VERSION: "236"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # 카카오내비 풀 UI(KNNaviView) 헤더를 Swift에 노출(0.7.114)
         SWIFT_OBJC_BRIDGING_HEADER: TeslaBLELogger/Bridging-Header.h
@@ -87,7 +87,7 @@ targets:
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "0.8.10"
-        CURRENT_PROJECT_VERSION: "235"
+        CURRENT_PROJECT_VERSION: "236"
 schemes:
   TeslaBLELogger:
     build:
