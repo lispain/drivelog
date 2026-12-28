@@ -27,7 +27,10 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     func requestPermission() {
-        manager.requestAlwaysAuthorization()
+        // 0.8.10: 위치 권한은 '앱을 사용하는 동안'만 요청한다.
+        // 주행·기록·안내가 켜진 뒤에는 백그라운드 위치 모드(allowsBackgroundLocationUpdates)로
+        // 화면이 꺼지거나 다른 앱을 써도 위치를 계속 받는다.
+        manager.requestWhenInUseAuthorization()
     }
 
     /// 위치 업데이트를 켜거나 끄고, 필요 정밀도에 맞춰 CLLocationManager 설정을 바꾼다.
