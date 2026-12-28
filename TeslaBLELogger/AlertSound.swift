@@ -60,11 +60,9 @@ final class CallObserver: NSObject, CXCallObserverDelegate {
 }
 #endif
 
-// MARK: - 단속 알림음 (자체 생성)
+// MARK: - 과속 알림음 (자체 생성)
 //
 // 저작권 있는 음원을 복제하지 않고 사인파 비프를 직접 합성한다.
-// - 카메라 접근: 부드러운 2연 비프(880Hz) + 한국어 음성 안내 1회
-//   (800m 진입 시, 300m 이내에서 한 번 더 짧게)
 // - 제한속도 초과: 부드러운 2음 차임(딩-동, C5→G5)을 4초 간격 반복 + 진동(0.8.9),
 //   음성 "속도를 줄이세요"는 20초 간격으로만
 // 음성 안내는 AVSpeechSynthesizer(ko-KR)로 가능해 함께 구현했다.
@@ -85,8 +83,6 @@ final class AlertSound {
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
-    private var announcedKey: String?
-    private var announcedClose = false
     private var lastOverBeep: Date = .distantPast
     private var lastOverVoice: Date = .distantPast
 
@@ -117,21 +113,6 @@ final class AlertSound {
 
     // MARK: 공개 API
 
-    /// 단속 카메라가 안내 범위에 들어올 때/가까워질 때 호출한다. 중복 안내는 내부에서 막는다.
-    func cameraApproach(name: String, limitKmh: Int?, distanceM: Double) {
-        let key = "\(name)|\(limitKmh ?? 0)"
-        if announcedKey != key {
-            announcedKey = key
-            announcedClose = distanceM <= 300
-            beep(frequency: 880, count: 2, duration: 0.12, gap: 0.09)
-            let limitText = limitKmh.map { " 제한속도 \($0)킬로미터입니다." } ?? ""
-            speak("전방에 \(name)가 있습니다.\(limitText)")
-        } else if !announcedClose, distanceM <= 300 {
-            announcedClose = true
-            beep(frequency: 880, count: 2, duration: 0.12, gap: 0.09)
-        }
-    }
-
     /// 제한속도 초과 상태일 때 반복 호출해도 내부 간격으로 조절된다.
     /// force=true면 경고가 켜지는 순간이라 간격과 무관하게 바로 울린다(0.7.135).
     /// 0.8.9: 1320Hz 단음 3연 비프 대신 부드러운 2음 차임(딩-동, C5→G5)을 울린다.
@@ -156,12 +137,6 @@ final class AlertSound {
         lastOverVoice = .distantPast
     }
 
-    /// 안내가 끝나면 다음 카메라를 새로 안내할 수 있게 초기화한다.
-    func cameraCleared() {
-        announcedKey = nil
-        announcedClose = false
-    }
-
     /// 통화가 시작되면 진행 중인 비프·음성을 바로 멈춘다(설정은 그대로 둔다).
     func stopSpeaking() {
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
@@ -170,20 +145,6 @@ final class AlertSound {
     }
 
     // MARK: 비프 합성
-
-    private func beep(frequency: Double, count: Int, duration: Double, gap: Double) {
-        // 통화 중에는 내비 음성 안내를 울리지 않는다.
-        guard !CallState.isOnCall else { return }
-        // 과속 단속 경고(마스터)가 꺼져 있으면 비프를 울리지 않는다.
-        // (0.7.69부터 단속 경고음은 과속 단속 경고에 통합됐다)
-        guard DriveSettings.cameraAlerts else { return }
-        // 0.7.182: 오디오 세션 준비·버퍼 생성·재생 중 어느 단계가 실패해도 로그만 남기고 건너뛴다.
-        // (AVAudioPlayerNode를 쓰지 않으므로 ObjC 예외로 앱이 종료되는 일이 없다)
-        guard let data = makeWavData(frequency: frequency, count: count,
-                                     duration: duration, gap: gap),
-              prepareAudioSession() else { return }
-        playWav(data)
-    }
 
     /// 과속 경고음(0.8.9): 부드러운 2음 차임(딩-동, C5 523.25Hz → G5 783.99Hz).
     /// 통화 중 차단·마스터 설정(cameraAlerts)·볼륨(alertVolume) 조건은 기존 비프와 같다.
@@ -218,27 +179,6 @@ final class AlertSound {
         } catch {
             return false
         }
-    }
-
-    /// 비프를 16비트 모노 PCM WAV 데이터로 합성한다.(클릭 노이즈 방지용 페이드 인/아웃 포함)
-    private func makeWavData(frequency: Double, count: Int, duration: Double, gap: Double) -> Data? {
-        let sampleRate = 44_100
-        let toneFrames = Int(Double(sampleRate) * duration)
-        let gapFrames = Int(Double(sampleRate) * gap)
-        let totalFrames = count * toneFrames + max(0, count - 1) * gapFrames
-        guard totalFrames > 0 else { return nil }
-        var samples = [Int16](repeating: 0, count: totalFrames)
-        for beepIndex in 0..<count {
-            let start = beepIndex * (toneFrames + gapFrames)
-            for frame in 0..<toneFrames {
-                let t = Double(frame) / Double(sampleRate)
-                let envelope = min(1.0, min(Double(frame), Double(toneFrames - frame))
-                    / (Double(sampleRate) * 0.01))
-                let value = max(-1.0, min(1.0, sin(2 * .pi * frequency * t) * 0.5 * envelope))
-                samples[start + frame] = Int16(value * 32767)
-            }
-        }
-        return Self.wavData(from: samples, sampleRate: sampleRate)
     }
 
     /// 부드러운 2음 차임을 16비트 모노 PCM WAV로 합성한다(0.8.9).
@@ -343,7 +283,7 @@ final class AlertSound {
 // AppModel이 BLE 샘플·폰 GPS 콜백마다 update를 불러 판정하고,
 // 켜지는 순간 앱 비프를 울리고 켜져 있는 동안 4초 간격으로 반복한다.
 // 카카오 SDK 과속 경고음(.alert)은 KakaoSafety에서 차단하므로 이중으로 울리지 않고,
-// 카메라 접근 멘트(.safety)는 그대로 유지된다. OSM 대체 경로도 이 판정만 쓴다.
+// 카메라 접근 멘트(.safety)는 그대로 유지된다.
 
 @MainActor
 final class OverSpeedWarning: ObservableObject {

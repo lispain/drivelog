@@ -5,48 +5,6 @@ import CoreLocation
 import ActivityKit
 #endif
 
-/// 현재 도로 제한속도 조회 (OpenStreetMap Overpass, 무료).
-/// 단속 카메라 안내는 Guidance.swift의 SpeedCameraService가 담당한다.
-@MainActor
-final class SpeedLimitService: ObservableObject {
-    /// PiP 타이머가 대시보드 뷰 없이 직접 읽을 수 있게 공유한다.
-    static let shared = SpeedLimitService()
-    @Published var limitKmh: Int?
-    private var lastFetch: Date = .distantPast
-    private var lastLat = 0.0, lastLon = 0.0
-
-    /// BLE 연결이 끊겼을 때('연결 대기 중') 도로 제한속도 표시도 비운다(0.7.120).
-    /// 다시 연결되면 update가 바로 다시 조회한다.
-    func clear() {
-        if limitKmh != nil { limitKmh = nil }
-        lastFetch = .distantPast
-    }
-
-    func update(lat: Double, lon: Double) {
-        let moved = abs(lat - lastLat) + abs(lon - lastLon)
-        guard Date().timeIntervalSince(lastFetch) > 20, moved > 0.002 || limitKmh == nil else { return }
-        lastFetch = Date(); lastLat = lat; lastLon = lon
-        Task {
-            let query = "[out:json];way(around:60,\(lat),\(lon))[maxspeed];out tags 5;"
-            guard let url = URL(string: "https://overpass-api.de/api/interpreter") else { return }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.httpBody = "data=\(query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")".data(using: .utf8)
-            request.timeoutInterval = 10
-            guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let elements = json["elements"] as? [[String: Any]] else { return }
-            for element in elements {
-                if let tags = element["tags"] as? [String: String],
-                   let raw = tags["maxspeed"], let value = Int(raw.filter(\.isNumber)), value > 0 {
-                    if self.limitKmh != value { self.limitKmh = value }
-                    return
-                }
-            }
-        }
-    }
-}
-
 #if canImport(ActivityKit)
 /// 다른 앱 위 표시(Live Activity) 관리자.
 /// 예전에는 DashboardView 구조체 안에 있어서 화면이 다시 그려질 때마다
@@ -116,7 +74,7 @@ final class LiveActivityManager: ObservableObject {
         ensure(state: state, reason: reason, force: true)
     }
 
-    func update(sample: VehicleSample, speedLimit: Int?, guide: RouteGuide?, camera: CameraAlert?) {
+    func update(sample: VehicleSample, guide: RouteGuide?, camera: CameraAlert?) {
         // 차가 목적지를 들고 있으면 잠금화면 목적지는 차 기준으로 맞춘다.
         // (앱이 보낸 이름과 달라도, 지금 실제로 안내 중인 목적지가 맞다)
         if let guide, !guide.destinationName.isEmpty {
@@ -134,7 +92,8 @@ final class LiveActivityManager: ObservableObject {
             return
         }
         var state = merged(state: lastState, sample: sample)
-        if let speedLimit { state.speedLimitKmh = speedLimit }
+        // 제한속도 표시는 단속 카메라의 제한속도만 쓴다(카메라가 없으면 비운다).
+        state.speedLimitKmh = camera?.limitKmh ?? 0
         if let guide {
             state.destination = guide.destinationName
             state.minutesToArrival = Int(guide.durationSec / 60)
@@ -465,10 +424,8 @@ struct DashboardView: View {
     @EnvironmentObject var model: AppModel
     /// 앱이 앞에 있는 동안만 자동 잠금을 막기 위해 본다.
     @Environment(\.scenePhase) private var scenePhase
-    // 단속·제한속도 서비스는 AppModel이 샘플마다 구동하는 공유 인스턴스를 본다.
+    // 단속 안내는 AppModel이 샘플마다 구동하는 카카오 안전운행 공유 인스턴스를 본다.
     // (백그라운드 PiP 갱신이 대시보드 뷰에 의존하지 않게 하기 위함)
-    @ObservedObject private var speedLimit = SpeedLimitService.shared
-    @ObservedObject private var speedCamera = SpeedCameraService.shared
     @ObservedObject private var kakaoSafety = KakaoSafetyService.shared
     /// 과속 깜빡임은 경고음과 같은 단일 판정(설정 퍼센트)을 본다(0.7.135).
     @ObservedObject private var overSpeedWarning = OverSpeedWarning.shared
@@ -671,7 +628,7 @@ struct DashboardView: View {
             guard let sample = model.lastSample else { return }
             updateGuidanceExpiry(sample: sample)
             if let lat = sample.latitude, let lon = sample.longitude {
-                // 카카오 단속·제한속도·OSM 카메라는 AppModel.onSample이 구동한다.
+                // 카카오 단속 안내는 AppModel.onSample이 구동한다.
                 // 차가 다른 목적지를 들고 있으면 guidedDestination이 nil을 돌려준다(정리).
                 // 접어 둔 그룹은 updateGuidanceExpiry가 차 목적지 생존을 확인해 풀어 준 뒤에만
                 // 다시 안내한다(팝업 없이 이어서).
@@ -693,7 +650,7 @@ struct DashboardView: View {
                 }
             }
             #if canImport(ActivityKit)
-            liveActivity.update(sample: sample, speedLimit: speedLimit.limitKmh,
+            liveActivity.update(sample: sample,
                                 guide: routeGuide.guide,
                                 camera: activeCamera)
             #endif
@@ -1609,61 +1566,48 @@ struct DashboardView: View {
             DashboardSpeedCluster(highlightedGear: gearLabel(sample),
                                   speedText: showsSpeed ? "\(Int(speed))" : "-",
                                   speedColor: over ? DriveTheme.red : Color.white)
-            // 제한속도는 내비처럼 표지판으로 우측 하단에 크게 띄우고,
-            // 앞에 단속 카메라가 잡혀 있으면 표지판 바로 아래에 남은 거리 배지를 붙인다.
-            // 표지판 값(카메라·도로 제한속도)이 없어도 카메라가 잡히면 배지만은 보여 준다.
-            if limitSignKmh != nil || activeCamera != nil {
+            // 단속 카메라가 잡혀 있으면 카메라 제한속도 표지판과 남은 거리 배지를
+            // 우측 하단에 띄운다. 카메라가 없으면 표지판을 비운다.
+            if let camera = activeCamera {
                 Group {
-                    if let camera = activeCamera {
-                        if camera.isSection {
-                            // 0.7.130: 구간단속은 평균속도 상자와 구간 표지판(+남은 거리)을
-                            // 각각 독립된 위치·크기로 그린다(표지판이 상자 위에 겹쳐 보이게 순서 유지).
-                            let avgPlacement = DriveSettings.cameraPlacement(.sectionAvg)
-                            CameraSectionAvgBox(
-                                avgSpeedKmh: camera.sectionAvgSpeedKmh,
-                                diameter: CameraAlertKind.sectionAvg.baseDiameter
-                                    * CGFloat(avgPlacement.scale) / 100)
-                                .padding(.trailing, 4)
-                                .padding(.bottom, 18)
-                                .offset(x: CGFloat(avgPlacement.dx), y: CGFloat(avgPlacement.dy))
-                            let placement = DriveSettings.cameraPlacement(.section)
-                            CameraAlertIcon(
-                                limitKmh: camera.limitKmh ?? limitSignKmh,
-                                distanceM: Double(camera.sectionRemainM ?? Int(camera.distanceM)),
-                                isSection: true,
-                                isBackward: false,
-                                diameter: CameraAlertKind.section.baseDiameter
-                                    * CGFloat(placement.scale) / 100,
-                                showsSectionHeader: false)
-                                .padding(.trailing, 4)
-                                .padding(.bottom, 18)
-                                .offset(x: CGFloat(placement.dx), y: CGFloat(placement.dy))
-                        } else {
-                            // 단속 중: 종류별 확정 아이콘(일반/후면 + 남은 거리 배지).
-                            // 위쪽 단속 카드는 두지 않고 속도 게이지 오른쪽 아래에만 표시한다.
-                            // 0.7.128: 크기·위치는 종류별 설정 값을 따른다.
-                            let kind = cameraAlertKind(camera)
-                            let placement = cameraPlacement(camera)
-                            CameraAlertIcon(
-                                limitKmh: camera.limitKmh ?? limitSignKmh,
-                                distanceM: camera.distanceM,
-                                isSection: false,
-                                isBackward: camera.isBackward,
-                                sectionAvgSpeedKmh: nil,
-                                diameter: kind.baseDiameter * CGFloat(placement.scale) / 100)
-                                .padding(.trailing, 5)
-                                .padding(.bottom, 18)
-                                .offset(x: CGFloat(placement.dx), y: CGFloat(placement.dy))
-                        }
-                    } else if let limit = limitSignKmh {
-                        // 단속이 아닐 때는 도로 제한속도 표지판만. 제한속도도 같은 방식으로
-                        // 저장된 크기·오프셋을 적용한다(0.7.128).
-                        let placement = DriveSettings.cameraPlacement(.limitSign)
-                        CameraAlertIcon(limitKmh: limit,
-                                        diameter: CameraAlertKind.limitSign.baseDiameter
-                                            * CGFloat(placement.scale) / 100)
-                            .padding(.trailing, 2)
-                            .padding(.bottom, 2)
+                    if camera.isSection {
+                        // 0.7.130: 구간단속은 평균속도 상자와 구간 표지판(+남은 거리)을
+                        // 각각 독립된 위치·크기로 그린다(표지판이 상자 위에 겹쳐 보이게 순서 유지).
+                        let avgPlacement = DriveSettings.cameraPlacement(.sectionAvg)
+                        CameraSectionAvgBox(
+                            avgSpeedKmh: camera.sectionAvgSpeedKmh,
+                            diameter: CameraAlertKind.sectionAvg.baseDiameter
+                                * CGFloat(avgPlacement.scale) / 100)
+                            .padding(.trailing, 4)
+                            .padding(.bottom, 18)
+                            .offset(x: CGFloat(avgPlacement.dx), y: CGFloat(avgPlacement.dy))
+                        let placement = DriveSettings.cameraPlacement(.section)
+                        CameraAlertIcon(
+                            limitKmh: camera.limitKmh,
+                            distanceM: Double(camera.sectionRemainM ?? Int(camera.distanceM)),
+                            isSection: true,
+                            isBackward: false,
+                            diameter: CameraAlertKind.section.baseDiameter
+                                * CGFloat(placement.scale) / 100,
+                            showsSectionHeader: false)
+                            .padding(.trailing, 4)
+                            .padding(.bottom, 18)
+                            .offset(x: CGFloat(placement.dx), y: CGFloat(placement.dy))
+                    } else {
+                        // 단속 중: 종류별 확정 아이콘(일반/후면 + 남은 거리 배지).
+                        // 위쪽 단속 카드는 두지 않고 속도 게이지 오른쪽 아래에만 표시한다.
+                        // 0.7.128: 크기·위치는 종류별 설정 값을 따른다.
+                        let kind = cameraAlertKind(camera)
+                        let placement = cameraPlacement(camera)
+                        CameraAlertIcon(
+                            limitKmh: camera.limitKmh,
+                            distanceM: camera.distanceM,
+                            isSection: false,
+                            isBackward: camera.isBackward,
+                            sectionAvgSpeedKmh: nil,
+                            diameter: kind.baseDiameter * CGFloat(placement.scale) / 100)
+                            .padding(.trailing, 5)
+                            .padding(.bottom, 18)
                             .offset(x: CGFloat(placement.dx), y: CGFloat(placement.dy))
                     }
                 }
@@ -1797,7 +1741,7 @@ struct DashboardView: View {
                 // '카카오 단속 안내 중'은 맨 윗줄에 붙고, 연결/오류 안내만 여기에 남긴다.
                 Text(kakaoSafety.statusText)
             } else if model.kakaoNativeKey.isEmpty {
-                Text("카카오 단속 안내는 설정에서 네이티브 앱 키를 넣으면 켜져요. 지금은 지도 데이터로 안내 중이에요.")
+                Text("카카오 단속 안내는 설정에서 네이티브 앱 키를 넣으면 켜져요.")
             }
         }
         .font(.system(size: 12))
@@ -1815,14 +1759,7 @@ struct DashboardView: View {
     /// 지금 화면에 띄울 단속 카메라 안내 (설정이 꺼져 있거나 BLE 미연결이면 nil).
     private var activeCamera: CameraAlert? {
         guard cameraAlerts, model.isDrivingContinuity else { return nil }
-        return kakaoSafety.alert ?? speedCamera.alert
-    }
-
-    /// 제한속도 표지판에 쓸 값. 단속 구간이면 카메라 제한속도, 아니면 도로 제한속도.
-    private var limitSignKmh: Int? {
-        guard model.isDrivingContinuity || model.isShowingStaleDisplay else { return nil }
-        if let limit = activeCamera?.limitKmh { return limit }
-        return speedLimit.limitKmh ?? model.cachedLimitKmh
+        return kakaoSafety.alert
     }
 
     private var lastLeg: TripLeg? {
@@ -2506,7 +2443,7 @@ struct DashboardView: View {
 
 
     private func isOverLimit(_ sample: VehicleSample) -> Bool {
-        guard let limit = speedLimit.limitKmh else { return false }
+        guard let limit = activeCamera?.limitKmh else { return false }
         return displayedSpeed(sample) >= Double(limit) * overSpeedFactorValue
     }
 

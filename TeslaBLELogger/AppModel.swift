@@ -432,7 +432,7 @@ final class AppModel: ObservableObject {
     // MARK: 마지막 정상 주행 표시 상태 복원 (0.7.182)
 
     /// 마지막 정상 주행 표시 상태. 다른 앱에 다녀오거나 iOS가 앱을 재시작해 BLE가 끊긴 동안
-    /// 첫 샘플이 오기 전에도 속도·기어·배터리·남은 거리/도착 시각·제한속도를 바로 보여 준다.
+    /// 첫 샘플이 오기 전에도 속도·기어·배터리·남은 거리/도착 시각을 바로 보여 준다.
     struct DriveDisplaySnapshot: Codable {
         var savedAt: Date
         var speedKmh: Double?
@@ -446,13 +446,10 @@ final class AppModel: ObservableObject {
         var routeEnergyAtArrival: Double?
         var latitude: Double?
         var longitude: Double?
-        var limitKmh: Int?
     }
     private static let displaySnapshotKey = "driveDisplaySnapshot"
     /// 복원한 마지막 표시 상태(30분 이내만). 새 BLE 샘플이 오면 비운다.
     @Published private(set) var restoredDisplaySnapshot: DriveDisplaySnapshot?
-    /// 마지막으로 화면에 보였던 제한속도(BLE 재연결 중 fallback).
-    @Published private(set) var cachedLimitKmh: Int?
     private var lastSnapshotSaveAt = Date.distantPast
     /// 너무 오래된 상태를 현재처럼 보여 주지 않는다.
     private static let displaySnapshotMaxAge: TimeInterval = 30 * 60
@@ -487,7 +484,6 @@ final class AppModel: ObservableObject {
               let snapshot = try? JSONDecoder().decode(DriveDisplaySnapshot.self, from: data),
               Date().timeIntervalSince(snapshot.savedAt) < Self.displaySnapshotMaxAge else { return }
         restoredDisplaySnapshot = snapshot
-        cachedLimitKmh = snapshot.limitKmh
     }
 
     /// 마지막 정상 표시 상태를 저장한다. 연결 중에는 2초에 한 번만 쓴다.
@@ -495,8 +491,6 @@ final class AppModel: ObservableObject {
         let now = Date()
         guard force || now.timeIntervalSince(lastSnapshotSaveAt) >= 2 else { return }
         lastSnapshotSaveAt = now
-        let limit = SpeedLimitService.shared.limitKmh
-        if cachedLimitKmh != limit { cachedLimitKmh = limit }
         let snapshot = DriveDisplaySnapshot(
             savedAt: now, speedKmh: sample.speedKmh, gear: sample.gear,
             batteryPercent: sample.batteryPercent, rangeKm: sample.rangeKm,
@@ -504,8 +498,7 @@ final class AppModel: ObservableObject {
             routeMinutesToArrival: sample.routeMinutesToArrival,
             routeKmToArrival: sample.routeKmToArrival,
             routeEnergyAtArrival: sample.routeEnergyAtArrival,
-            latitude: sample.latitude, longitude: sample.longitude,
-            limitKmh: limit)
+            latitude: sample.latitude, longitude: sample.longitude)
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: Self.displaySnapshotKey)
         }
@@ -666,7 +659,7 @@ final class AppModel: ObservableObject {
     /// 잠금화면/PiP 단속 표시를 멈추고, 차에 다시 타서 샘플이 들어오면 자동으로 재개한다.
     /// 주행 중 일시 공백(0.7.125)에는 isDrivingContinuity를 true로 유지해 속도·기어·
     /// 단속 안내·잠금화면 Live Activity를 끊지 않는다. 반대로 하차 판정으로 false가 될 때만
-    /// 단속·제한속도·Live Activity를 정리한다.
+    /// 단속·Live Activity를 정리한다.
     private func setBLESampleFresh(_ fresh: Bool, continuity: Bool) {
         let freshChanged = isBLESampleFresh != fresh
         let continuityChanged = isDrivingContinuity != continuity
@@ -681,9 +674,6 @@ final class AppModel: ObservableObject {
         guard continuityChanged, !continuity else { return }
         // 연결 대기 중(하차): 과속 경고(깜빡임·경고음)도 바로 끈다(0.7.135).
         OverSpeedWarning.shared.reset()
-        // 연결 대기 중(하차): OSM 단속·도로 제한속도도 비우고, 잠금화면 단속 배지도 바로 지운다.
-        SpeedCameraService.shared.suspendForDisconnect()
-        SpeedLimitService.shared.clear()
         #if canImport(ActivityKit)
         // BLE가 끊기면('연결 대기 중') lastSample 유무와 무관하게 잠금화면 Live Activity
         // (옛 목적지·주행 카드)를 OS 목록까지 즉시 정리한다(0.7.122).
@@ -826,7 +816,6 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
         recorder.onLog = { [weak self] message in self?.appendLog(message) }
         KakaoSafetyService.shared.onLog = { [weak self] message in self?.appendLog(message) }
-        SpeedCameraService.shared.onLog = { [weak self] message in self?.appendLog(message) }
         RouteGuideService.shared.onLog = { [weak self] message in self?.appendLog(message) }
         service.onStatusChange = { [weak self] status in
             guard let self else { return }
@@ -909,17 +898,11 @@ final class AppModel: ObservableObject {
             if let lat = sample.latitude, let lon = sample.longitude {
                 self.accumulateRouteTrackedDistance(lat: lat, lon: lon)
             }
-            // 화면 밖 표시(PiP)용 공유 상태와 단속·제한속도 서비스를 여기서 구동한다.
+            // 화면 밖 표시(PiP)용 공유 상태와 카카오 단속 안내를 여기서 구동한다.
             // 대시보드 뷰가 떠 있지 않거나 앱이 백그라운드여도 갱신이 이어진다.
             DriveLiveState.shared.updateVehicleSpeed(sample.speedKmh)
             if let lat = sample.latitude, let lon = sample.longitude {
                 KakaoSafetyService.shared.startIfNeeded(nativeKey: self.kakaoNativeKey)
-                SpeedLimitService.shared.update(lat: lat, lon: lon)
-                SpeedCameraService.shared.update(
-                    lat: lat, lon: lon,
-                    // 단속 판정도 화면·PiP와 같이 GPS 우선 속도를 쓴다.
-                    speedKmh: DriveLiveState.shared.displaySpeedKmh ?? sample.speedKmh,
-                    roadLimitKmh: SpeedLimitService.shared.limitKmh)
             }
             // 과속 깜빡임·경고음 단일 판정(설정 퍼센트)을 샘플마다 맞춘다(0.7.135).
             self.updateOverSpeedWarning(sampleSpeedKmh: sample.speedKmh)
@@ -950,13 +933,12 @@ final class AppModel: ObservableObject {
             // BLE 미연결('연결 대기 중')이면 잠금화면에도 단속 표시를 넘기지 않는다(0.7.120).
             // 주행 중 일시 공백(0.7.125)에는 isDrivingContinuity로 계속 넘긴다.
             var liveCamera: CameraAlert? = DriveSettings.cameraAlerts && self.isDrivingContinuity
-                ? (KakaoSafetyService.shared.alert ?? SpeedCameraService.shared.alert)
+                ? KakaoSafetyService.shared.alert
                 : nil
             // 잠금화면 과속 표시도 SDK 판정(onViolation)이 아니라 설정 퍼센트
             // 단일 판정을 따른다(0.7.135).
             liveCamera?.isOverSpeed = OverSpeedWarning.shared.isActive
             LiveActivityManager.shared.update(sample: sample,
-                                              speedLimit: SpeedLimitService.shared.limitKmh,
                                               guide: RouteGuideService.shared.guide,
                                               camera: liveCamera)
             #endif
@@ -1029,13 +1011,6 @@ final class AppModel: ObservableObject {
                         KakaoSafetyService.shared.startIfNeeded(nativeKey: self.kakaoNativeKey)
                     }
                     if self.isDrivingContinuity || self.hasPhoneDrivingFallback {
-                        SpeedLimitService.shared.update(lat: location.coordinate.latitude,
-                                                        lon: location.coordinate.longitude)
-                        SpeedCameraService.shared.update(
-                            lat: location.coordinate.latitude, lon: location.coordinate.longitude,
-                            speedKmh: DriveLiveState.shared.displaySpeedKmh
-                                ?? self.recentPhoneDrivingSpeedKmh,
-                            roadLimitKmh: SpeedLimitService.shared.limitKmh)
                         // GPS 속도가 바뀐 순간에도 판정이 바로 따라가게 한다(0.7.135).
                         self.updateOverSpeedWarning()
                     }
@@ -1052,14 +1027,14 @@ final class AppModel: ObservableObject {
     }
 
     /// 과속 경고 단일 판정(0.7.135): 깜빡임과 경고음이 같은 기준을 쓴다.
-    /// 기준은 사용자가 설정한 퍼센트 하나뿐이다. 단속 카메라(카카오 우선, 없으면 OSM)가
-    /// 잡힌 상태에서 표시 속도 >= 제한속도 × (1 + 설정 퍼센트)이면 경고가 켜지고,
+    /// 기준은 사용자가 설정한 퍼센트 하나뿐이다. 카카오 단속 카메라의 제한속도가 있는
+    /// 상태에서 표시 속도 >= 제한속도 × (1 + 설정 퍼센트)이면 경고가 켜지고,
     /// 켜지는 순간 앱 비프가 울리며 켜져 있는 동안 반복된다.
     /// BLE 샘플(주행 중 0.2초)과 폰 GPS 콜백 양쪽에서 불러 판정이 늦지 않게 한다.
     private func updateOverSpeedWarning(sampleSpeedKmh: Double? = nil) {
         guard DriveSettings.cameraAlerts, isDrivingContinuity || hasPhoneDrivingFallback,
-              let camera = KakaoSafetyService.shared.alert ?? SpeedCameraService.shared.alert,
-              let limit = camera.limitKmh ?? SpeedLimitService.shared.limitKmh,
+              let camera = KakaoSafetyService.shared.alert,
+              let limit = camera.limitKmh,
               let speed = DriveLiveState.shared.displaySpeedKmh ?? sampleSpeedKmh
                   ?? recentPhoneDrivingSpeedKmh else {
             OverSpeedWarning.shared.update(active: false, limitKmh: nil)
