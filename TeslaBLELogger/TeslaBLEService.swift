@@ -121,6 +121,8 @@ final class TeslaBLEService {
             resetKnownDriveCache()
         }
         shouldStayConnected = true
+        isIdleSleepPaused = false
+        idleSleepPausedVIN = nil
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             await self?.connectionLoop(vin: vin.uppercased())
@@ -129,6 +131,8 @@ final class TeslaBLEService {
 
     func stopLogging() {
         shouldStayConnected = false
+        isIdleSleepPaused = false
+        idleSleepPausedVIN = nil
         pollTask?.cancel()
         pollTask = nil
         vehicle?.disconnect()
@@ -139,6 +143,44 @@ final class TeslaBLEService {
         hasCachedChargeState = false
         resetKnownBatteryCache()
         status = .idle
+    }
+
+    /// 백그라운드 유휴 자동 절전 상태(0.8.15). 기록 의도(shouldStayConnected)와 캐시는 그대로 두고
+    /// 폴링·재연결 루프와 BLE 연결만 멈춘다. 복귀 시 resumeFromIdleSleep()이 같은 VIN으로 재개한다.
+    private(set) var isIdleSleepPaused = false
+    private var idleSleepPausedVIN: String?
+
+    /// 백그라운드 유휴 자동 절전: BLE 폴링·재연결 시도를 멈추고 남은 BLE 연결을 닫는다.
+    /// 기록 중이 아니면(shouldStayConnected == false) 할 일이 없어 아무것도 하지 않는다.
+    func pauseForIdleSleep() {
+        guard shouldStayConnected, !isIdleSleepPaused else { return }
+        isIdleSleepPaused = true
+        idleSleepPausedVIN = driveCacheVin
+        pollTask?.cancel()
+        pollTask = nil
+        vehicle?.disconnect()
+        connection?.close()
+        vehicle = nil
+        connection = nil
+        isDrivingPoll = false
+        hasCachedChargeState = false
+        resetKnownBatteryCache()
+        status = .info("백그라운드 절전 중")
+    }
+
+    /// 자동 절전 해제: 멈춰 둔 기록 세션을 같은 VIN으로 즉시 다시 시작한다.
+    func resumeFromIdleSleep() {
+        guard isIdleSleepPaused else { return }
+        isIdleSleepPaused = false
+        guard shouldStayConnected, let vin = idleSleepPausedVIN else {
+            idleSleepPausedVIN = nil
+            return
+        }
+        idleSleepPausedVIN = nil
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            await self?.connectionLoop(vin: vin)
+        }
     }
 
     /// 차를 깨운 뒤 다시 요청하기까지 기다리는 시간(예전 3초 → 1.5초).
@@ -181,7 +223,7 @@ final class TeslaBLEService {
     }
 
     private func connectionLoop(vin: String) async {
-        while shouldStayConnected, !Task.isCancelled {
+        while shouldStayConnected, !Task.isCancelled, !isIdleSleepPaused {
             do {
                 status = .connecting
                 let connection = try BLEConnection(vin: vin)
@@ -234,7 +276,7 @@ final class TeslaBLEService {
                 lastLocationFetchAt = .distantPast
 
                 var failures = 0
-                while shouldStayConnected, !Task.isCancelled {
+                while shouldStayConnected, !Task.isCancelled, !isIdleSleepPaused {
                     let turnStartedAt = Date()
                     do {
                         let fetched = try await fetchDataWithFallbacks(vehicle, attempt: failures)
@@ -267,6 +309,8 @@ final class TeslaBLEService {
                             try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
                         }
                     } catch {
+                        // 자동 절전·중지로 폴링을 멈춘 취소는 실패로 세지 않고 루프만 끝낸다(0.8.15).
+                        if Task.isCancelled || isIdleSleepPaused { break }
                         // 세션 단절 오류는 재시도·wake로 회복되지 않는다. 5회를 기다리지 않고
                         // 바로 외부 catch로 빠져 세션을 닫고 2초 뒤 재연결한다(0.7.125).
                         if Self.isSessionLossError(error) { throw error }
@@ -290,7 +334,7 @@ final class TeslaBLEService {
                     }
                 }
             } catch {
-                if shouldStayConnected {
+                if shouldStayConnected, !Task.isCancelled, !isIdleSleepPaused {
                     log("연결/조회 실패: \(error.localizedDescription)")
                     status = .failed("연결/조회 실패: \(error.localizedDescription). 2초 뒤 재시도")
                 }
@@ -302,7 +346,7 @@ final class TeslaBLEService {
                 isDrivingPoll = false
                 hasCachedChargeState = false
                 resetKnownBatteryCache()
-                if shouldStayConnected && !Task.isCancelled {
+                if shouldStayConnected, !Task.isCancelled, !isIdleSleepPaused {
                     try? await Task.sleep(nanoseconds: Self.reconnectDelayNanoseconds)
                 }
             }

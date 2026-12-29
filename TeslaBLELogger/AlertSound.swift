@@ -144,6 +144,13 @@ final class AlertSound {
         beepPlayer = nil
     }
 
+    /// 백그라운드 유휴 자동 절전(0.8.15): 재생 중인 비프·음성을 멈추고 오디오 세션을 반납한다.
+    /// 다음 경고음 때 prepareAudioSession()이 다시 활성화하므로 경고음 설정은 그대로 둔다.
+    func releaseAudioSessionForIdleSleep() {
+        stopSpeaking()
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
     // MARK: 비프 합성
 
     /// 과속 경고음(0.8.9): 부드러운 2음 차임(딩-동, C5 523.25Hz → G5 783.99Hz).
