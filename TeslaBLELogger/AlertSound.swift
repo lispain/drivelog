@@ -63,7 +63,7 @@ final class CallObserver: NSObject, CXCallObserverDelegate {
 // MARK: - 과속 알림음 (자체 생성)
 //
 // 저작권 있는 음원을 복제하지 않고 사인파 비프를 직접 합성한다.
-// - 제한속도 초과: 부드러운 2음 차임(딩-동, C5→G5)을 4초 간격 반복 + 진동(0.8.9),
+// - 제한속도 초과: 짧은 3음 차임(680→925→680Hz)을 4초 간격 반복 + 진동(0.8.9),
 //   음성 "속도를 줄이세요"는 20초 간격으로만
 // 음성 안내는 AVSpeechSynthesizer(ko-KR)로 가능해 함께 구현했다.
 // 오디오 세션은 .playback + .mixWithOthers라 무음 스위치와 무관하게 들리고,
@@ -115,7 +115,7 @@ final class AlertSound {
 
     /// 제한속도 초과 상태일 때 반복 호출해도 내부 간격으로 조절된다.
     /// force=true면 경고가 켜지는 순간이라 간격과 무관하게 바로 울린다(0.7.135).
-    /// 0.8.9: 1320Hz 단음 3연 비프 대신 부드러운 2음 차임(딩-동, C5→G5)을 울린다.
+    /// 0.8.17: 사용자 선택 3번 차임을 울린다.
     func overSpeed(limitKmh: Int?, force: Bool = false) {
         let now = Date()
         if force || now.timeIntervalSince(lastOverBeep) > 4 {
@@ -153,7 +153,7 @@ final class AlertSound {
 
     // MARK: 비프 합성
 
-    /// 과속 경고음(0.8.9): 부드러운 2음 차임(딩-동, C5 523.25Hz → G5 783.99Hz).
+    /// 과속 경고음(0.8.17): 680 → 925 → 680Hz 3음 차임.
     /// 통화 중 차단·마스터 설정(cameraAlerts)·볼륨(alertVolume) 조건은 기존 비프와 같다.
     private func overSpeedChime() {
         guard !CallState.isOnCall else { return }
@@ -188,39 +188,12 @@ final class AlertSound {
         }
     }
 
-    /// 부드러운 2음 차임을 16비트 모노 PCM WAV로 합성한다(0.8.9).
-    /// 1음 C5(523.25Hz) → 2음 G5(783.99Hz). 짧은 어택 뒤 지수 감쇠 엔벨로프로 울리고,
-    /// 2·3배음을 작게 섞어 종소리처럼 따뜻하게 만든 뒤 끝은 0으로 페이드해 클릭을 막는다.
+    /// 사용자 선택 3번 차임: 680 → 925 → 680Hz, 약 0.68초.
+    /// 동일한 샘플 음색을 WAV로 합성하고 기존 설정 볼륨으로 재생한다.
     private func makeChimeWavData() -> Data? {
         let sampleRate = 44_100
-        let notes: [(frequency: Double, duration: Double)] = [(523.25, 0.42), (783.99, 0.62)]
-        let gapFrames = Int(Double(sampleRate) * 0.03)
-        let noteFrames = notes.map { Int(Double(sampleRate) * $0.duration) }
-        let totalFrames = noteFrames.reduce(0, +) + gapFrames * max(0, notes.count - 1)
-        guard totalFrames > 0 else { return nil }
-        var samples = [Int16](repeating: 0, count: totalFrames)
-        var cursor = 0
-        for (index, note) in notes.enumerated() {
-            let frames = noteFrames[index]
-            let attackFrames = max(1.0, Double(sampleRate) * 0.012)
-            // 지수 감쇠: 2음은 조금 더 길게 울려 '동' 하는 여운을 남긴다.
-            let decayTau = note.duration * (index == 0 ? 0.26 : 0.30)
-            let releaseFrames = max(1, min(frames / 6, Int(Double(sampleRate) * 0.05)))
-            for frame in 0..<frames {
-                let t = Double(frame) / Double(sampleRate)
-                let attackEnv = min(1.0, Double(frame) / attackFrames)
-                let decayEnv = exp(-t / decayTau)
-                let releaseEnv: Double = frame >= frames - releaseFrames
-                    ? Double(frames - frame) / Double(releaseFrames) : 1.0
-                let envelope = attackEnv * decayEnv * releaseEnv
-                let phase = 2 * .pi * note.frequency * t
-                // 부드러운 배음 소량: 2배음 12%, 3배음 4%
-                let tone = sin(phase) + 0.12 * sin(2 * phase) + 0.04 * sin(3 * phase)
-                let value = max(-1.0, min(1.0, tone * 0.42 * envelope))
-                samples[cursor + frame] = Int16(value * 32767)
-            }
-            cursor += frames + gapFrames
-        }
+        let samples = OverSpeedChime.samples(sampleRate: sampleRate)
+        guard !samples.isEmpty else { return nil }
         return Self.wavData(from: samples, sampleRate: sampleRate)
     }
 

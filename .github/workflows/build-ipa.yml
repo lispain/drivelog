@@ -22,6 +22,11 @@ jobs:
           swiftc TeslaBLELogger/RouteDetailSupport.swift Tests/RouteDetailSmoke.swift -o "$RUNNER_TEMP/route-detail-smoke"
           "$RUNNER_TEMP/route-detail-smoke"
 
+      - name: Verify selected alert chime
+        run: |
+          swiftc TeslaBLELogger/OverSpeedChime.swift Tests/OverSpeedChimeSmoke.swift -o "$RUNNER_TEMP/overspeed-chime-smoke"
+          "$RUNNER_TEMP/overspeed-chime-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
