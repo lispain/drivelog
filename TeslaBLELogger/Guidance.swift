@@ -475,6 +475,13 @@ final class RouteGuideService: ObservableObject {
     /// PiP 타이머처럼 대시보드 뷰 밖에서도 경로 안내(TBT·도착 정보)를 읽을 수 있게 공유한다.
     static let shared = RouteGuideService()
 
+    // 최종 경로 상세는 읽기 전용. 실제 SDK 경로·카메라 필터·PiP/잠금화면에는 영향 없음.
+    private let detailOnly: Bool
+    private var detailFetchInFlight = false
+    private var detailFetchTask: Task<Void, Never>?
+    @Published private(set) var detailState = "최종 목적지까지 경로 조회 중…"
+    private(set) var detailPlanID: String?
+
     @Published var guide: RouteGuide? {
         // 목적지 없는 안전운행 모드의 단속 안내(KakaoSafetyService)가 실제 경로선 밖의
         // 진출 램프·옆길 카메라를 거를 수 있게, 안내 경로가 설정·갱신·해제(nil)될 때마다
@@ -483,7 +490,7 @@ final class RouteGuideService: ObservableObject {
         didSet {
             let oldPoints = oldValue?.routePoints ?? []
             let newPoints = guide?.routePoints ?? []
-            if RoutePoint.fingerprint(oldPoints) != RoutePoint.fingerprint(newPoints) {
+            if !detailOnly && RoutePoint.fingerprint(oldPoints) != RoutePoint.fingerprint(newPoints) {
                 ActiveRouteSafetyFilter.shared.setRoute(newPoints)
             }
         }
@@ -540,7 +547,8 @@ final class RouteGuideService: ObservableObject {
     /// 이 시간(초) 안에 갱신된 주행 방향만 origin angle로 보낸다.
     private static let courseFreshSeconds: TimeInterval = 15
 
-    init() {
+    init(detailOnly: Bool = false) {
+        self.detailOnly = detailOnly
         restService.onUpdate = { [weak self] seeds, note in
             guard let self else { return }
             self.restSeeds = seeds
@@ -551,11 +559,13 @@ final class RouteGuideService: ObservableObject {
             }
         }
         // 카카오내비 SDK 경로 안내 값이 바뀌면(0.7.117) 바로 TBT·남은 거리·도착 시간에 반영한다.
-        sdkCancellable = KakaoSafetyService.shared.$sdkGuide
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] sdk in
-                Task { @MainActor in self?.applySdkGuide(sdk) }
-            }
+        if !detailOnly {
+            sdkCancellable = KakaoSafetyService.shared.$sdkGuide
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] sdk in
+                    Task { @MainActor in self?.applySdkGuide(sdk) }
+                }
+        }
     }
 
     /// 카카오내비 SDK(KNGuidance) 경로 안내 값 반영(0.7.117).
@@ -597,16 +607,29 @@ final class RouteGuideService: ObservableObject {
     func update(lat: Double, lon: Double, destinationName: String,
                 destLat: Double, destLon: Double, apiKey: String, dataGoKrKey: String = "",
                 exDataKey: String = "", course: Double? = nil,
-                sessionKey: String? = nil, suppressStartGuide: Bool = false) {
-        guard !apiKey.isEmpty else { return }
+                sessionKey: String? = nil, suppressStartGuide: Bool = false,
+                detailPlan: AppModel.AutoSwitchDetailPlan? = nil) {
+        guard !detailOnly || detailPlan != nil else { return }
+        guard !apiKey.isEmpty else {
+            if detailOnly {
+                if detailPlanID != detailPlan?.id || guide != nil { clear() }
+                detailPlanID = detailPlan?.id
+                if detailState != "카카오 REST API 키가 필요해요" {
+                    detailState = "카카오 REST API 키가 필요해요"
+                }
+            }
+            return
+        }
         // 카카오 단속 안내(KNSDK)도 같은 목적지로 경로 주행(KNTrip) 모드를 쓰게 맞춘다.
         // 목적지가 바뀌면 새 KNTrip으로 전환하고, 도착·취소는 clear()에서 안전운행 모드로 돌린다.
         // sessionKey(자동 전환은 전송 그룹 ID, 그 밖에는 전송 그룹#정차지 단계)는 안내 시작 멘트 중복 재생 방지에 쓴다(0.7.147·0.7.155).
         // suppressStartGuide(자동 전환 다음 정차지)면 시작 멘트를 무조건 생략한다(0.8.4).
-        KakaoSafetyService.shared.setTripDestination(name: destinationName,
-                                                     latitude: destLat, longitude: destLon,
-                                                     sessionKey: sessionKey,
-                                                     suppressStartGuide: suppressStartGuide)
+        if !detailOnly {
+            KakaoSafetyService.shared.setTripDestination(name: destinationName,
+                                                         latitude: destLat, longitude: destLon,
+                                                         sessionKey: sessionKey,
+                                                         suppressStartGuide: suppressStartGuide)
+        }
         lastPosition = (lat, lon)
         // 카카오 길찾기 origin 형식 3(`${x},${y},angle=deg`, 0=북·시계방향, 0~360 정수)에 쓸
         // 주행 방향. 유효한 course(>=0)가 있으면 쓰고, 없으면 최근 10m 이상 이동한 방향으로 보완한다.
@@ -626,7 +649,7 @@ final class RouteGuideService: ObservableObject {
             lastCourse = derivedCourse
             lastCourseAt = Date()
         }
-        let key = "\(destLat),\(destLon)"
+        let key = detailPlan?.id ?? "\(destLat),\(destLon)"
         let moved = GeoMath.distanceM(lat1: fetchLat, lon1: fetchLon, lat2: lat, lon2: lon)
         // 실제 위치(폰 GPS·차량 위치)가 새로 들어왔는지. 0.2초 BLE 샘플이 같은 폰 GPS 좌표를
         // 다시 넘길 때는 보간 기준을 되돌리지 않고, 위치가 바뀐 경우에만 실제 경로 거리로 재동기화한다.
@@ -637,6 +660,13 @@ final class RouteGuideService: ObservableObject {
         // 오기 전까지 publish가 옛 polyline으로 옛 목적지를 다시 띄우던 문제 방지.
         if key != destinationKey {
             fetchGeneration += 1
+            detailFetchInFlight = false
+            detailFetchTask?.cancel()
+            detailFetchTask = nil
+            if detailOnly {
+                detailPlanID = detailPlan?.id
+                detailState = "최종 목적지까지 경로 조회 중…"
+            }
             guide = nil
             publishedKey = ""
             polyline = RoutePolyline()
@@ -665,7 +695,8 @@ final class RouteGuideService: ObservableObject {
                 offRouteOffsetM = offset
             }
         }
-        if key != destinationKey || moved > 300 || sinceFetch > 30 || offRouteReroute {
+        if key != destinationKey || ((!detailOnly || !detailFetchInFlight)
+            && (moved > 300 || sinceFetch > 30 || offRouteReroute)) {
             if offRouteReroute, moved <= 300, sinceFetch <= 30 {
                 onLog?("진단: 경로선 이탈 \(Int(offRouteOffsetM))m · \(String(format: "%.1f", sinceFetch))초 만에 재탐색")
             }
@@ -680,7 +711,7 @@ final class RouteGuideService: ObservableObject {
             fetchLon = lon
             fetchRoute(lat: lat, lon: lon, destinationName: destinationName, destLat: destLat,
                        destLon: destLon, apiKey: apiKey, dataGoKrKey: dataGoKrKey,
-                       exDataKey: exDataKey, originAngle: angle)
+                       exDataKey: exDataKey, originAngle: angle, key: key, detailPlan: detailPlan)
         }
         publish(lat: lat, lon: lon, resync: positionResync)
     }
@@ -692,6 +723,11 @@ final class RouteGuideService: ObservableObject {
 
     func clear() {
         fetchGeneration += 1
+        detailFetchInFlight = false
+        detailFetchTask?.cancel()
+        detailFetchTask = nil
+        detailPlanID = nil
+        if detailOnly { detailState = "최종 목적지까지 경로 조회 중…" }
         sdkActive = false
         guide = nil
         stopGuideTicker()
@@ -710,23 +746,43 @@ final class RouteGuideService: ObservableObject {
         lastPosition = nil
         restService.clear()
         // 목적지 안내가 끝났으니 카카오 단속 안내도 안전운행 모드로 복귀한다.
-        KakaoSafetyService.shared.clearTripDestination()
+        if !detailOnly { KakaoSafetyService.shared.clearTripDestination() }
     }
 
     // MARK: 경로 받기
 
     private func fetchRoute(lat: Double, lon: Double, destinationName: String, destLat: Double,
                             destLon: Double, apiKey: String, dataGoKrKey: String,
-                            exDataKey: String, originAngle: Int?) {
-        let key = "\(destLat),\(destLon)"
+                            exDataKey: String, originAngle: Int?, key: String,
+                            detailPlan: AppModel.AutoSwitchDetailPlan?) {
         requestedKey = key
         fetchGeneration += 1
         let generation = fetchGeneration
-        Task {
-            guard let parsed = await Self.requestRoute(lat: lat, lon: lon, destLat: destLat,
-                                                       destLon: destLon, apiKey: apiKey,
-                                                       originAngle: originAngle),
-                  self.requestedKey == key, self.fetchGeneration == generation else { return }
+        if detailOnly { detailFetchInFlight = true }
+        let task = Task {
+            let parsed: ParsedRoute?
+            if let detailPlan, detailOnly {
+                parsed = await Self.requestFullDetail(lat: lat, lon: lon,
+                    stops: detailPlan.waypoints + [detailPlan.destination],
+                    apiKey: apiKey, priority: detailPlan.priority, originAngle: originAngle)
+            } else {
+                parsed = await Self.requestRoute(lat: lat, lon: lon, destLat: destLat,
+                    destLon: destLon, apiKey: apiKey, originAngle: originAngle)
+            }
+            guard self.requestedKey == key, self.fetchGeneration == generation else { return }
+            if detailOnly {
+                detailFetchInFlight = false
+                detailFetchTask = nil
+                detailState = parsed == nil ? "최종 목적지 경로를 불러오지 못했어요 · 다시 조회할게요" : ""
+                if let detailPlan {
+                    if let parsed {
+                        onLog?("진단: 최종 경로 상세 · 남은 경유지 \(detailPlan.waypoints.count)개 · 안내 지점 \(parsed.steps.count)개 · \(Int(parsed.remainingM))m")
+                    } else {
+                        onLog?("진단: 최종 경로 상세 조회 실패 · 남은 경유지 \(detailPlan.waypoints.count)개")
+                    }
+                }
+            }
+            guard let parsed else { return }
             self.polyline = parsed.polyline
             self.steps = parsed.steps
             self.destinationName = destinationName
@@ -746,7 +802,11 @@ final class RouteGuideService: ObservableObject {
                 }.sorted { $0.alongM < $1.alongM }
                 self.restVersion += 1
             }
-            self.publish(lat: lat, lon: lon)
+            if self.detailOnly, let position = self.lastPosition {
+                self.publish(lat: position.lat, lon: position.lon)
+            } else {
+                self.publish(lat: lat, lon: lon)
+            }
             self.restService.load(routeKey: key, polyline: parsed.polyline,
                                   roadSegments: parsed.roadSegments,
                                   guideRestPoints: parsed.restPoints, kakaoKey: apiKey,
@@ -755,18 +815,27 @@ final class RouteGuideService: ObservableObject {
     }
 
     nonisolated private static func requestRoute(lat: Double, lon: Double, destLat: Double, destLon: Double,
-                                                 apiKey: String, originAngle: Int? = nil) async -> ParsedRoute? {
+                                                 apiKey: String, originAngle: Int? = nil,
+                                                 waypoints: [DestinationPlace] = [],
+                                                 priority: String = "RECOMMEND") async -> ParsedRoute? {
         var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
         // origin 형식 3 `${x},${y},angle=${deg}` — 출발지 초기 진행 방향(0=북, 시계방향, 0~360).
         // 각도가 없으면 기존 형식(`${x},${y}`) 그대로 보낸다.
         var originValue = "\(lon),\(lat)"
         if let originAngle { originValue += ",angle=\(originAngle)" }
-        components.queryItems = [
+        let options = RouteDetailSupport.requestOptions(priority: priority)
+        var items = [
             URLQueryItem(name: "origin", value: originValue),
             URLQueryItem(name: "destination", value: "\(destLon),\(destLat)"),
-            URLQueryItem(name: "priority", value: "RECOMMEND"),
+            URLQueryItem(name: "priority", value: options.priority),
             URLQueryItem(name: "summary", value: "false"),
         ]
+        if !waypoints.isEmpty {
+            items.append(URLQueryItem(name: "waypoints",
+                value: waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: "|")))
+        }
+        if let avoid = options.avoid { items.append(URLQueryItem(name: "avoid", value: avoid)) }
+        components.queryItems = items
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url)
         request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -847,6 +916,54 @@ final class RouteGuideService: ObservableObject {
                            remainingM: remaining, durationSec: duration)
     }
 
+    /// 남은 정차지를 순서대로 모두 포함한다. 5개를 초과하는 경유지는
+    /// 여러 요청으로 나누고 누적거리를 연결한다. 어느 구간이 실패해도 반쪽 경로를 표시하지 않는다.
+    nonisolated private static func requestFullDetail(lat: Double, lon: Double,
+        stops: [DestinationPlace], apiKey: String, priority: String,
+        originAngle: Int?) async -> ParsedRoute? {
+        guard !stops.isEmpty else { return nil }
+        var origin = (lat: lat, lon: lon)
+        var combined = RoutePolyline()
+        var combinedSteps: [RoutePlannedStep] = []
+        var combinedRest: [RouteRestPoint] = []
+        var combinedRoads: [RouteRoadSegment] = []
+        var remaining = 0.0
+        var duration = 0.0
+        var offset = 0.0
+        for (index, chunk) in RouteDetailSupport.chunks(stops).enumerated() {
+            guard !Task.isCancelled, let end = chunk.last,
+                  let leg = await requestRoute(lat: origin.lat, lon: origin.lon,
+                    destLat: end.latitude, destLon: end.longitude, apiKey: apiKey,
+                    originAngle: index == 0 ? originAngle : nil,
+                    waypoints: Array(chunk.dropLast()), priority: priority),
+                  !Task.isCancelled else { return nil }
+            if let previous = combined.points.last, let first = leg.polyline.points.first {
+                let gap = GeoMath.distanceM(lat1: previous.lat, lon1: previous.lon,
+                                            lat2: first.lat, lon2: first.lon)
+                if gap >= 1 { offset += gap }
+            }
+            for point in leg.polyline.points { combined.append(point) }
+            for var step in leg.steps {
+                step.alongM += offset
+                combinedSteps.append(step)
+            }
+            combinedRest.append(contentsOf: leg.restPoints)
+            for var road in leg.roadSegments {
+                road.startAlongM += offset
+                road.endAlongM += offset
+                combinedRoads.append(road)
+            }
+            offset += leg.polyline.totalM
+            remaining += leg.remainingM
+            duration += leg.durationSec
+            origin = (lat: end.latitude, lon: end.longitude)
+        }
+        combined.rebuild()
+        guard !combined.isEmpty else { return nil }
+        return ParsedRoute(polyline: combined, steps: combinedSteps, restPoints: combinedRest,
+            roadSegments: combinedRoads, remainingM: remaining, durationSec: duration)
+    }
+
     // MARK: 화면용 값 만들기
 
     private func publish(lat: Double, lon: Double, resync: Bool = true) {
@@ -864,7 +981,7 @@ final class RouteGuideService: ObservableObject {
                                       guideType: step.guideType,
                                       distanceM: remaining, latitude: step.latitude,
                                       longitude: step.longitude))
-            if upcoming.count >= 40 { break }
+            if !detailOnly && upcoming.count >= 40 { break }
         }
 
         let consumed = max(0, alongM - baseAlongM)
@@ -919,7 +1036,7 @@ final class RouteGuideService: ObservableObject {
             secondGuidance: Self.text(of: second, fallback: ""),
             secondDistanceM: secondDistance,
             upcomingSteps: upcoming,
-            restAreas: Array(areas.prefix(30)),
+            restAreas: detailOnly ? areas : Array(areas.prefix(30)),
             restInfoNote: restNote,
             routePoints: polyline.points)
         // 카카오내비 SDK 경로 안내 중이면 TBT·남은 거리·도착 시간·주요 회전 목록을 SDK 값으로 덮어쓴다.
@@ -931,7 +1048,7 @@ final class RouteGuideService: ObservableObject {
         guide = built
         // 새 기준 거리로 다시 맞췄으니 5Hz 보간 시각도 지금부터 센다.
         guideTickAt = Date()
-        startGuideTickerIfNeeded()
+        if !detailOnly { startGuideTickerIfNeeded() }
     }
 
     // MARK: TBT 거리 0.2초(5Hz) 표시 보간

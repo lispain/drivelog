@@ -17,6 +17,21 @@ jobs:
           swiftc TeslaBLELogger/LogPrivacy.swift Tests/LogPrivacySmoke.swift -o "$RUNNER_TEMP/log-privacy-smoke"
           "$RUNNER_TEMP/log-privacy-smoke"
 
+      - name: Verify full route detail request plan
+        run: |
+          swiftc TeslaBLELogger/RouteDetailSupport.swift Tests/RouteDetailSmoke.swift -o "$RUNNER_TEMP/route-detail-smoke"
+          "$RUNNER_TEMP/route-detail-smoke"
+
+      - name: Verify selected alert chime
+        run: |
+          swiftc TeslaBLELogger/OverSpeedChime.swift Tests/OverSpeedChimeSmoke.swift -o "$RUNNER_TEMP/overspeed-chime-smoke"
+          "$RUNNER_TEMP/overspeed-chime-smoke"
+
+      - name: Verify manual place search ranking
+        run: |
+          swiftc TeslaBLELogger/PlaceSearchRanking.swift Tests/PlaceSearchRankingSmoke.swift -o "$RUNNER_TEMP/place-search-smoke"
+          "$RUNNER_TEMP/place-search-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
