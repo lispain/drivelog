@@ -1,6 +1,6 @@
 import Foundation
 
-/// 앱 안에서 최근 진단 로그를 보관한다. VIN과 키는 기록하지 않는다.
+/// 진단 로그는 저장/공유 전에 장소·주소·인증값 등 알려진 개인정보를 가린다.
 final class LogStore {
     private var lines: [String] = []
     // test 전용 BLE 탐색 로그는 일반 진단의 최근 300줄을 밀어내지 않도록 별도 보존.
@@ -31,9 +31,20 @@ final class LogStore {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         fileURL = documents.appendingPathComponent("diagnostic-log.txt")
         if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
-            let saved = text.split(separator: "\n").map(String.init)
+            let original = text.split(separator: "\n").map(String.init)
+            let saved = LogPrivacy.redactStoredText(text)
             lines = Array(saved.filter { !$0.contains(Self.probeMarker) }.suffix(300))
             probeLines = Array(saved.filter { $0.contains(Self.probeMarker) }.suffix(Self.probeCapacity))
+            if saved != original { rewriteSanitizedSnapshot(lines + probeLines) }
+        }
+    }
+
+    // 이전 버전이 저장한 원문 로그도 한 번 가려서 디스크에 다시 저장한다.
+    // 이 작업은 같은 직렬 큐에서 이후 저장/지우기와 순서가 보장된다.
+    private func rewriteSanitizedSnapshot(_ snapshot: [String]) {
+        let url = fileURL
+        ioQueue.async {
+            try? snapshot.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
         }
     }
 
@@ -46,6 +57,7 @@ final class LogStore {
     func add(_ message: String) {
         stateLock.lock()
         let now = Date()
+        let message = LogPrivacy.redact(message)
         if message.hasPrefix(BLEFieldProbe.prefix) {
             let line = "[\(probeFormatter.string(from: now))] \(message)"
             probeLines.append(line)

@@ -12,6 +12,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify diagnostic log privacy
+        run: |
+          swiftc TeslaBLELogger/LogPrivacy.swift Tests/LogPrivacySmoke.swift -o "$RUNNER_TEMP/log-privacy-smoke"
+          "$RUNNER_TEMP/log-privacy-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
