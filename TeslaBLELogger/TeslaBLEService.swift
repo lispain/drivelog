@@ -228,6 +228,7 @@ final class TeslaBLEService {
                 // 새 세션은 전체 카테고리를 한 번씩 읽으며 시작한다(캐시 초기화).
                 isDrivingPoll = false
                 hasCachedChargeState = false
+                fieldProbe.reset()
                 resetKnownBatteryCache()
                 lastChargeFetchAt = .distantPast
                 lastLocationFetchAt = .distantPast
@@ -507,6 +508,7 @@ final class TeslaBLEService {
     /// 나머지는 살려서 속도·기어·배터리·위치가 가능한 만큼 갱신되게 한다.
     /// flags는 항상 2(응답 암호화 비트)다. 0/1은 차가 fault 28로 거부한다.
     private var lastDataCompositionLog = ""
+    private var fieldProbe = BLEFieldProbe()
 
     /// 주행 중 초고속 폴링 상태. true면 driveState만 0.2초 간격으로 읽고
     /// 충전·위치는 15초에 한 번만 새로 읽는다.
@@ -562,7 +564,7 @@ final class TeslaBLEService {
 
         // 주행(속도·기어·누적거리)을 먼저 읽어 주행 기록이 끊기지 않게 한다.
         do {
-            let data = try await Self.vehicleData(vehicle, charge: false, drive: true, location: false)
+            let data = try await vehicleData(vehicle, charge: false, drive: true, location: false)
             if data.hasDriveState {
                 merged.driveState = data.driveState
                 driveStateFresh = true
@@ -571,6 +573,7 @@ final class TeslaBLEService {
             liveSucceeded.append("주행")
         } catch {
             failed.append("주행")
+            if let line = fieldProbe.failed(category: "DriveState") { log(line) }
             lastError = error
             log("데이터 요청 실패: 주행만, \(error.localizedDescription)")
             if Self.isSessionLossError(error) { throw error }
@@ -579,7 +582,7 @@ final class TeslaBLEService {
             // 실패해도 다음 15초까지는 다시 밀어붙이지 않는다.
             lastChargeFetchAt = now
             do {
-                let data = try await Self.vehicleData(vehicle, charge: true, drive: false, location: false)
+                let data = try await vehicleData(vehicle, charge: true, drive: false, location: false)
                 if data.hasChargeState {
                     merged.chargeState = data.chargeState
                     cachedChargeState = data.chargeState
@@ -592,6 +595,7 @@ final class TeslaBLEService {
                 liveSucceeded.append("충전")
             } catch {
                 failed.append("충전")
+                if let line = fieldProbe.failed(category: "ChargeState") { log(line) }
                 lastError = error
                 log("데이터 요청 실패: 충전만, \(error.localizedDescription)")
                 if Self.isSessionLossError(error) { throw error }
@@ -603,13 +607,14 @@ final class TeslaBLEService {
         if refreshLocation {
             lastLocationFetchAt = now
             do {
-                let data = try await Self.vehicleData(vehicle, charge: false, drive: false, location: true)
+                let data = try await vehicleData(vehicle, charge: false, drive: false, location: true)
                 // 받아온 턴에만 위치를 싣는다(캐시 유지 없음). 나머지 턴은 폰 GPS가 채운다.
                 if data.hasLocationState { merged.locationState = data.locationState }
                 succeeded.append("위치")
                 liveSucceeded.append("위치")
             } catch {
                 failed.append("위치")
+                if let line = fieldProbe.failed(category: "LocationState") { log(line) }
                 lastError = error
                 log("데이터 요청 실패: 위치만, \(error.localizedDescription)")
                 if Self.isSessionLossError(error) { throw error }
@@ -639,7 +644,7 @@ final class TeslaBLEService {
     }
 
     /// 카테고리 하나만 요청한다. 여러 개를 한 번에 실으면 응답 MTU 초과(fault 25).
-    private static func vehicleData(_ vehicle: TeslaVehicle, charge: Bool, drive: Bool, location: Bool) async throws -> CarServer_VehicleData {
+    private func vehicleData(_ vehicle: TeslaVehicle, charge: Bool, drive: Bool, location: Bool) async throws -> CarServer_VehicleData {
         var action = CarServer_VehicleAction()
         var getData = CarServer_GetVehicleData()
         if charge { getData.getChargeState = CarServer_GetChargeState() }
@@ -650,6 +655,26 @@ final class TeslaBLEService {
         guard case .vehicleData(let data) = response.responseMsg else {
             throw NSError(domain: "TeslaBLELogger", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "차량 데이터 응답 형식이 다릅니다"])
+        }
+        // 응답을 병합하기 전, 실제 수신한 데이터만 진단한다. 캐시값·인증 데이터·좌표·목적지는 기록하지 않는다.
+        let category = drive ? "DriveState" : (location ? "LocationState" : "ChargeState")
+        var blocks: [(String, Data)] = [
+            ("response", response.unknownFields.data),
+            ("vehicleData", data.unknownFields.data)
+        ]
+        if data.hasDriveState {
+            blocks.append(("drive", data.driveState.unknownFields.data))
+            blocks.append(("shift", data.driveState.shiftState.unknownFields.data))
+        }
+        if data.hasLocationState { blocks.append(("location", data.locationState.unknownFields.data)) }
+        if data.hasChargeState { blocks.append(("charge", data.chargeState.unknownFields.data)) }
+        let receivedRequestedState = drive ? data.hasDriveState : (location ? data.hasLocationState : data.hasChargeState)
+        let speed = drive && data.hasDriveState ? Self.sample(from: data).speedKmh : nil
+        if !receivedRequestedState, let line = fieldProbe.failed(category: category) { log(line) }
+        if let line = fieldProbe.observe(category: receivedRequestedState ? category : category + "/partial",
+                                         blocks: blocks, speedKmh: speed,
+                                         camera: KakaoSafetyService.shared.alert) {
+            log(line)
         }
         return data
     }
