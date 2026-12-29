@@ -1,0 +1,58 @@
+{
+  "name": "Lispain Apps",
+  "identifier": "com.lispain.drivelog.source.main",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/fb2d208b78a0b8c1f7c08dd1b0ba481eacffc7c4/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "apps": [
+    {
+      "name": "드라이브로그 (메인)",
+      "bundleIdentifier": "com.lispain.teslablelogger",
+      "developerName": "lispain",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/fb2d208b78a0b8c1f7c08dd1b0ba481eacffc7c4/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "versions": [
+        {
+          "version": "0.8.13",
+          "date": "2026-12-29T01:22:01Z",
+          "size": 34793942,
+          "minOSVersion": "16.2",
+          "localizedDescription": "메인 · 빌드 240 · fb2d208",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-main-52422580063/DriveLog-unsigned.ipa"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "BluetoothAlways": "차량과 블루투스로 연결해 주행 구간을 기록합니다.",
+          "BluetoothPeripheral": "차량과 블루투스로 연결해 주행 구간을 기록합니다.",
+          "LocationWhenInUse": "주행 구간 기록과 주행 중 단속 안내에 위치를 사용합니다."
+        }
+      },
+      "localizedDescription": "테슬라 BLE 계기판, 경유지 전송 및 주행기록."
+    },
+    {
+      "name": "웨이포인트",
+      "bundleIdentifier": "com.lispain.waypoint",
+      "developerName": "lispain",
+      "iconURL": "https://raw.githubusercontent.com/lispain/waypoint/v0.2.5/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "versions": [
+        {
+          "version": "0.2.5",
+          "date": "2026-12-29T01:22:08Z",
+          "size": 33240742,
+          "minOSVersion": "16.2",
+          "localizedDescription": "웨이포인트 · 빌드 39 · v0.2.5",
+          "downloadURL": "https://github.com/lispain/waypoint/releases/download/v0.2.5/Waypoint-unsigned.ipa"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "BluetoothAlways": "차량과 블루투스로 연결해 목적지를 전송합니다.",
+          "BluetoothPeripheral": "차량과 블루투스로 연결해 목적지를 전송합니다.",
+          "LocationWhenInUse": "경유지 자동 전환과 주변 장소 검색에 위치를 사용합니다."
+        }
+      },
+      "localizedDescription": "테슬라 목적지와 경유지 전송"
+    }
+  ],
+  "news": []
+}
