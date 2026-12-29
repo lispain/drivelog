@@ -1,0 +1,33 @@
+name: Publish app sources
+on:
+  workflow_run:
+    workflows: ["Build unsigned IPA"]
+    types: [completed]
+    branches: [main, test]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/store.yml', 'scripts/store*']
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [main, test]
+    concurrency: source-${{ matrix.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - run: bash scripts/store.sh "${{ matrix.channel }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
