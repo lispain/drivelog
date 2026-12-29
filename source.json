@@ -32,15 +32,15 @@
       "name": "웨이포인트",
       "bundleIdentifier": "com.lispain.waypoint",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/waypoint/v0.2.7/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/waypoint/waypoint-52629514996-1/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
-          "version": "0.2.7",
-          "date": "2026-12-29T17:23:06Z",
-          "size": 33248887,
+          "version": "0.2.8",
+          "date": "2026-12-29T22:52:33Z",
+          "size": 33264079,
           "minOSVersion": "16.2",
-          "localizedDescription": "웨이포인트 · 빌드 41 · v0.2.7",
-          "downloadURL": "https://github.com/lispain/waypoint/releases/download/v0.2.7/Waypoint-unsigned.ipa"
+          "localizedDescription": "웨이포인트 · 빌드 42 · waypoin",
+          "downloadURL": "https://github.com/lispain/waypoint/releases/download/waypoint-52629514996-1/Waypoint-unsigned.ipa"
         }
       ],
       "appPermissions": {
