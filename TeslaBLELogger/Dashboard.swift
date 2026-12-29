@@ -434,6 +434,8 @@ struct DashboardView: View {
     @ObservedObject private var liveState = DriveLiveState.shared
     /// PiP도 같은 경로 안내를 읽어야 해서 공유 인스턴스를 본다(Guidance.swift).
     @ObservedObject private var routeGuide = RouteGuideService.shared
+    // 자동 전환 중 경로 상세만 독립적인 최종 목적지 경로를 사용한다.
+    @StateObject private var finalDetailGuide = RouteGuideService(detailOnly: true)
     /// 0.7.139: 생성 비용이 큰 포매터를 갱신마다 새로 만들지 않고 한 번만 만들어 쓴다.
     private static let odometerFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
@@ -535,6 +537,10 @@ struct DashboardView: View {
             ScreenAwakeController.shared.setDashboardVisible(true)
             // 내비 모드(KNNaviView)에서 SDK 경로 안내가 끝나면 계기판·잠금화면·PiP에도 알린다(0.7.123).
             kakaoSafety.onSdkGuideEnded = { self.sdkGuideEndedExternally() }
+            finalDetailGuide.onLog = { [weak model = model] line in
+                model?.appendLog(line)
+            }
+            refreshFinalRouteDetail()
             // 앱을 새로 켰을 때 밤사이 남은 안내부터 정리한다. 차량 연결을
             // 기다리지 않으므로 어제 목적지가 상단에 다시 뜨지 않는다.
             // BLE 미연결이면 마지막 샘플의 기어는 믿을 수 없으므로 nil로 넘긴다(0.7.124).
@@ -553,6 +559,7 @@ struct DashboardView: View {
         .onDisappear {
             // 다른 탭·화면으로 옮겨 가면 배터리를 아끼도록 바로 되돌린다.
             ScreenAwakeController.shared.setDashboardVisible(false)
+            finalDetailGuide.clear()
         }
         .onChange(of: scenePhase) { phase in
             // 백그라운드로 내려가면 끄고, 다시 앞으로 나오면 다시 켠다.
@@ -561,11 +568,23 @@ struct DashboardView: View {
             if phase == .active {
                 expireStaleGuidanceIfNeeded(now: Date(),
                                             gear: model.isBLESampleFresh ? model.lastSample?.gear : nil)
+                refreshFinalRouteDetail()
+            } else {
+                finalDetailGuide.clear()
             }
         }
+        .onChange(of: routePanelExpanded) { expanded in
+            if expanded { refreshFinalRouteDetail() }
+            else { finalDetailGuide.clear() }
+        }
+        .onChange(of: model.autoSwitchDetailPlan) { _ in
+            // 자동 전환하면 남은 경유지로 즉시 다시 조회한다. 예전 경로는 표시하지 않는다.
+            detailTimelineCache.key = ""
+            refreshFinalRouteDetail()
+        }
         .onChange(of: routeGuide.guide == nil) { isNil in
-            // 경로 안내가 끊기면 펼친 상세도 같이 접는다.
-            if isNil { routePanelExpanded = false }
+            // 정차지 전환 순간 실제 안내(현재 경유지)가 잠시 비어도 전체 상세는 유지한다.
+            if isNil && model.autoSwitchDetailPlan == nil { routePanelExpanded = false }
         }
         .onChange(of: visibleArrivalBatteryPercent) { value in
             // 0.7.153: 목적지 도착 예상 잔량(nil → 값)이 새로 생기면 자동으로 가로 게이지 상태를
@@ -607,6 +626,7 @@ struct DashboardView: View {
             // 목적지 판정(차 목적지 대조·접힘)은 마지막 샘플 기준 그대로 쓴다.
             guard let location = model.lastPhoneLocation,
                   location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 else { return }
+            refreshFinalRouteDetail()
             if let destination = guidedDestination(sample: model.lastSample),
                guidanceHeldGroupId != destination.groupId.uuidString {
                 routeGuide.update(lat: location.coordinate.latitude,
@@ -628,6 +648,11 @@ struct DashboardView: View {
         .onChange(of: model.lastSample?.date) { _ in
             guard let sample = model.lastSample else { return }
             updateGuidanceExpiry(sample: sample)
+            // 폰 GPS가 없는 경우에만 새 BLE 위치로 상세를 갱신한다.
+            if model.lastPhoneLocation.map({ Date().timeIntervalSince($0.timestamp) < 30
+                && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }) != true {
+                refreshFinalRouteDetail()
+            }
             if let lat = sample.latitude, let lon = sample.longitude {
                 // 카카오 단속 안내는 AppModel.onSample이 구동한다.
                 // 차가 다른 목적지를 들고 있으면 guidedDestination이 nil을 돌려준다(정리).
@@ -720,10 +745,20 @@ struct DashboardView: View {
                             }
                             footer
                         }
-                        if routePanelExpanded, let guide = routeGuide.guide {
-                            routeDetailPanel(sdkAppliedGuide(guide), listMaxHeight: routeDetailListHeight(geo.size.height))
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                                .zIndex(20)
+                        if routePanelExpanded {
+                            if let plan = model.autoSwitchDetailPlan {
+                                // 현재 경유지 안내를 최종 경로 상세의 대체 값으로 쓰지 않는다.
+                                let guide = finalDetailGuide.detailPlanID == plan.id ? finalDetailGuide.guide : nil
+                                routeDetailPanel(guide, listMaxHeight: routeDetailListHeight(geo.size.height),
+                                                 finalPlan: plan)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                                    .zIndex(20)
+                            } else if let guide = routeGuide.guide,
+                                      latestDestination().map({ guideMatchesLatest(guide, $0) }) ?? true {
+                                routeDetailPanel(sdkAppliedGuide(guide), listMaxHeight: routeDetailListHeight(geo.size.height))
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                                    .zIndex(20)
+                            }
                         }
                     }
                     // 경로 상세 패널이 destinationCard(기본 zIndex 0)보다 항상 위에 오게 한다(0.7.130).
@@ -861,6 +896,11 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DriveTheme.blue)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard plan.autoSwitch else { return }
+            withAnimation(.easeInOut(duration: 0.28)) { routePanelExpanded.toggle() }
+        }
     }
 
     /// 상단 TBT 카드·경로 상세에 뿌릴 안내(0.7.117).
@@ -877,7 +917,7 @@ struct DashboardView: View {
             withAnimation(.easeInOut(duration: 0.28)) {
                 routePanelExpanded.toggle()
             }
-            if routePanelExpanded {
+            if routePanelExpanded && model.autoSwitchDetailPlan == nil {
                 routeGuide.refreshRestStatus(dataGoKrKey: dataGoKrKey)
             }
         } label: {
@@ -919,6 +959,36 @@ struct DashboardView: View {
             return "\(arrivalText(final.seconds / 60)) · \(String(format: "%.1fkm", final.meters / 1000))"
         }
         return "\(arrivalText(guide.durationSec / 60)) 도착 · \(String(format: "%.1f km", guide.remainingM / 1000))"
+    }
+
+    // 전체 경로 상세는 화면을 펼쳤을 때만 읽기 전용 REST 조회를 한다.
+    private func refreshFinalRouteDetail() {
+        guard routePanelExpanded, scenePhase == .active,
+              let plan = model.autoSwitchDetailPlan else {
+            if finalDetailGuide.detailPlanID != nil || finalDetailGuide.guide != nil {
+                finalDetailGuide.clear()
+            }
+            return
+        }
+        let recent = model.lastPhoneLocation.flatMap { location -> CLLocation? in
+            guard Date().timeIntervalSince(location.timestamp) < 30,
+                  location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 else { return nil }
+            return location
+        }
+        let position: (lat: Double, lon: Double)
+        if let recent {
+            position = (recent.coordinate.latitude, recent.coordinate.longitude)
+        } else if model.isBLESampleFresh, let sample = model.lastSample,
+                  let lat = sample.latitude, let lon = sample.longitude {
+            position = (lat, lon)
+        } else {
+            return
+        }
+        finalDetailGuide.update(lat: position.lat, lon: position.lon,
+            destinationName: plan.destination.name,
+            destLat: plan.destination.latitude, destLon: plan.destination.longitude,
+            apiKey: model.kakaoKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey,
+            course: recent?.course ?? recentPhoneCourse, detailPlan: plan)
     }
 
     // MARK: 경로 상세 (분기 지점 · 휴게소 · 충전기)
@@ -1068,8 +1138,9 @@ struct DashboardView: View {
         .accessibilityLabel("휴게소만 보기")
     }
 
-    private func routeDetailPanel(_ guide: RouteGuide, listMaxHeight: CGFloat) -> some View {
-        let items = detailTimelineItems(guide)
+    private func routeDetailPanel(_ guide: RouteGuide?, listMaxHeight: CGFloat,
+                                  finalPlan: AppModel.AutoSwitchDetailPlan? = nil) -> some View {
+        let items = guide.map { detailTimelineItems($0) } ?? []
         let showChargerLegend = showsRestChargerLegend(items)
         return VStack(alignment: .leading, spacing: 0) {
             // 헤더의 제목·접기를 누르면 바로 접힌다(상단 목적지 카드의 '접기'와 같은 동작).
@@ -1088,8 +1159,8 @@ struct DashboardView: View {
                     restOnlyFilterChip
                 }
                 Spacer(minLength: 8)
-                if !guide.restInfoNote.isEmpty {
-                    Text(guide.restInfoNote)
+                if let note = guide?.restInfoNote, !note.isEmpty {
+                    Text(note)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DriveTheme.textTertiary)
                         .lineLimit(1)
@@ -1113,6 +1184,15 @@ struct DashboardView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
+            if let finalPlan {
+                Text("최종 목적지 · \(finalPlan.destination.name)")
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundStyle(DriveTheme.textPrimary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+            }
+
             // 0.8.5: 자동 전환 중에는 하단 바에 최종 목적지가 보이므로, 펼친 패널 맨 위에
             // 지금 향하는 정차지 이름(예: `추천경로 경유지 2 · 노들로`)을 한 줄로 보여 준다.
             if let barInfo = model.activeRouteBarInfo {
@@ -1135,7 +1215,8 @@ struct DashboardView: View {
             }
 
             if items.isEmpty {
-                Text(detailEmptyMessage(guide))
+                Text(guide.map { detailEmptyMessage($0) }
+                    ?? (finalDetailGuide.detailState.isEmpty ? "최종 목적지까지 경로 조회 중…" : finalDetailGuide.detailState))
                     .font(.system(size: 17))
                     .foregroundStyle(DriveTheme.textSecondary)
                     .padding(.horizontal, 16)
@@ -1144,7 +1225,7 @@ struct DashboardView: View {
                 // 패널 안에서만 스크롤한다. 펼쳐진 패널은 아래 속도계·하단 카드를 밀어내지 않고
                 // 그 위를 덮으므로, 바깥 화면은 제자리에 그대로 있다.
                 ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 10) {
+                    LazyVStack(spacing: 10) {
                         ForEach(items) { item in
                             routeTimelineCard(item)
                         }
@@ -1462,6 +1543,11 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DriveTheme.blue)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard model.autoSwitchDetailPlan != nil else { return }
+            withAnimation(.easeInOut(duration: 0.28)) { routePanelExpanded.toggle() }
+        }
     }
 
     private var emptyDestinationCard: some View {

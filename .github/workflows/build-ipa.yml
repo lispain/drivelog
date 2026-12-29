@@ -17,6 +17,11 @@ jobs:
           swiftc TeslaBLELogger/LogPrivacy.swift Tests/LogPrivacySmoke.swift -o "$RUNNER_TEMP/log-privacy-smoke"
           "$RUNNER_TEMP/log-privacy-smoke"
 
+      - name: Verify full route detail request plan
+        run: |
+          swiftc TeslaBLELogger/RouteDetailSupport.swift Tests/RouteDetailSmoke.swift -o "$RUNNER_TEMP/route-detail-smoke"
+          "$RUNNER_TEMP/route-detail-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

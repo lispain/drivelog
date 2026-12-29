@@ -226,6 +226,24 @@ final class AppModel: ObservableObject {
                                   total: routeStops.count)
     }
 
+    /// 경로 상세 전용 스냅샷. 현재 전송/자동 전환에는 손대지 않고 남은 정차지만 읽는다.
+    struct AutoSwitchDetailPlan: Equatable {
+        var id: String
+        var destination: DestinationPlace
+        var waypoints: [DestinationPlace]
+        var priority: String
+    }
+
+    var autoSwitchDetailPlan: AutoSwitchDetailPlan? {
+        guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count - 1,
+              let final = routeStops.last else { return nil }
+        return AutoSwitchDetailPlan(
+            id: "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(routePriority)",
+            destination: final.place,
+            waypoints: routeStops[routeIndex..<(routeStops.count - 1)].map(\.place),
+            priority: routePriority)
+    }
+
     // MARK: 자동 전환 경로 누적 거리·시간 (0.7.182)
 
     /// 경유지 자동 전환 경로의 출발 시각. 정차지가 바뀌어도 리셋하지 않는다.
