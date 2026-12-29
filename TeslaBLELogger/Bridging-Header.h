@@ -82,4 +82,11 @@ static inline void KNMapFitRegion(KNMapView *map, FloatPoint minPoint, FloatPoin
     [map moveCamera:update withUserLocation:NO];
 }
 
+/// 백그라운드 유휴 자동 절전(0.8.15): 카카오내비 SDK의 백그라운드 GPS 수신을 켜거나 끈다.
+/// 끄면 앱이 백그라운드에 있는 동안 SDK가 따로 위치를 받지 않고, 앱을 다시 열면 원래대로 되돌린다.
+static inline void KNSetGPSBackgroundUpdate(KNSDK *sdk, BOOL enabled) {
+    [sdk sharedGpsManager].backgroundUpdateType = enabled ? KNGPSBackgroundUpdateType_WhenOnGuide
+                                                           : KNGPSBackgroundUpdateType_NotUsed;
+}
+
 
