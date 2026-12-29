@@ -25,7 +25,7 @@ version = dict(version=info["CFBundleShortVersionString"],
                size=ipa.stat().st_size, minOSVersion=info["MinimumOSVersion"],
                localizedDescription=f"{label} · 빌드 {info['CFBundleVersion']} · {commit[:7]}",
                downloadURL=f"https://github.com/lispain/{repo}/releases/download/{tag}/{ipa.name}")
-name = "웨이포인트" if wp else f"드라이브로그 ({label})"
+name = "웨이포인트" if wp else ("드라이브로그" if channel == "test" else "드라이브로그 (메인)")
 privacy = {key[2:-len("UsageDescription")]: value for key, value in info.items()
            if key.startswith("NS") and key.endswith("UsageDescription")}
 app = dict(name=name, bundleIdentifier=bundle, developerName="lispain",
