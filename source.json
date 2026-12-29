@@ -39,7 +39,7 @@
           "date": "2026-12-29T22:52:33Z",
           "size": 33264079,
           "minOSVersion": "16.2",
-          "localizedDescription": "웨이포인트 · 빌드 42 · waypoin",
+          "localizedDescription": "웨이포인트 · 빌드 42 · waypoin\n• 장소 검색: 실제 역·학교·병원 등 검색 의도에 맞는 목적지 우선 표시\n• 정확한 상호명·도로명/지번 주소 검색 개선",
           "downloadURL": "https://github.com/lispain/waypoint/releases/download/waypoint-52629514996-1/Waypoint-unsigned.ipa"
         }
       ],
