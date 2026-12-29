@@ -156,6 +156,9 @@ enum KakaoPlaceSearch {
     private struct Response: Decodable {
         struct Document: Decodable {
             var place_name: String
+            var id: String?
+            var category_name: String?
+            var category_group_code: String?
             var road_address_name: String
             var address_name: String
             var x: String
@@ -164,23 +167,53 @@ enum KakaoPlaceSearch {
         var documents: [Document]
     }
 
-    /// 주소 검색 결과를 검색 목록 맨 앞에 보여 주는 최대 개수.
+    private struct SearchHit {
+        let place: DestinationPlace
+        var providerID: String? = nil
+        var group: String = ""
+        var category: String = ""
+        var isAddress: Bool = false
+        var rankCandidate: PlaceSearchRanking.Candidate {
+            .init(name: place.name, address: place.roadAddress + " " + place.lotAddress,
+                  group: group, category: category, isAddress: isAddress)
+        }
+    }
+
+    /// 주소 검색 결과 최대 개수.
     private static let addressHitLimit = 5
 
     /// Kakao Local 키워드 검색 + 주소(도로명·지번) 검색(0.7.152).
     /// 키워드 결과는 페이지당 최대 15개라 2페이지를 모아 최대 30개를 일치도(정확도)순으로 돌려주고,
     /// 주소 검색 결과는 가장 직접적인 일치라 앞쪽에 둔다. 같은 자리(좌표)의 결과는 하나만 남긴다.
-    static func search(keyword: String, apiKey: String, near: (lat: Double, lon: Double)?) async throws -> [DestinationPlace] {
+    static func search(keyword: String, apiKey: String, near: (lat: Double, lon: Double)?,
+                       prioritizeIntent: Bool = false) async throws -> [DestinationPlace] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
         // 주소 검색은 키워드 검색과 동시에 보낸다. 실패해도 키워드 결과는 그대로 쓴다.
         async let addressResult = addressHits(address: trimmed, apiKey: apiKey)
-        var all: [DestinationPlace] = []
+        var hits: [SearchHit] = []
         for page in 1...2 {
-            let places = try await fetchPage(keyword: keyword, apiKey: apiKey, near: near, page: page)
-            all.append(contentsOf: places)
+            let places = try await fetchPage(keyword: trimmed, apiKey: apiKey, near: near, page: page)
+            hits.append(contentsOf: places)
             if places.count < 15 { break }
         }
         let addressPlaces = await addressResult
+        if prioritizeIntent {
+            let intent = PlaceSearchRanking.intent(for: trimmed)
+            // 지하철역이 일반 검색 30개에 누락됐을 때에만 SW8 필터 1회 보완.
+            if let intent, intent.station,
+               !hits.contains(where: {
+                   PlaceSearchRanking.categoryMatches($0.rankCandidate, intent: intent)
+                       && PlaceSearchRanking.nameMatchesIntent($0.rankCandidate, intent: intent)
+               }),
+               let stations = try? await fetchPage(keyword: trimmed, apiKey: apiKey, near: near,
+                                                  page: 1, categoryGroup: "SW8") {
+                hits.append(contentsOf: stations)
+            }
+            return intentRanked(hits: hits, addresses: addressPlaces, query: trimmed, intent: intent)
+        }
+        // 차량 목적지 자동 수신·차계부 지오코딩은 기존 순서와 대조 규칙을 유지.
+        let all = hits.map(\.place)
 
         // 같은 자리로 볼 좌표 차이(위도·경도 각각 약 5자리, 3m 안팎). 주소 결과와 키워드 결과가
         // 같은 곳을 가리키면 하나만 남긴다. 카카오가 같은 건물이라도 몇 m씩 다르게 주기도 해서
@@ -226,6 +259,36 @@ enum KakaoPlaceSearch {
         }.map(\.element)
         let remaining = max(30 - merged.count, 0)
         return merged + Array(sorted.prefix(remaining))
+    }
+
+    /// 수동 검색 화면용: 실제 장소의 분류·이름 일치를 함께 고려한 후 중복 제거.
+    /// 동일 건물의 서로 다른 영업장은 제거하지 않고 주소와 장소가 겹칠 때만 우선순위에 맞게 정리한다.
+    private static func intentRanked(hits: [SearchHit], addresses: [DestinationPlace], query: String,
+                                     intent: PlaceSearchRanking.Intent?) -> [DestinationPlace] {
+        let candidates = hits + addresses.map { SearchHit(place: $0, isAddress: true) }
+        let ordered = candidates.enumerated().map { index, hit in
+            (index: index, hit: hit,
+             score: PlaceSearchRanking.rank(hit.rankCandidate, query: query, intent: intent))
+        }.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score < rhs.score }
+            // 같은 점수라면 카카오 정확도 순서를 존중한다.
+            return lhs.index < rhs.index
+        }
+        var result: [SearchHit] = []
+        for entry in ordered {
+            let hit = entry.hit
+            let duplicate = result.contains { prior in
+                if let id = hit.providerID, !id.isEmpty, id == prior.providerID { return true }
+                let close = abs(hit.place.latitude - prior.place.latitude) < 0.00003
+                         && abs(hit.place.longitude - prior.place.longitude) < 0.00003
+                guard close else { return false }
+                return hit.isAddress || prior.isAddress ||
+                    PlaceSearchRanking.normalize(hit.place.name) == PlaceSearchRanking.normalize(prior.place.name)
+            }
+            if !duplicate { result.append(hit) }
+            if result.count == 30 { break }
+        }
+        return result.map(\.place)
     }
 
     /// 주소 검색 결과를 앞쪽에 섞기 위한 도우미. 주소 검색이 실패(HTTP 오류·시간 초과 등)해도
@@ -329,7 +392,8 @@ enum KakaoPlaceSearch {
         return name
     }
 
-    private static func fetchPage(keyword: String, apiKey: String, near: (lat: Double, lon: Double)?, page: Int) async throws -> [DestinationPlace] {
+    private static func fetchPage(keyword: String, apiKey: String, near: (lat: Double, lon: Double)?,
+                                  page: Int, categoryGroup: String? = nil) async throws -> [SearchHit] {
         var components = URLComponents(string: "https://dapi.kakao.com/v2/local/search/keyword.json")!
         var items = [
             URLQueryItem(name: "query", value: keyword),
@@ -340,6 +404,9 @@ enum KakaoPlaceSearch {
             items.append(URLQueryItem(name: "x", value: String(near.lon)))
             items.append(URLQueryItem(name: "y", value: String(near.lat)))
             items.append(URLQueryItem(name: "sort", value: "accuracy"))
+        }
+        if let categoryGroup {
+            items.append(URLQueryItem(name: "category_group_code", value: categoryGroup))
         }
         components.queryItems = items
         var request = URLRequest(url: components.url!)
@@ -353,8 +420,10 @@ enum KakaoPlaceSearch {
         let decoded = try JSONDecoder().decode(Response.self, from: data)
         return decoded.documents.compactMap { doc in
             guard let lat = Double(doc.y), let lon = Double(doc.x) else { return nil }
-            return DestinationPlace(name: doc.place_name, roadAddress: doc.road_address_name,
-                                    lotAddress: doc.address_name, latitude: lat, longitude: lon)
+            let place = DestinationPlace(name: doc.place_name, roadAddress: doc.road_address_name,
+                                         lotAddress: doc.address_name, latitude: lat, longitude: lon)
+            return SearchHit(place: place, providerID: doc.id,
+                             group: doc.category_group_code ?? "", category: doc.category_name ?? "")
         }
     }
 }

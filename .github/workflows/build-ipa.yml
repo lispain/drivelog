@@ -27,6 +27,11 @@ jobs:
           swiftc TeslaBLELogger/OverSpeedChime.swift Tests/OverSpeedChimeSmoke.swift -o "$RUNNER_TEMP/overspeed-chime-smoke"
           "$RUNNER_TEMP/overspeed-chime-smoke"
 
+      - name: Verify manual place search ranking
+        run: |
+          swiftc TeslaBLELogger/PlaceSearchRanking.swift Tests/PlaceSearchRankingSmoke.swift -o "$RUNNER_TEMP/place-search-smoke"
+          "$RUNNER_TEMP/place-search-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

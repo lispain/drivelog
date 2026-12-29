@@ -584,7 +584,9 @@ struct DashboardView: View {
         }
         .onChange(of: routeGuide.guide == nil) { isNil in
             // 정차지 전환 순간 실제 안내(현재 경유지)가 잠시 비어도 전체 상세는 유지한다.
-            if isNil && model.autoSwitchDetailPlan == nil { routePanelExpanded = false }
+            if isNil && model.autoSwitchDetailPlan == nil && finalAutoSwitchDetailName == nil {
+                routePanelExpanded = false
+            }
         }
         .onChange(of: visibleArrivalBatteryPercent) { value in
             // 0.7.153: 목적지 도착 예상 잔량(nil → 값)이 새로 생기면 자동으로 가로 게이지 상태를
@@ -750,12 +752,19 @@ struct DashboardView: View {
                                 // 현재 경유지 안내를 최종 경로 상세의 대체 값으로 쓰지 않는다.
                                 let guide = finalDetailGuide.detailPlanID == plan.id ? finalDetailGuide.guide : nil
                                 routeDetailPanel(guide, listMaxHeight: routeDetailListHeight(geo.size.height),
-                                                 finalPlan: plan)
+                                                 finalName: plan.destination.name)
                                     .transition(.opacity.combined(with: .move(edge: .top)))
                                     .zIndex(20)
                             } else if let guide = routeGuide.guide,
                                       latestDestination().map({ guideMatchesLatest(guide, $0) }) ?? true {
-                                routeDetailPanel(sdkAppliedGuide(guide), listMaxHeight: routeDetailListHeight(geo.size.height))
+                                routeDetailPanel(sdkAppliedGuide(guide), listMaxHeight: routeDetailListHeight(geo.size.height),
+                                                 finalName: finalAutoSwitchDetailName)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                                    .zIndex(20)
+                            } else if let finalName = finalAutoSwitchDetailName {
+                                // 최종 정차지의 새 경로를 받는 중에도 패널을 닫거나 이전 경유지를 표시하지 않는다.
+                                routeDetailPanel(nil, listMaxHeight: routeDetailListHeight(geo.size.height),
+                                                 finalName: finalName)
                                     .transition(.opacity.combined(with: .move(edge: .top)))
                                     .zIndex(20)
                             }
@@ -961,6 +970,16 @@ struct DashboardView: View {
         return "\(arrivalText(guide.durationSec / 60)) 도착 · \(String(format: "%.1f km", guide.remainingM / 1000))"
     }
 
+    private var finalAutoSwitchDetailName: String? {
+        guard let destination = latestDestination() else { return nil }
+        let groupID = destination.groupId.uuidString
+        let held = guidanceHeldGroupId == groupID || guidanceArrivedGroupId == groupID
+            || guidanceEndedGroupId == groupID
+        return RouteDetailSupport.keepsFinalPanel(autoSwitch: destination.autoSwitch,
+            stopIndex: destination.stopIndex, stopCount: destination.stopCount, held: held)
+            ? destination.placeName : nil
+    }
+
     // 전체 경로 상세는 화면을 펼쳤을 때만 읽기 전용 REST 조회를 한다.
     private func refreshFinalRouteDetail() {
         guard routePanelExpanded, scenePhase == .active,
@@ -1139,7 +1158,7 @@ struct DashboardView: View {
     }
 
     private func routeDetailPanel(_ guide: RouteGuide?, listMaxHeight: CGFloat,
-                                  finalPlan: AppModel.AutoSwitchDetailPlan? = nil) -> some View {
+                                  finalName: String? = nil) -> some View {
         let items = guide.map { detailTimelineItems($0) } ?? []
         let showChargerLegend = showsRestChargerLegend(items)
         return VStack(alignment: .leading, spacing: 0) {
@@ -1184,8 +1203,8 @@ struct DashboardView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            if let finalPlan {
-                Text("최종 목적지 · \(finalPlan.destination.name)")
+            if let finalName {
+                Text("최종 목적지 · \(finalName)")
                     .font(.system(size: 15, weight: .heavy))
                     .foregroundStyle(DriveTheme.textPrimary)
                     .lineLimit(1)

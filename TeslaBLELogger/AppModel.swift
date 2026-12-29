@@ -1305,7 +1305,7 @@ final class AppModel: ObservableObject {
             return []
         }
         do {
-            let places = try await KakaoPlaceSearch.search(keyword: keyword, apiKey: key, near: near)
+            let places = try await KakaoPlaceSearch.search(keyword: keyword, apiKey: key, near: near, prioritizeIntent: true)
             destinationStatus = "검색 결과 \(places.count)개"
             return places
         } catch {

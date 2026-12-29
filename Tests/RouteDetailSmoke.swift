@@ -21,6 +21,11 @@ struct RouteDetailSmoke {
         precondition(time.priority == "TIME" && time.avoid == nil)
         let recommend = RouteDetailSupport.requestOptions(priority: "RECOMMEND")
         precondition(recommend.priority == "RECOMMEND" && recommend.avoid == nil)
+        precondition(RouteDetailSupport.keepsFinalPanel(autoSwitch: true, stopIndex: 2, stopCount: 3, held: false))
+        precondition(!RouteDetailSupport.keepsFinalPanel(autoSwitch: true, stopIndex: 2, stopCount: 3, held: true))
+        precondition(!RouteDetailSupport.keepsFinalPanel(autoSwitch: true, stopIndex: 1, stopCount: 3, held: false))
+        precondition(!RouteDetailSupport.keepsFinalPanel(autoSwitch: false, stopIndex: 2, stopCount: 3, held: false))
+        precondition(!RouteDetailSupport.keepsFinalPanel(autoSwitch: true, stopIndex: 0, stopCount: 1, held: false))
         print("Route detail smoke tests passed")
     }
 }
