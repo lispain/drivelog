@@ -1,6 +1,6 @@
 import Foundation
 
-/// 앱 안에서 최근 진단 로그를 보관한다. VIN과 키는 기록하지 않는다.
+/// 진단 로그는 저장/공유 전에 장소·주소·인증값 등 알려진 개인정보를 가린다.
 final class LogStore {
     private var lines: [String] = []
     private let fileURL: URL
@@ -21,7 +21,18 @@ final class LogStore {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         fileURL = documents.appendingPathComponent("diagnostic-log.txt")
         if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
-            lines = text.split(separator: "\n").map(String.init).suffix(300).map { $0 }
+            let original = Array(text.split(separator: "\n").map(String.init).suffix(300))
+            lines = Array(LogPrivacy.redactStoredText(text).suffix(300))
+            if lines != original { rewriteSanitizedSnapshot(lines) }
+        }
+    }
+
+    // 이전 버전이 저장한 원문 로그도 한 번 가려서 디스크에 다시 저장한다.
+    // 이 작업은 같은 직렬 큐에서 이후 저장/지우기와 순서가 보장된다.
+    private func rewriteSanitizedSnapshot(_ snapshot: [String]) {
+        let url = fileURL
+        ioQueue.async {
+            try? snapshot.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
         }
     }
 
@@ -33,7 +44,7 @@ final class LogStore {
 
     func add(_ message: String) {
         stateLock.lock()
-        let line = "[\(formatter.string(from: Date()))] \(message)"
+        let line = "[\(formatter.string(from: Date()))] \(LogPrivacy.redact(message))"
         lines.append(line)
         if lines.count > 300 { lines.removeFirst(lines.count - 300) }
         saveGeneration += 1

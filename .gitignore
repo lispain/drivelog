@@ -1,0 +1,35 @@
+# XcodeGen / Xcode / SwiftPM local build state
+TeslaBLELogger.xcodeproj/
+DerivedData/
+build/
+.build/
+.swiftpm/xcode/package.xcworkspace/xcuserdata/
+xcuserdata/
+*.xcuserstate
+*.ipa
+Payload/
+*.dSYM/
+.DS_Store
+
+# Local credentials and signing material (never commit real values)
+.env
+.env.*
+!.env.example
+!.env.sample
+secrets.*
+credentials.*
+GoogleService-Info.plist
+*.pem
+*.p12
+*.p8
+*.key
+*.mobileprovision
+
+# Local diagnostic logs, trip records, workbooks and exported personal files
+*.log
+diagnostic-log.txt
+tesla-logger-log.txt
+*.csv
+*.xlsx
+*.xls
+*.numbers
