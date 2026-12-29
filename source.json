@@ -1,0 +1,33 @@
+{
+  "name": "드라이브로그 (테스트)",
+  "identifier": "com.lispain.drivelog.source.test",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/9a8d401a97b2a07e7895d142bb204adec6a8899b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "apps": [
+    {
+      "name": "드라이브로그 (테스트)",
+      "bundleIdentifier": "com.lispain.teslablelogger",
+      "developerName": "lispain",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/9a8d401a97b2a07e7895d142bb204adec6a8899b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "versions": [
+        {
+          "version": "0.8.12",
+          "date": "2026-12-29T01:22:52Z",
+          "size": 35097028,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 238 · 9a8d401",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52399394608/DriveLog-unsigned.ipa"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "BluetoothAlways": "차량과 블루투스로 연결해 주행 구간을 기록합니다.",
+          "BluetoothPeripheral": "차량과 블루투스로 연결해 주행 구간을 기록합니다.",
+          "LocationWhenInUse": "주행 구간 기록과 주행 중 단속 안내에 위치를 사용합니다."
+        }
+      },
+      "localizedDescription": "테슬라 BLE 계기판, 경유지 전송 및 주행기록."
+    }
+  ],
+  "news": []
+}
