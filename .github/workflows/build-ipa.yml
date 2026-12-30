@@ -67,7 +67,7 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            VERSION_ARGS=(MARKETING_VERSION=0.8.24 CURRENT_PROJECT_VERSION=251)
+            VERSION_ARGS=(MARKETING_VERSION=0.8.25 CURRENT_PROJECT_VERSION=252)
           fi
           xcodebuild \
             -project TeslaBLELogger.xcodeproj \
@@ -87,8 +87,8 @@ jobs:
           if [ -z "$APP_PATH" ]; then echo "빌드된 .app을 찾지 못했습니다"; exit 1; fi
           echo "App: $APP_PATH"
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.24"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "251"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.25"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "252"
           fi
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
