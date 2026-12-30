@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/eee4710b7613c8a525725ab7bd3d1135b2634b4d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/b39592002b1d72f83841f0dbfd58214d9e51ae53/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/eee4710b7613c8a525725ab7bd3d1135b2634b4d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/b39592002b1d72f83841f0dbfd58214d9e51ae53/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
           "version": "0.8.19",
-          "date": "2026-12-30T12:24:19Z",
-          "size": 35202824,
+          "date": "2026-12-30T14:40:49Z",
+          "size": 35244888,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 246 · eee4710\n• FSD 실험 상태: 녹색 Assisted Driving 표시와 주행기록 내 확인 거리·시간 통계\n• BLE: 압축 응답 및 일반 응답 전환, 타임아웃·연결 안정성 개선\n• 카카오 SDK·REST 인증/통신/경로 오류 구분 및 조회 재시도 제한\n• 도로공사 휴게소·충전기 조회 진단, 기존 목록 유지 및 개인정보 가림 강화",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52748382835/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 246 · b395920",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52770953598/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
