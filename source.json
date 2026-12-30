@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/ef5762310675a5b0f8468e797f25c855b0714623/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/3d85e0201d44515a67b0f14a1c7f50bde0fd4bdd/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/ef5762310675a5b0f8468e797f25c855b0714623/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/3d85e0201d44515a67b0f14a1c7f50bde0fd4bdd/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
-          "version": "0.8.19",
-          "date": "2026-12-30T16:33:12Z",
-          "size": 35355432,
+          "version": "0.8.20",
+          "date": "2026-12-30T19:27:40Z",
+          "size": 35355535,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 246 · ef57623",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52787411819/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 247 · 3d85e02",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52793071442/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
