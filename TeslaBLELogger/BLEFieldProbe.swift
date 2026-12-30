@@ -7,6 +7,7 @@ struct BLEFieldProbe {
     static let prefix = "[BLE 탐색] "
     private struct Snapshot {
         var fields: String
+        var fingerprints: [String: Data]
         var camera: String
         var speedBucket: Int?
         var loggedAt: Date
@@ -32,8 +33,27 @@ struct BLEFieldProbe {
                           camera: CameraAlert?, now: Date = Date()) -> String? {
         failureLoggedAt.removeValue(forKey: category)
         let fields = blocks.map { name, bytes in
-            "\(name){\(Self.describe(bytes, redactNumeric: name != "drive"))}"
+            "\(name){\(Self.describe(bytes, redactNumeric: name != "drive", driveAllowlist: name == "drive"))}"
         }.joined(separator: " ")
+        // Compare hidden numeric values in memory without exposing them in exported logs.
+        var grouped: [String: Data] = [:]
+        for (name, bytes) in blocks {
+            guard let fields = BLEWireFields.decode(bytes) else { continue }
+            for field in fields {
+                let key = "\(name).\(field.number)"
+                let value: Data
+                switch field.value {
+                case .varint(let v): value = Data(String(v).utf8)
+                case .fixed32(let v): value = Data(String(v).utf8)
+                case .fixed64(let v): value = Data(String(v).utf8)
+                case .bytes(let v): value = v
+                }
+                // Include repeated-field order, kind/length, and hash rather than storing raw coordinates.
+                let digest = Data(SHA256.hash(data: value))
+                grouped[key, default: Data()].append(digest)
+            }
+        }
+        let fingerprints = grouped.mapValues { Data(SHA256.hash(data: $0)) }
         let cameraState: String
         if let camera {
             let kind = camera.isSection ? "구간진행" : (camera.isBackward ? "후면" : "접근")
@@ -45,23 +65,27 @@ struct BLEFieldProbe {
         }
         let previous = last[category]
         let cameraChanged = previous?.camera != cameraState
-        let fieldsChanged = previous?.fields != fields
+        let fieldsChanged = previous?.fingerprints != fingerprints
+        let changed = Set((previous?.fingerprints.keys.map { $0 } ?? []) + Array(fingerprints.keys))
+            .filter { previous?.fingerprints[$0] != fingerprints[$0] }
+        // Only metadata/field numbers, never unknown coordinates, identifiers or arbitrary values.
+        let changedText = changed.sorted().prefix(24).joined(separator: ",")
         let speedChanged = previous?.speedBucket != bucket
         let heartbeat = previous.map { now.timeIntervalSince($0.loggedAt) >= 10 } ?? true
         guard cameraChanged || fieldsChanged || speedChanged || heartbeat else { return nil }
-        last[category] = Snapshot(fields: fields, camera: cameraState, speedBucket: bucket, loggedAt: now)
+        last[category] = Snapshot(fields: fields, fingerprints: fingerprints, camera: cameraState, speedBucket: bucket, loggedAt: now)
         let speed = speedKmh.map { String(format: "%.1f", $0) } ?? "-"
         let distance = camera.flatMap { $0.distanceM.isFinite ? String(format: "%.0f", $0.distanceM) : nil } ?? "-"
         let remain = camera.flatMap { $0.sectionRemainM }.map { String($0) } ?? "-"
         let average = camera.flatMap { $0.sectionAvgSpeedKmh }.map { String($0) } ?? "-"
         let changes = [fieldsChanged ? "필드" : nil, cameraChanged ? "카메라" : nil,
                        speedChanged ? "속도" : nil, heartbeat ? "기준" : nil].compactMap { $0 }.joined(separator: "+")
-        return "\(Self.prefix)\(category) [\(changes)] BLE속도=\(speed)km/h 카카오=\(cameraState) 거리=\(distance)m 구간잔여=\(remain)m 평균=\(average) \(fields)"
+        return "\(Self.prefix)\(category) [\(changes)] BLE속도=\(speed)km/h 카카오=\(cameraState) 거리=\(distance)m 구간잔여=\(remain)m 평균=\(average) 변경필드=\(changedText) \(fields)"
     }
 
     /// protobuf wire 형식의 필드 번호·숫자 값·바이트 길이/해시를 출력한다.
     /// 고정 길이 수치는 해석을 단정하지 않고 원시 비트 값으로 표시한다.
-    static func describe(_ data: Data, redactNumeric: Bool = false) -> String {
+    static func describe(_ data: Data, redactNumeric: Bool = false, driveAllowlist: Bool = false) -> String {
         guard !data.isEmpty else { return "-" }
         let bytes = [UInt8](data)
         var cursor = 0
@@ -88,13 +112,14 @@ struct BLEFieldProbe {
         while cursor < bytes.count {
             guard let tag = readVarint(), tag >> 3 > 0, tag >> 3 <= 536_870_911 else { return fallback() }
             let field = tag >> 3
+            let masked = redactNumeric || (driveAllowlist && !(16...25).contains(field))
             switch tag & 7 {
             case 0:
                 guard let value = readVarint() else { return fallback() }
-                fields.append(redactNumeric ? "\(field):v" : "\(field):v=\(value)")
+                fields.append(masked ? "\(field):v" : "\(field):v=\(value)")
             case 1:
                 guard let value = readFixed(8) else { return fallback() }
-                fields.append(redactNumeric ? "\(field):f64" : "\(field):f64=0x\(value)")
+                fields.append(masked ? "\(field):f64" : "\(field):f64=0x\(value)")
             case 2:
                 guard let length = readVarint(), length <= UInt64(bytes.count - cursor) else { return fallback() }
                 let end = cursor + Int(length)
@@ -103,7 +128,7 @@ struct BLEFieldProbe {
                 fields.append("\(field):bytes=\(length)/\(digest(payload))")
             case 5:
                 guard let value = readFixed(4) else { return fallback() }
-                fields.append(redactNumeric ? "\(field):f32" : "\(field):f32=0x\(value)")
+                fields.append(masked ? "\(field):f32" : "\(field):f32=0x\(value)")
             default: return fallback()
             }
         }

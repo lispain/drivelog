@@ -130,6 +130,7 @@ struct SettingsView: View {
     @State private var showGuideLayoutEditor = false
 
     @State private var logFile: IdentifiableURL?
+    @AppStorage("bleExtendedProbe") private var bleExtendedProbe = false
     @AppStorage("bleTelemetryCompression") private var bleTelemetryCompression = true
     @State private var showPairing = false
     @State private var showApiKeys = false
@@ -790,6 +791,33 @@ struct SettingsView: View {
                                subtitle: "주행 데이터 zlib 압축 요청 · 다음 조회부터 적용",
                                isOn: $bleTelemetryCompression)
                 DriveHairline()
+                DriveToggleRow(title: "BLE 추가 필드 탐색 (실험)",
+                               subtitle: "P단 정차 중 GUI/차량 설정 읽기 · 실패 3회 시 중단",
+                               isOn: $bleExtendedProbe)
+                DriveHairline()
+                if let sample = model.lastSample,
+                   sample.driveStateFresh, Date().timeIntervalSince(sample.date) < 3,
+                   let fsd = sample.fsd {
+                    DisclosureGroup("FSD 차량 통계 (실험)") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(fsd.active.map { $0 ? "FSD 관측: 활성" : "FSD 관측: 비활성" } ?? "FSD 관측: 미확인")
+                            if let km = fsd.assistedKm { Text("누적 FSD " + String(format: "%.1f km", km)) }
+                            if let km = fsd.monthlyAssistedKm { Text("이번 달 FSD " + String(format: "%.1f km", km)) }
+                            if let km = fsd.currentHandsFreeKm { Text("현재 핸즈프리 " + String(format: "%.1f km", km)) }
+                            if let km = fsd.longestHandsFreeKm { Text("최장 핸즈프리 " + String(format: "%.1f km", km)) }
+                            if let days = fsd.streakDays { Text("연속 사용 " + String(days) + "일") }
+                            if let days = fsd.recentUsageDays { Text("최근 7일 사용 " + String(days.filter { $0 }.count) + "일") }
+                            ForEach(Array(fsd.monthlyMileage.sorted { $0.yearMonth > $1.yearMonth }.prefix(6).enumerated()), id: \.offset) { entry in
+                                Text(entry.element.yearMonth + " · " + String(format: "%.1f / %.1f km", entry.element.assistedKm, entry.element.totalKm))
+                            }
+                            Text("차량 보고값 · 미확인 필드는 표시하지 않음")
+                                .font(.caption)
+                        }
+                        .font(.system(size: 13))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                    }
+                    DriveHairline()
+                }
                 DriveTextButton(title: "진단 로그 공유",
                                 enabled: model.hasLogs) {
                     logFile = model.makeLogFile().map(IdentifiableURL.init)

@@ -32,6 +32,33 @@ struct FSDBLESmoke {
         precondition(FSDBLEState.decode(Data(floating(16, 10)))?.active == nil)
         precondition(FSDBLEState.decode(Data([0xC8, 0x01, 2])) == nil)
         precondition(FSDBLEState.decode(Data([0xC8])) == nil)
+        func bytes(_ field: UInt64, _ payload: [UInt8]) -> [UInt8] {
+            varint(field << 3 | 2) + varint(UInt64(payload.count)) + payload
+        }
+        let monthly = bytes(1, Array("2026-12".utf8)) + floating(2, 12) + floating(3, 30)
+        let usage = varint(1 << 3) + [1] + bytes(2, [1, 0, 1, 0, 1, 0, 1])
+        var details = floating(16, 30)
+        details += bytes(21, monthly)
+        details += varint(22 << 3) + [44]
+        details += bytes(23, usage)
+        details += varint(24 << 3) + [0]
+        let more = Data(details)
+        let detailed = FSDBLEState.decode(more)!
+        precondition(detailed.streakDays == 44 && detailed.rainbowRoadEnabled == false)
+        precondition(detailed.monthlyMileage.first?.yearMonth == "2026-12")
+        precondition(detailed.recentUsageDays?.filter { $0 }.count == 4)
+        func double(_ field: UInt64, _ value: Double) -> [UInt8] {
+            varint(field << 3 | 1) + (0..<8).map { UInt8(truncatingIfNeeded: value.bitPattern >> ($0 * 8)) }
+        }
+        let geo = Data(double(124, 37.123456789) + double(125, 127.123456789) + floating(128, 1))
+        let fix = BLELocationFix.decode(geo)!
+        precondition(abs(fix.latitude - 37.123456789) < 0.000000001)
+        precondition(BLELocationFix.decode(Data(double(124, 94) + double(125, 127) + floating(128, 1))) == nil)
+        precondition(BLELocationFix.decode(Data(double(124, 37) + double(125, 127))) == nil)
+        precondition(BLELocationFix.preferVehicle(carAge: 1, carAccuracy: 1, phoneAge: 0.5, phoneAccuracy: 20))
+        precondition(!BLELocationFix.preferVehicle(carAge: 5, carAccuracy: 1, phoneAge: 1, phoneAccuracy: 20))
+        precondition(!BLELocationFix.preferVehicle(carAge: 1, carAccuracy: 1, phoneAge: 0.5, phoneAccuracy: 5))
+        precondition(BLEWireFields.decode(Data([0x0a, 0xff])) == nil)
         var a = FSDTripAccumulator()
         a.observe(off, at: t)
         a.observe(on, at: t.addingTimeInterval(1))

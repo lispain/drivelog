@@ -911,26 +911,31 @@ final class AppModel: ObservableObject {
             self.lastSampleAt = sample.date
             self.refreshSampleFreshness(now: Date())
             var sample = sample
-            // 위치는 폰 GPS를 우선한다. 차량 BLE locationState는 주행 중 15초에 한 번만
-            // 새로 읽으므로 그대로 쓰면 위치가 최대 15초 낡아, 단속카메라 안내와 경로
-            // 안내가 15초마다 뚝뚝 끊긴다. 폰 GPS(10m 단위, 기준 0.6초)가 살아 있으면
-            // 그 좌표로 덮어쓰고, 폰 GPS가 없거나 오래/부정확할 때만 차량 위치를 쓴다.
+            // Use measured accuracy and age, never stale coordinates as current.
             let phone = self.locationManager.lastLocation
-            let phoneFresh = phone.map { sample.date.timeIntervalSince($0.timestamp) < 20 } ?? false
-            let phoneAccurate = phone.map { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 } ?? false
-            if let phone, phoneFresh, phoneAccurate {
+            let carAge = sample.locationDate.map { sample.date.timeIntervalSince($0) } ?? .infinity
+            let phoneAge = phone.map { sample.date.timeIntervalSince($0.timestamp) } ?? .infinity
+            let carUsable = BLELocationFix.usable(age: carAge, accuracy: sample.locationAccuracyM)
+            let phoneUsable = BLELocationFix.usable(age: phoneAge, accuracy: phone?.horizontalAccuracy)
+            if let phone, phoneUsable,
+               !BLELocationFix.preferVehicle(carAge: carAge, carAccuracy: sample.locationAccuracyM,
+                    phoneAge: phoneAge, phoneAccuracy: phone.horizontalAccuracy) {
                 sample.latitude = phone.coordinate.latitude
                 sample.longitude = phone.coordinate.longitude
-            } else if sample.latitude == nil, let phone {
-                // 차량 위치도 이번 턴에 못 받았으면, 정확도가 낮더라도 폰 GPS로 채운다.
-                sample.latitude = phone.coordinate.latitude
-                sample.longitude = phone.coordinate.longitude
+                sample.locationDate = phone.timestamp
+                sample.locationAccuracyM = phone.horizontalAccuracy
+                sample.locationSource = "폰 GPS"
+            } else if !carUsable {
+                // No reliable current fix. Navigation's independent phone stream may recover.
+                sample.latitude = nil
+                sample.longitude = nil
+                sample.locationDate = nil
+                sample.locationAccuracyM = nil
+                sample.locationSource = nil
             }
             // 표시 보장 2중 캐시: 서비스 캐시를 우회한 샘플(재연결 직후 등)이 와도
             // 직전 기어·누적거리를 유지해 화면에서 사라지지 않게 한다.
-            if sample.gear == .unknown, let lastGear = self.lastSample?.gear {
-                sample.gear = lastGear
-            }
+            // Unknown gear stays unknown for the recorder; the display has its own cache.
             if sample.odometerKm == nil {
                 sample.odometerKm = self.lastSample?.odometerKm
             }
@@ -971,7 +976,10 @@ final class AppModel: ObservableObject {
             // 폰 위치 콜백이 백그라운드에서 멈춰도 BLE 샘플 위치로 자동 전환을 판정한다.
             if let lat = sample.latitude, let lon = sample.longitude {
                 self.checkAutoSwitch(
-                    location: CLLocation(latitude: lat, longitude: lon), source: "BLE샘플")
+                    location: CLLocation(coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                        altitude: 0, horizontalAccuracy: sample.locationAccuracyM ?? -1,
+                        verticalAccuracy: -1, timestamp: sample.locationDate ?? .distantPast),
+                    source: sample.locationSource ?? "BLE샘플")
             }
             // PiP 왼쪽 기어 배지·하단 정보 바(배터리/이번 구간)에 쓸 공유 상태.
             DriveLiveState.shared.updateGear(sample.gear)
@@ -1814,7 +1822,7 @@ final class AppModel: ObservableObject {
         }
         guard routeCurrentSent, !isSendingDestination else { return }
         // 정확도가 너무 낮으면 엉뚱한 위치로 조기 전환할 수 있어 건너뛴다.
-        if location.horizontalAccuracy > 200 { return }
+        guard BLELocationFix.usable(age: Date().timeIntervalSince(location.timestamp), accuracy: location.horizontalAccuracy, maxAge: 5) else { return }
         if !routeAutoSwitch {
             // 일괄 전송 모드: 현재 정차지 150m 이내 진입 시 차량에 다시 보내지 않고
             // 앱 routeIndex만 다음 정차지로 넘겨 TBT·단속 안내·상태 표시를 차량 내비와 맞춘다.

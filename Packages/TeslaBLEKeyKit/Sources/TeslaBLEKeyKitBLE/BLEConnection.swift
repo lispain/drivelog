@@ -24,6 +24,9 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
     private var txCharacteristic: CBCharacteristic?
     private var rxCharacteristic: CBCharacteristic?
     private var connectContinuation: CheckedContinuation<Void, Error>?
+    private var connectID: UUID?
+    private var writeID: UUID?
+    private var sendInProgress = false
     private var writeContinuations: [CheckedContinuation<Void, Error>] = []
     private var framer = BLEFramer()
     private var blockLength = 20
@@ -95,11 +98,21 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
 
     public func connect(timeout: TimeInterval = 20) async throws {
         Log.info("Connecting to \(targetLocalName), timeout=\(timeout)s")
+        let id = UUID()
         do {
-            try await withTimeout(seconds: timeout) {
+            try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
                     self.queue.async {
+                        guard self.connectContinuation == nil else {
+                            continuation.resume(throwing: TeslaError.vehicleBusy); return
+                        }
+                        self.connectID = id
                         self.connectContinuation = continuation
+                        self.queue.asyncAfter(deadline: .now() + max(0.1, timeout)) {
+                            guard self.connectID == id else { return }
+                            self.abortTransport(TeslaError.timeout)
+                        }
                         if self.central == nil {
                             self.central = CBCentralManager(delegate: self, queue: self.queue)
                         } else if self.central?.state == .poweredOn {
@@ -108,6 +121,11 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
                             self.handleCentralState(central.state)
                         }
                     }
+                }
+            } onCancel: {
+                self.queue.async {
+                    guard self.connectID == id else { return }
+                    self.abortTransport(CancellationError())
                 }
             }
             Log.info("Connected to \(targetLocalName)")
@@ -123,6 +141,14 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
 
     public func send(_ message: Data) async throws {
         Log.debug("TX \(Log.dataSummary(message)), blockLength=\(blockLength)")
+        // Prevent interleaving chunks from two concurrent logical messages.
+        let acquired = queue.sync { () -> Bool in
+            guard !sendInProgress else { return false }
+            sendInProgress = true
+            return true
+        }
+        guard acquired else { throw TeslaError.vehicleBusy }
+        defer { queue.sync { sendInProgress = false } }
         let framed = try BLEFramer.encode(message)
         var chunks: [Data] = []
         var offset = 0
@@ -153,23 +179,60 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
                 continuation.resume(throwing: TeslaError.notConnected)
             }
             self.writeContinuations.removeAll()
+            self.writeID = nil
             self.peripheral = nil
             self.txCharacteristic = nil
             self.rxCharacteristic = nil
         }
     }
 
+    /// A missing write acknowledgement must not leave a checked continuation hung.
+    /// Retire the transport on timeout: CoreBluetooth callbacks have no request ID.
     private func write(_ chunk: Data) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                guard let peripheral = self.peripheral, let tx = self.txCharacteristic else {
-                    continuation.resume(throwing: TeslaError.notConnected)
-                    return
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
+                queue.async {
+                    guard let peripheral = self.peripheral, let tx = self.txCharacteristic,
+                          peripheral.state == .connected, self.writeContinuations.isEmpty else {
+                        continuation.resume(throwing: TeslaError.notConnected)
+                        return
+                    }
+                    self.writeID = id
+                    self.writeContinuations.append(continuation)
+                    self.queue.asyncAfter(deadline: .now() + max(1, self.allowedLatency)) {
+                        guard self.writeID == id else { return }
+                        Log.error("BLE write acknowledgement timeout; retiring transport")
+                        self.abortTransport(TeslaError.notConnected)
+                    }
+                    peripheral.writeValue(chunk, for: tx, type: .withResponse)
                 }
-                self.writeContinuations.append(continuation)
-                peripheral.writeValue(chunk, for: tx, type: .withResponse)
+            }
+        } onCancel: {
+            self.queue.async {
+                guard self.writeID == id else { return }
+                self.abortTransport(CancellationError())
             }
         }
+    }
+
+    // Must execute on queue.
+    private func abortTransport(_ error: Error) {
+        cachedConnectActive = false
+        cachedConnectGeneration &+= 1
+        central?.stopScan()
+        if let peripheral { central?.cancelPeripheralConnection(peripheral) }
+        peripheral = nil
+        txCharacteristic = nil
+        rxCharacteristic = nil
+        framer = BLEFramer()
+        writeID = nil
+        resumeConnect(with: error)
+        for continuation in writeContinuations { continuation.resume(throwing: error) }
+        writeContinuations.removeAll()
+        receiveContinuation?.finish()
+        receiveContinuation = nil
     }
 
     private func startScan() {
@@ -283,12 +346,14 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
     private func resumeConnect() {
         guard let continuation = connectContinuation else { return }
         connectContinuation = nil
+        connectID = nil
         continuation.resume()
     }
 
     private func resumeConnect(with error: Error) {
         guard let continuation = connectContinuation else { return }
         connectContinuation = nil
+        connectID = nil
         continuation.resume(throwing: error)
     }
 }
@@ -296,6 +361,7 @@ public final class BLEConnection: NSObject, VehicleConnector, @unchecked Sendabl
 extension BLEConnection: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         queue.async {
+            guard self.connectContinuation != nil else { return }
             self.handleCentralState(central.state)
         }
     }
@@ -308,7 +374,7 @@ extension BLEConnection: CBCentralManagerDelegate {
     ) {
         queue.async {
             let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-            guard localName == self.targetLocalName else { return }
+            guard self.connectContinuation != nil, self.peripheral == nil, localName == self.targetLocalName else { return }
 
             let connectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? true
             Log.debug("Discovered \(localName ?? "nil"), RSSI=\(RSSI), connectable=\(connectable)")
@@ -351,6 +417,7 @@ extension BLEConnection: CBCentralManagerDelegate {
                 continuation.resume(throwing: error ?? TeslaError.notConnected)
             }
             self.writeContinuations.removeAll()
+            self.writeID = nil
             self.receiveContinuation?.finish()
             self.resumeConnect(with: error ?? TeslaError.notConnected)
         }
@@ -360,6 +427,7 @@ extension BLEConnection: CBCentralManagerDelegate {
 extension BLEConnection: CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         queue.async {
+            guard peripheral === self.peripheral, self.connectContinuation != nil else { return }
             if let error {
                 self.failConnect(with: error)
                 return
@@ -377,6 +445,7 @@ extension BLEConnection: CBPeripheralDelegate {
 
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         queue.async {
+            guard peripheral === self.peripheral, self.connectContinuation != nil else { return }
             if let error {
                 Log.error("Characteristic discovery failed:", Log.errorSummary(error))
                 self.failConnect(with: error)
@@ -406,6 +475,7 @@ extension BLEConnection: CBPeripheralDelegate {
         error: Error?
     ) {
         queue.async {
+            guard peripheral === self.peripheral, self.connectContinuation != nil else { return }
             if let error {
                 self.failConnect(with: error)
                 return
@@ -424,7 +494,8 @@ extension BLEConnection: CBPeripheralDelegate {
 
     public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         queue.async {
-            guard !self.writeContinuations.isEmpty else { return }
+            guard peripheral === self.peripheral, characteristic === self.txCharacteristic, !self.writeContinuations.isEmpty else { return }
+            self.writeID = nil
             let continuation = self.writeContinuations.removeFirst()
             if let error {
                 continuation.resume(throwing: error)
@@ -436,7 +507,7 @@ extension BLEConnection: CBPeripheralDelegate {
 
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         queue.async {
-            guard error == nil, characteristic.uuid == Self.fromVehicleCharacteristicUUID, let value = characteristic.value else {
+            guard peripheral === self.peripheral, error == nil, characteristic.uuid == Self.fromVehicleCharacteristicUUID, let value = characteristic.value else {
                 if let error { Log.error("RX notification error:", Log.errorSummary(error)) }
                 return
             }

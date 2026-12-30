@@ -105,17 +105,20 @@ enum ProviderDiagnostics {
 struct ProviderRetryGate {
     private var failedKey: String?
     private var failedAt: Date?
+    private var consecutiveFailures = 0
     func canAttempt(key: String, now: Date = Date(), delay: TimeInterval) -> Bool {
         guard failedKey == key, let failedAt else { return true }
         let age = now.timeIntervalSince(failedAt)
-        return age < 0 || age >= delay
+        return age < 0 || age >= min(900, delay * Double(1 << min(4, max(0, consecutiveFailures - 1))))
     }
     mutating func markFailure(key: String, now: Date = Date()) {
+        consecutiveFailures = failedKey == key ? min(5, consecutiveFailures + 1) : 1
         failedKey = key
         failedAt = now
     }
     mutating func reset() {
         failedKey = nil
         failedAt = nil
+        consecutiveFailures = 0
     }
 }

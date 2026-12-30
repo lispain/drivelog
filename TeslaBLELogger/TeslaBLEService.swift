@@ -57,11 +57,7 @@ final class TeslaBLEService {
             // The summary records actual compressed/plain replies without packet bytes.
             Task { @MainActor in
                 guard let self else { return }
-                if message.contains("Telemetry zlib RX") {
-                    self.compressedReplies += 1
-                } else if message.contains("Telemetry plain RX") {
-                    self.plainReplies += 1
-                } else if message.contains("Inbound domain=infotainment"), message.contains("fault=0") {
+                if message.contains("Inbound domain=infotainment"), message.contains("fault=0") {
                     // Normal inbound packets are counted after authentication only.
                 } else if ["Process response failed", "dropped", "dropping", "parse inbound",
                            "Replayed", "Framer error", "Session info", "fault="].contains(where: { message.contains($0) }) {
@@ -300,11 +296,16 @@ final class TeslaBLEService {
                 lastChargeFetchAt = .distantPast
                 lastLocationFetchAt = .distantPast
                 pendingLocation = nil
+                selectedLocationDate = nil
+                lastExtraProbeAt = .distantPast
+                extraProbeConfigDone = false
+                extraProbeFailures = 0
                 lastCompressionRequested = nil
                 compressionRetryAt = .distantPast
                 compressionSuccess = false
                 compressionFailures = 0
                 driveTimeout = 2.5
+                pollingCooldownUntil = .distantPast
                 compressedReplies = 0
                 plainReplies = 0
                 driveSuccesses = 0
@@ -338,10 +339,10 @@ final class TeslaBLEService {
                         // The sample has already reached UI/recorder before the optional query.
                         // Do not run a secondary query if navigation is waiting.
                         if !destinationCommandPending {
-                            try await fetchOneAuxiliary(vehicle)
+                            try await fetchOneAuxiliary(vehicle, sample: sample)
                         }
                         logPollSummaryIfNeeded()
-                        // 목표 주기: 주행 0.2초(5Hz), 주차 2초. 응답이 온 뒤 추가로 자는 게
+                        // 목표 주기: 주행 0.4초, 실패 후 0.7초, 주차 2초. 응답이 온 뒤 추가로 자는 게
                         // 아니라 턴 시작부터 재서 남은 시간만 쉰다. BLE 응답 자체가 목표보다
                         // 오래 걸리면 쉬지 않고 바로 다음 턴으로 가므로, 실제 주기는
                         // max(목표, BLE 응답 시간)이 된다. 더 짧게 잡으면 요청만 쌓이고
@@ -350,9 +351,9 @@ final class TeslaBLEService {
                         if isDrivingPoll, turnElapsed > 1,
                            lastSlowTurnLogAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
                             lastSlowTurnLogAt = Date()
-                            log("진단: BLE 폴링 턴이 느림 \(String(format: "%.1f", turnElapsed))초 (목표 0.2초)")
+                            log("진단: BLE 폴링 턴이 느림 \(String(format: "%.1f", turnElapsed))초 (주행 목표 0.4~0.7초)")
                         }
-                        let targetInterval: TimeInterval = isDrivingPoll ? 0.2 : 2.0
+                        let targetInterval: TimeInterval = isDrivingPoll ? (Date() < pollingCooldownUntil ? 0.7 : 0.4) : 2.0
                         let remaining = targetInterval - turnElapsed
                         if remaining > 0 {
                             try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
@@ -364,6 +365,7 @@ final class TeslaBLEService {
                         // 바로 외부 catch로 빠져 세션을 닫고 2초 뒤 재연결한다(0.7.125).
                         if Self.isSessionLossError(error) { throw error }
                         failures += 1
+                        pollingCooldownUntil = Date().addingTimeInterval(30)
                         logPollSummaryIfNeeded()
                         // 주행 중 연속 실패는 초고속 폴링을 잠시 접고, 다음 턴에
                         // 전체 카테고리를 한 번 읽어 상태를 되찾게 한다.
@@ -419,6 +421,7 @@ final class TeslaBLEService {
     /// 연결이 끊길 때마다 지워서, 재연결 직후 주행 응답이 빠진 첫 샘플이
     /// 기어 '-'·누적거리 '-'로 화면을 덮었다.
     private var lastKnownGear: Gear = .unknown
+    private var lastKnownGearAt: Date?
     private var lastKnownOdometerKm: Double?
     private var driveCacheVin: String?
     private var lastSlowTurnLogAt: Date?
@@ -455,6 +458,7 @@ final class TeslaBLEService {
 
     private func resetKnownDriveCache() {
         lastKnownGear = .unknown
+        lastKnownGearAt = nil
         lastKnownOdometerKm = nil
         lastValidDriveAt = nil
         lastKnownSpeedKmh = nil
@@ -470,10 +474,11 @@ final class TeslaBLEService {
     private func sampleWithKnownDriveCache(from data: CarServer_VehicleData,
                                            driveStateFresh: Bool) -> VehicleSample {
         var sample = Self.sample(from: data)
+        sample.locationDate = selectedLocationDate
         sample.driveStateFresh = driveStateFresh
         let now = Date()
         if driveStateFresh {
-            lastValidDriveAt = now
+            if sample.speedKmh != nil || sample.gear != .unknown { lastValidDriveAt = now }
             if let speed = sample.speedKmh { lastKnownSpeedKmh = speed }
             if let power = sample.powerKw { lastKnownPowerKw = power }
             if let route = sample.routeDestination {
@@ -501,9 +506,10 @@ final class TeslaBLEService {
             }
         }
         if sample.gear == .unknown {
-            sample.gear = lastKnownGear
+            if let lastKnownGearAt, now.timeIntervalSince(lastKnownGearAt) <= 3 { sample.gear = lastKnownGear }
         } else {
             lastKnownGear = sample.gear
+            lastKnownGearAt = now
         }
         // 배터리 잔량은 값이 온 턴에만 캐시를 갱신하고, 빠진 턴은 직전 유효값을 유지한다.
         if let battery = sample.batteryPercent {
@@ -610,11 +616,13 @@ final class TeslaBLEService {
     private var hasCachedChargeState = false
     private var lastChargeFetchAt: Date = .distantPast
     private var lastLocationFetchAt: Date = .distantPast
+    private var selectedLocationDate: Date?
     private var pendingLocation: (state: CarServer_LocationState, date: Date)?
     private var destinationCommandPending = false
     private var pollingVehicle: TeslaVehicle?
     private var pollingRequestInFlight: Bool { pollingVehicle != nil && pollingVehicle === vehicle }
     private var driveTimeout: TimeInterval = 2.5
+    private var pollingCooldownUntil = Date.distantPast
     private var compressionRetryAt: Date = .distantPast
     private var compressionSuccess = false
     private var compressionFailures = 0
@@ -651,16 +659,22 @@ final class TeslaBLEService {
         }
         let compress = enabled && now >= compressionRetryAt
         do {
-            var data = try await vehicleData(vehicle, charge: false, drive: true, location: false,
+            let reply = try await vehicleData(vehicle, charge: false, drive: true, location: false,
                                              compress: compress, timeout: driveTimeout)
+            var data = reply.data
             // From a recent, successful auxiliary query only; never re-use old coordinates.
             if hasCachedChargeState { data.chargeState = cachedChargeState }
+            selectedLocationDate = data.hasLocationState ? Date() : nil
             if let pendingLocation, Date().timeIntervalSince(pendingLocation.date) < 2.5 {
                 data.locationState = pendingLocation.state
+                selectedLocationDate = pendingLocation.date
             }
             pendingLocation = nil
             driveSuccesses += 1
-            if compress { compressionSuccess = true; compressionFailures = 0 }
+            if compress {
+                compressionSuccess = compressionSuccess || reply.compressed
+                compressionFailures = 0
+            }
             driveTimeout = max(2.5, min(4.0, driveTimeout * 0.9))
             return (data, true)
         } catch {
@@ -677,10 +691,13 @@ final class TeslaBLEService {
                     if case .protocolFault(let code) = teslaError { rejected = [9, 10, 13].contains(code) }
                     else { rejected = false }
                     if teslaError == .timeout { compressionFailures += 1 }
-                    if rejected || (!compressionSuccess && compressionFailures >= 2) {
+                    let decodeFailed: Bool
+                    if case .malformedResponse(let details) = teslaError { decodeFailed = details.contains("zlib decode failed") }
+                    else { decodeFailed = false }
+                    if rejected || decodeFailed || (!compressionSuccess && compressionFailures >= 2) {
                         compressionRetryAt = Date().addingTimeInterval(30)
                         compressionFailures = 0
-                        log("진단: BLE 압축 미확인 · 30초간 일반 응답으로 전환")
+                        log("진단: BLE 압축 응답 미확인/해석 실패 · 30초간 일반 응답으로 전환")
                     }
                 }
             }
@@ -691,21 +708,35 @@ final class TeslaBLEService {
 
     /// Serial secondary read after publishing drive, at most one per turn.
     /// A failure is not a failed drive sample; do not retry it before its next interval.
-    private func fetchOneAuxiliary(_ vehicle: TeslaVehicle) async throws {
+    private var lastExtraProbeAt = Date.distantPast
+    private var extraProbeConfigDone = false
+    private var extraProbeFailures = 0
+
+    private func fetchOneAuxiliary(_ vehicle: TeslaVehicle, sample: VehicleSample) async throws {
         let now = Date()
         let chargeInterval: TimeInterval = isDrivingPoll ? 15 : 10
-        let locationInterval: TimeInterval = isDrivingPoll ? 15 : 30
+        let locationInterval: TimeInterval = isDrivingPoll ? 8 : 30
         let chargeDue = now.timeIntervalSince(lastChargeFetchAt) >= chargeInterval
         let locationDue = now.timeIntervalSince(lastLocationFetchAt) >= locationInterval
-        guard chargeDue || locationDue else { return }
+        guard chargeDue || locationDue else {
+            // Opt-in, stationary P only, one extra read per turn, bounded failure cooldown.
+            if UserDefaults.standard.bool(forKey: "bleExtendedProbe"),
+               sample.gear == .park, lastKnownGearAt.map({ now.timeIntervalSince($0) < 1 }) == true,
+               sample.speedKmh.map({ $0 >= 0 && $0 < 1 }) == true,
+               now.timeIntervalSince(lastExtraProbeAt) >= (extraProbeFailures > 0 ? 60 : 5) {
+                try await fetchExtraProbe(vehicle, now: now)
+            }
+            return
+        }
         // Oldest overdue wins, even if charge has never succeeded.
         let charge = chargeDue && (!locationDue || lastChargeFetchAt <= lastLocationFetchAt)
         if charge { lastChargeFetchAt = now } else { lastLocationFetchAt = now }
         let category = charge ? "ChargeState" : "LocationState"
         do {
-            let data = try await vehicleData(vehicle, charge: charge, drive: false, location: !charge,
+            let reply = try await vehicleData(vehicle, charge: charge, drive: false, location: !charge,
                                              compress: compressionEnabled && now >= compressionRetryAt,
                                              timeout: 1.8)
+            let data = reply.data
             if charge {
                 cachedChargeState = data.chargeState
                 hasCachedChargeState = true
@@ -720,9 +751,43 @@ final class TeslaBLEService {
         }
     }
 
+    private func fetchExtraProbe(_ vehicle: TeslaVehicle, now: Date) async throws {
+        guard !pollingRequestInFlight, self.vehicle === vehicle else { return }
+        guard extraProbeFailures < 3 else { return }
+        lastExtraProbeAt = now
+        let field: UInt8 = extraProbeConfigDone ? 1 : 6
+        let category = field == 1 ? "GuiSettings" : "VehicleConfig"
+        extraProbeConfigDone = true
+        pollingVehicle = vehicle
+        defer { if pollingVehicle === vehicle { pollingVehicle = nil } }
+        do {
+            let reply = try await vehicle.probeVehicleDataCategory(field,
+                responseFlags: compressionEnabled && now >= compressionRetryAt
+                    ? TeslaVehicle.compressedTelemetryFlags : TeslaVehicle.defaultFlags, timeout: 1.8)
+            try Task.checkCancellation()
+            guard case .vehicleData(let data) = reply.response.responseMsg else {
+                throw TeslaError.malformedResponse("missing probe data")
+            }
+            // Decode only the shape and changes of unknown nested blocks. No raw config values.
+            let outer = BLEWireFields.decode(data.unknownFields.data) ?? []
+            var blocks: [(String, Data)] = []
+            for f in outer {
+                if case .bytes(let bytes) = f.value { blocks.append(("extra" + String(f.number), bytes)) }
+            }
+            guard !blocks.isEmpty else { throw TeslaError.malformedResponse("probe category unavailable") }
+            extraProbeFailures = 0
+            if let line = fieldProbe.observe(category: category, blocks: blocks, speedKmh: nil, camera: nil) { log(line) }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            if Self.isSessionLossError(error) { throw error }
+            extraProbeFailures += 1
+            log("진단: BLE 추가 탐색 " + category + " 응답 미확인 · 실패 " + String(extraProbeFailures) + "/3")
+        }
+    }
+
     /// 카테고리 하나만 요청한다. 여러 개를 한 번에 실으면 응답 MTU 초과(fault 25).
     private func vehicleData(_ vehicle: TeslaVehicle, charge: Bool, drive: Bool, location: Bool,
-                             compress: Bool, timeout: TimeInterval) async throws -> CarServer_VehicleData {
+                             compress: Bool, timeout: TimeInterval) async throws -> (data: CarServer_VehicleData, compressed: Bool) {
         try Task.checkCancellation()
         guard self.vehicle === vehicle else { throw TeslaError.notConnected }
         guard !pollingRequestInFlight else { throw TeslaError.vehicleBusy }
@@ -734,9 +799,10 @@ final class TeslaBLEService {
         if drive { getData.getDriveState = CarServer_GetDriveState() }
         if location { getData.getLocationState = CarServer_GetLocationState() }
         action.getVehicleData = getData
-        let response = try await vehicle.sendVehicleAction(action,
+        let reply = try await vehicle.sendTelemetryAction(action,
             responseFlags: compress ? TeslaVehicle.compressedTelemetryFlags : TeslaVehicle.defaultFlags,
-            timeout: timeout, retry: false)
+            timeout: timeout)
+        let response = reply.response
         try Task.checkCancellation()
         guard case .vehicleData(let data) = response.responseMsg else {
             throw NSError(domain: "TeslaBLELogger", code: 1,
@@ -764,7 +830,8 @@ final class TeslaBLEService {
                                          camera: KakaoSafetyService.shared.alert) {
             log(line)
         }
-        return data
+        if reply.compressed { compressedReplies += 1 } else { plainReplies += 1 }
+        return (data, reply.compressed)
     }
 
     private static func gear(from data: CarServer_VehicleData) -> Gear {
@@ -807,6 +874,12 @@ final class TeslaBLEService {
            location.latitude != 0 || location.longitude != 0 {
             latitude = Double(location.latitude)
             longitude = Double(location.longitude)
+        }
+
+        let highPrecision = data.hasLocationState ? BLELocationFix.decode(location.unknownFields.data) : nil
+        if let highPrecision {
+            latitude = highPrecision.latitude
+            longitude = highPrecision.longitude
         }
 
         var rangeKm: Double?
@@ -861,6 +934,8 @@ final class TeslaBLEService {
             routeEnergyAtArrival: drive.optionalActiveRouteEnergyAtArrival != nil ? Double(drive.activeRouteEnergyAtArrival) : nil,
             latitude: latitude,
             longitude: longitude,
+            locationAccuracyM: highPrecision?.accuracyM,
+            locationSource: highPrecision?.source,
             tirePressureFLPsi: tireFL,
             tirePressureFRPsi: tireFR,
             tirePressureRLPsi: tireRL,

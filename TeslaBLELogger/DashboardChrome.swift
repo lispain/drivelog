@@ -372,6 +372,10 @@ struct DashboardSpeedCluster: View {
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(DriveTheme.green)
                 .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(DriveTheme.green.opacity(0.12), in: Capsule())
                 .frame(width: Metrics.width, height: Metrics.gearRowHeight)
         } else {
         HStack(spacing: Metrics.gearSpacing) {

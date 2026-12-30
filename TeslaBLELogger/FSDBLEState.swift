@@ -9,8 +9,54 @@ struct FSDBLEState: Equatable {
     var currentHandsFreeKm: Double?
     var longestHandsFreeKm: Double?
     var monthlyAssistedKm: Double?
+    var streakDays: Int?
+    var rainbowRoadEnabled: Bool?
+    var monthlyMileage: [MonthlyMileage] = []
+    var weekStartsOnSunday: Bool?
+    var recentUsageDays: [Bool]?
+
+    struct MonthlyMileage: Equatable {
+        let yearMonth: String
+        let assistedKm: Double
+        let totalKm: Double
+    }
+
+    private static func month(_ data: Data) -> MonthlyMileage? {
+        guard let fields = BLEWireFields.decode(data) else { return nil }
+        var label: String?, assisted: Double?, total: Double?
+        for f in fields {
+            switch (f.number, f.value) {
+            case (1, .bytes(let value)):
+                if let text = String(data: value, encoding: .utf8), text.count == 7,
+                   text.range(of: "^[0-9]{4}-(0[1-9]|1[0-2])$", options: .regularExpression) != nil { label = text }
+            case (2, .fixed32(let v)): assisted = Double(Float(bitPattern: v)) * 1.609344
+            case (3, .fixed32(let v)): total = Double(Float(bitPattern: v)) * 1.609344
+            default: break
+            }
+        }
+        guard let label, let assisted, let total, assisted.isFinite, total.isFinite,
+              assisted >= 0, total >= 0, total <= 10_000_000, assisted <= total + 0.1 else { return nil }
+        return MonthlyMileage(yearMonth: label, assistedKm: assisted, totalKm: total)
+    }
+
+    private mutating func readUsage(_ data: Data) {
+        guard let fields = BLEWireFields.decode(data) else { return }
+        var days: [Bool] = []
+        for f in fields {
+            switch (f.number, f.value) {
+            case (1, .varint(let v)) where v <= 1: weekStartsOnSunday = v == 1
+            case (2, .varint(let v)) where v <= 1: days.append(v == 1)
+            case (2, .bytes(let values)):
+                guard values.count <= 7, values.allSatisfy({ $0 <= 1 }) else { return }
+                days.append(contentsOf: values.map { $0 == 1 })
+            default: break
+            }
+        }
+        if days.count == 7 { recentUsageDays = days }
+    }
 
     static func decode(_ data: Data) -> FSDBLEState? {
+        guard data.count <= 65_536 else { return nil }
         let bytes = Array(data)
         var i = 0
         var result = FSDBLEState()
@@ -33,12 +79,18 @@ struct FSDBLEState: Equatable {
             case 0:
                 guard let value = varint() else { return nil }
                 if field == 25 { result.active = value <= 1 ? value == 1 : nil }
+                if field == 22, value <= 36500 { result.streakDays = Int(value) }
+                if field == 24, value <= 1 { result.rainbowRoadEnabled = value == 1 }
             case 1:
                 guard bytes.count - i >= 8 else { return nil }
                 i += 8
             case 2:
                 guard let n = varint(), n <= UInt64(bytes.count - i) else { return nil }
+                let payload = Data(bytes[i..<(i + Int(n))])
                 i += Int(n)
+                if field == 21, result.monthlyMileage.count < 120, let month = Self.month(payload) {
+                    result.monthlyMileage.append(month)
+                } else if field == 23 { result.readUsage(payload) }
             case 5:
                 guard bytes.count - i >= 4 else { return nil }
                 let bits = UInt32(bytes[i]) | UInt32(bytes[i+1]) << 8 |

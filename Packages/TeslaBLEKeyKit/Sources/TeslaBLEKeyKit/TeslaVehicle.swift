@@ -94,21 +94,44 @@ public final class TeslaVehicle {
         // 인포테인먼트는 AES-GCM 암호화 세션이 필요하다. HMAC으로 보내면
         // 데이터 요청이 fault 28(REQUIRES_RESPONSE_ENCRYPTION)로 거부될 수 있다.
         return try await getInfotainmentResult(payload: bytes, auth: .gcm,
-                                               responseFlags: responseFlags, timeout: timeout, retry: retry)
+                                               responseFlags: responseFlags, timeout: timeout, retry: retry).response
     }
 
     /// vendored proto에 없는 VehicleAction 필드(예: 내비게이션 106/53)를
     /// 직접 인코딩한 CarServer.Action 바이트로 보낸다. AES-GCM 암호화 사용.
     @discardableResult
     public func sendRawInfotainmentAction(_ payload: Data) async throws -> CarServer_Response {
-        return try await getInfotainmentResult(payload: payload, auth: .gcm)
+        return try await getInfotainmentResult(payload: payload, auth: .gcm).response
+    }
+
+    /// Metadata belongs to the matched, authenticated response, not a global log event.
+    public func sendTelemetryAction(_ action: CarServer_VehicleAction,
+                                    responseFlags: UInt32, timeout: TimeInterval) async throws
+        -> (response: CarServer_Response, compressed: Bool) {
+        var carAction = CarServer_Action()
+        carAction.vehicleAction = action
+        return try await getInfotainmentResult(payload: carAction.serializedData(), auth: .gcm,
+                                               responseFlags: responseFlags, timeout: timeout, retry: false)
+    }
+
+    /// Read-only GetVehicleData community category. The allowlist and fixed envelope
+    /// prohibit arbitrary command/action messages; never retry speculative queries.
+    public func probeVehicleDataCategory(_ field: UInt8, responseFlags: UInt32,
+                                          timeout: TimeInterval) async throws
+        -> (response: CarServer_Response, compressed: Bool) {
+        guard [UInt8(1), 6].contains(field) else {
+            throw TeslaError.malformedResponse("unsupported probe category")
+        }
+        let payload = Data([0x12, 0x04, 0x0a, 0x02, field << 3 | 2, 0x00])
+        return try await getInfotainmentResult(payload: payload, auth: .gcm,
+                                               responseFlags: responseFlags, timeout: timeout, retry: false)
     }
 
     private func getInfotainmentResult(
         payload: Data,
         auth: AuthMethod,
         responseFlags: UInt32? = nil, timeout: TimeInterval? = nil, retry: Bool = true
-    ) async throws -> CarServer_Response {
+    ) async throws -> (response: CarServer_Response, compressed: Bool) {
         let requestTimeout = timeout ?? configuration.commandTimeout
         while true {
             do {
@@ -131,10 +154,10 @@ public final class TeslaVehicle {
 
     private func readInfotainmentResponse(
         receiver: ResponseReceiver, timeout: TimeInterval
-    ) async throws -> CarServer_Response {
+    ) async throws -> (response: CarServer_Response, compressed: Bool) {
         try await withTimeout(seconds: timeout) {
             for try await message in receiver.messages() {
-                return try carServerResponse(from: message)
+                return (try carServerResponse(from: message), message.flags & ZlibResponse.compressedFlag != 0)
             }
             throw TeslaError.notConnected
         }

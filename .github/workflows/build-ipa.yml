@@ -34,7 +34,7 @@ jobs:
 
       - name: Verify FSD telemetry and trip accounting
         run: |
-          swiftc TeslaBLELogger/FSDBLEState.swift TeslaBLELogger/Models.swift Tests/FSDBLESmoke.swift -o "$RUNNER_TEMP/fsd-smoke"
+          swiftc TeslaBLELogger/BLEWireFields.swift TeslaBLELogger/FSDBLEState.swift TeslaBLELogger/Models.swift Tests/FSDBLESmoke.swift -o "$RUNNER_TEMP/fsd-smoke"
           "$RUNNER_TEMP/fsd-smoke"
 
       - name: Verify bounded zlib response decoding

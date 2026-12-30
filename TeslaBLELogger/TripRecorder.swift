@@ -260,11 +260,12 @@ final class TripRecorder {
             if let lastLocation {
                 let delta = location.distance(from: lastLocation) / 1000.0
                 // GPS 튐으로 보이는 큰 점프는 버린다.
-                if delta < 1.0 {
+                let dt = location.timestamp.timeIntervalSince(lastLocation.timestamp)
+                if dt > 0, dt <= 30, delta < min(1.0, dt * 0.075 + 0.02) {
                     gpsDistanceKm += delta
                 }
             }
-            lastLocation = location
+            if lastLocation.map({ location.timestamp > $0.timestamp }) ?? true { lastLocation = location }
         }
 
         // 평균 전비용 에너지 적분: 예전 샘플과의 시간 간격 동안 powerKw(kW)를 그대로 적분한다.
@@ -362,7 +363,9 @@ final class TripRecorder {
 
     private func location(from sample: VehicleSample) -> CLLocation? {
         guard let latitude = sample.latitude, let longitude = sample.longitude else { return nil }
-        return CLLocation(latitude: latitude, longitude: longitude)
+        return CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                          altitude: 0, horizontalAccuracy: sample.locationAccuracyM ?? -1,
+                          verticalAccuracy: -1, timestamp: sample.locationDate ?? sample.date)
     }
 
     // MARK: - 진행 중 구간 저장/복원 (앱이 죽어도 구간이 사라지지 않게)

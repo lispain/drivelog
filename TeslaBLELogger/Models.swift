@@ -37,6 +37,9 @@ struct VehicleSample {
     var routeEnergyAtArrival: Double?
     var latitude: Double?
     var longitude: Double?
+    var locationDate: Date? = nil
+    var locationAccuracyM: Double? = nil
+    var locationSource: String? = nil
     /// 이번 샘플의 주행 데이터(driveState)가 이번 턴 차량 응답에서 실제로 온 것인지(0.7.119).
     /// false면 주행 요청이 일시 실패(fault 25 등)해 직전 캐시로 채운 샘플이라
     /// 차 목적지 유무·속도·남은 거리를 '지금 차의 상태'로 판정하면 안 된다.

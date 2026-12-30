@@ -88,7 +88,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         let previous = lastLocation
         let usable = locations.filter { location in
             location.horizontalAccuracy >= 0 && location.horizontalAccuracy <= 100
-                && now.timeIntervalSince(location.timestamp) <= 10
+                && BLELocationFix.usable(age: now.timeIntervalSince(location.timestamp), accuracy: location.horizontalAccuracy, maxAge: 10)
                 && (previous.map { location.timestamp > $0.timestamp } ?? true)
         }
         guard let location = usable.last else { return }
