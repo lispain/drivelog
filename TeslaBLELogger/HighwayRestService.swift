@@ -269,6 +269,14 @@ private struct GuideRestSupplement {
 }
 
 private enum EntryCheck: Sendable { case ok, bad, inconclusive }
+private struct EntryCheckObservation: Sendable {
+    var check: EntryCheck
+    var diagnostic: String? = nil
+}
+private struct RegionCodeObservation: Sendable {
+    var code: String?
+    var diagnostic: String? = nil
+}
 
 // MARK: - 서비스
 
@@ -312,6 +320,7 @@ final class HighwayRestService {
     private var mappingLoaded = false
     private var catalogNote = ""
     private var lastExKey = ""
+    private var catalogRetry = ProviderRetryGate()
     /// 도로공사 목록 없이 카카오 안내 문구의 휴게소만으로 표시 중인지.
     private var guideFallback = false
     /// 지금 경로의 경로선. 민자고속도로 휴게소 충전소의 진행 방향 좌우(side)를 볼 때 쓴다(0.7.130).
@@ -322,15 +331,22 @@ final class HighwayRestService {
     func load(routeKey: String, polyline: RoutePolyline, roadSegments: [RouteRoadSegment],
               guideRestPoints: [RouteRestPoint],
               kakaoKey: String, dataGoKrKey: String, exDataKey: String) {
-        hasDataKey = !dataGoKrKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        lastDataKey = dataGoKrKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        lastKakaoKey = kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDataKey = dataGoKrKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDataKey != lastDataKey {
+            lastStatusAttempt = .distantPast
+            stationsFetchFailed = false
+        }
+        hasDataKey = !trimmedDataKey.isEmpty
+        lastDataKey = trimmedDataKey
+        let trimmedKakaoKey = kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kakaoKeyChanged = trimmedKakaoKey != lastKakaoKey
+        lastKakaoKey = trimmedKakaoKey
         currentPolyline = polyline
         let exKey = exDataKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let exKeyChanged = exKey != lastExKey
         lastExKey = exKey
         // 도로공사 키를 새로 넣으면 같은 목적지라도 방면 검증을 다시 한다.
-        if routeKey == self.routeKey, !exKeyChanged, rebuilding || !seeds.isEmpty {
+        if routeKey == self.routeKey, !exKeyChanged, !kakaoKeyChanged, rebuilding || !seeds.isEmpty {
             // 같은 목적지라도 주행 중 재탐색으로 경로선이 바뀌면(0.7.130) 새 경로선에 씨앗의
             // alongM을 다시 투영해 거리 뻥튀기를 막는다(경로선에서 700m 넘게 벗어난 휴게소는 제외).
             currentPolyline = polyline
@@ -363,8 +379,9 @@ final class HighwayRestService {
     /// 펼쳐 볼 때마다 충전 상태를 새로 받아 온다 (1분에 한 번).
     func refreshStatusesIfNeeded(dataGoKrKey: String, force: Bool = false) {
         let key = dataGoKrKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyChanged = lastDataKey != key
         lastDataKey = key
-        let keyAppeared = !key.isEmpty && !hasDataKey
+        let keyAppeared = !key.isEmpty && (!hasDataKey || keyChanged)
         hasDataKey = !key.isEmpty
         if keyAppeared {
             // 키를 새로 넣은 경우 1분 제한에 걸리지 않게 바로 다시 조회한다.
@@ -447,7 +464,7 @@ final class HighwayRestService {
                                  kakaoKey: String, exDataKey: String, generation: Int) async {
         // 도로공사 목록을 못 받으면 코드·노선·방면 검증은 못 하더라도, 카카오 안내
         // 문구에 들어 있는 정방향 휴게소를 살려 표시한다. 그마저 없을 때만 비운다.
-        guard let catalog = await loadCatalog(exDataKey: exDataKey) else {
+        guard let catalog = await loadCatalog(exDataKey: exDataKey, generation: generation) else {
             guard generation == self.generation else { return }
             seeds = Self.guideRestAreaSeeds(from: guideRestPoints, polyline: polyline)
             guideFallback = !seeds.isEmpty
@@ -510,11 +527,12 @@ final class HighwayRestService {
             }
         }
         var checkResults: [Int: EntryCheck] = [:]
+        var entryDiagnostics: [String: Int] = [:]
         var start = 0
         while start < checkIndices.count {
             guard generation == self.generation else { return }
             let batch = Array(checkIndices[start..<min(start + 4, checkIndices.count)])
-            let checks = await withTaskGroup(of: (Int, EntryCheck).self) { group -> [(Int, EntryCheck)] in
+            let checks = await withTaskGroup(of: (Int, EntryCheckObservation).self) { group -> [(Int, EntryCheckObservation)] in
                 for index in batch {
                     let candidate = candidates[index]
                     group.addTask {
@@ -524,11 +542,14 @@ final class HighwayRestService {
                                                        kakaoKey: kakaoKey))
                     }
                 }
-                var collected: [(Int, EntryCheck)] = []
+                var collected: [(Int, EntryCheckObservation)] = []
                 for await item in group { collected.append(item) }
                 return collected
             }
-            for (index, check) in checks { checkResults[index] = check }
+            for (index, result) in checks {
+                checkResults[index] = result.check
+                if let diagnostic = result.diagnostic { entryDiagnostics[diagnostic, default: 0] += 1 }
+            }
             start += batch.count
         }
         guard generation == self.generation else { return }
@@ -588,7 +609,7 @@ final class HighwayRestService {
         let supplementChecksNeeded = supplementCandidates.filter { $0.side > 20 }
         var supplementChecks: [String: EntryCheck] = [:]
         if !supplementChecksNeeded.isEmpty {
-            let checks = await withTaskGroup(of: (String, EntryCheck).self) { group -> [(String, EntryCheck)] in
+            let checks = await withTaskGroup(of: (String, EntryCheckObservation).self) { group -> [(String, EntryCheckObservation)] in
                 for item in supplementChecksNeeded {
                     let id = "guide:\(item.base)|\(item.directionName)"
                     let alongM = item.alongM
@@ -599,11 +620,14 @@ final class HighwayRestService {
                                                    lat: lat, lon: lon, kakaoKey: kakaoKey))
                     }
                 }
-                var collected: [(String, EntryCheck)] = []
+                var collected: [(String, EntryCheckObservation)] = []
                 for await item in group { collected.append(item) }
                 return collected
             }
-            for (id, check) in checks { supplementChecks[id] = check }
+            for (id, result) in checks {
+                supplementChecks[id] = result.check
+                if let diagnostic = result.diagnostic { entryDiagnostics[diagnostic, default: 0] += 1 }
+            }
         }
         guard generation == self.generation else { return }
         var supplemented = 0
@@ -625,6 +649,10 @@ final class HighwayRestService {
         guard generation == self.generation else { return }
         seeds = verified
         note = noteText()
+        if !entryDiagnostics.isEmpty {
+            let summary = entryDiagnostics.keys.sorted().map { key in "\(key) ×\(entryDiagnostics[key] ?? 0)" }.joined(separator: " · ")
+            onLog?("진단: 카카오 REST 휴게소 진입 대조 · " + summary)
+        }
         onLog?("진단: 휴게소 방면 검증 · 후보 \(candidates.count)곳 · 경유지 대조 \(checkIndices.count)곳 · 민자 보충 \(supplemented)곳 · 표시 \(verified.count)곳")
         publish()
     }
@@ -705,12 +733,12 @@ final class HighwayRestService {
     /// 반대 방면이면 다음 나들목까지 갔다 돌아오는 우회가 경로에 드러난다.
     nonisolated private static func entryCheck(polyline: RoutePolyline, alongM: Double,
                                                lat: Double, lon: Double,
-                                               kakaoKey: String) async -> EntryCheck {
+                                               kakaoKey: String) async -> EntryCheckObservation {
         let key = kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return .inconclusive }
+        guard !key.isEmpty else { return EntryCheckObservation(check: .inconclusive, diagnostic: "REST 키 없음") }
         let originAlong = max(0, alongM - 3000)
         let destAlong = min(polyline.totalM, alongM + 3000)
-        guard alongM - originAlong > 500, destAlong - alongM > 500 else { return .inconclusive }
+        guard alongM - originAlong > 500, destAlong - alongM > 500 else { return EntryCheckObservation(check: .inconclusive) }
         let origin = polyline.point(at: originAlong)
         let destination = polyline.point(at: destAlong)
         var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")
@@ -721,19 +749,32 @@ final class HighwayRestService {
             URLQueryItem(name: "priority", value: "RECOMMEND"),
             URLQueryItem(name: "summary", value: "false"),
         ]
-        guard let url = components?.url else { return .inconclusive }
+        guard let url = components?.url else { return EntryCheckObservation(check: .inconclusive, diagnostic: "요청 주소 생성 실패") }
         var request = URLRequest(url: url)
         request.setValue("KakaoAK \(key)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 10
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let routes = json["routes"] as? [[String: Any]], let route = routes.first,
-              (route["result_code"] as? Int) == 0,
-              let summary = route["summary"] as? [String: Any],
+        let data: Data
+        do {
+            let (body, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            guard status == 200 else {
+                return EntryCheckObservation(check: .inconclusive,
+                    diagnostic: ProviderDiagnostics.http(status, kakaoData: body))
+            }
+            data = body
+        } catch {
+            return EntryCheckObservation(check: .inconclusive, diagnostic: ProviderDiagnostics.transport(error))
+        }
+        let parsed = ProviderDiagnostics.kakaoRoute(data)
+        guard let route = parsed.route else {
+            return EntryCheckObservation(check: .inconclusive, diagnostic: parsed.diagnostic)
+        }
+        guard let summary = route["summary"] as? [String: Any],
               let total = (summary["distance"] as? NSNumber)?.doubleValue,
-              let sections = route["sections"] as? [[String: Any]], sections.count >= 2
-        else { return .inconclusive }
+              total.isFinite, total > 0,
+              let sections = route["sections"] as? [[String: Any]], sections.count >= 2 else {
+            return EntryCheckObservation(check: .inconclusive, diagnostic: "경로 본문 불완전")
+        }
         func alongRange(_ section: [String: Any]) -> (min: Double, max: Double)? {
             guard let roads = section["roads"] as? [[String: Any]] else { return nil }
             var low = Double.greatestFiniteMagnitude, high = -Double.greatestFiniteMagnitude
@@ -752,15 +793,15 @@ final class HighwayRestService {
             return high >= low ? (low, high) : nil
         }
         guard let first = alongRange(sections[0]),
-              let second = alongRange(sections[sections.count - 1]) else { return .inconclusive }
+              let second = alongRange(sections[sections.count - 1]) else { return EntryCheckObservation(check: .inconclusive) }
         let span = destAlong - originAlong
         if total > span * 1.8 + 2000 || first.max > alongM + 2500 || second.min < alongM - 2500 {
-            return .bad
+            return EntryCheckObservation(check: .bad)
         }
         if total <= span * 1.4 + 1200, first.max <= alongM + 1000, second.min >= alongM - 1000 {
-            return .ok
+            return EntryCheckObservation(check: .ok)
         }
-        return .inconclusive
+        return EntryCheckObservation(check: .inconclusive)
     }
 
     /// 카카오 도로명(서해안고속도로)과 도로공사 노선명(서해안선)이 같은 노선인지.
@@ -792,12 +833,13 @@ final class HighwayRestService {
 
     /// 도로공사 휴게소 목록을 받아 온다. 7일 캐시를 쓰고, 조회가 실패하면
     /// 캐시가 있을 때만 그걸로 버틴다(안내 문구에 캐시 기준임을 밝힌다).
-    private func loadCatalog(exDataKey: String) async -> [ExRestArea]? {
+    private func loadCatalog(exDataKey: String, generation: Int) async -> [ExRestArea]? {
         let key = exDataKey.trimmingCharacters(in: .whitespacesAndNewlines)
         var cached: CachedCatalog?
         if let url = Self.catalogCacheURL, let data = try? Data(contentsOf: url) {
             cached = try? JSONDecoder().decode(CachedCatalog.self, from: data)
         }
+        if cached?.areas.isEmpty == true { cached = nil }
         if let cached, Date().timeIntervalSince(cached.savedAt) < 7 * 24 * 3600 {
             catalogNote = ""
             return cached.areas
@@ -806,9 +848,19 @@ final class HighwayRestService {
             catalogNote = "휴게소 방면 확인용 도로공사 키가 필요해요 · 설정에서 등록"
             return cached?.areas
         }
+        guard catalogRetry.canAttempt(key: key, delay: 120) else {
+            catalogNote = cached == nil
+                ? "휴게소 방면 정보 조회 대기 중 · 상태 미확인"
+                : "휴게소 방면 정보는 저장된 목록 기준이에요"
+            return cached?.areas
+        }
         let outcome = await Self.fetchCatalog(serviceKey: key)
-        onLog?("진단: 도로공사 휴게소 목록 · \(outcome.diagnostic)")
+        guard generation == self.generation else { return nil }
+        let cacheState = cached.map { " · 저장 목록 \($0.areas.count)곳 (기존)" } ?? " · 저장 목록 없음"
+        onLog?("진단: 도로공사 휴게소 목록 · \(outcome.diagnostic)" + (outcome.areas == nil ? cacheState : ""))
+
         if let areas = outcome.areas {
+            catalogRetry.reset()
             catalogNote = ""
             if let url = Self.catalogCacheURL,
                let data = try? JSONEncoder().encode(CachedCatalog(savedAt: Date(), areas: areas)) {
@@ -816,6 +868,7 @@ final class HighwayRestService {
             }
             return areas
         }
+        catalogRetry.markFailure(key: key)
         catalogNote = cached == nil
             ? "휴게소 방면 정보를 불러오지 못했어요 · 상태 미확인"
             : "휴게소 방면 정보는 저장된 목록 기준이에요"
@@ -832,10 +885,17 @@ final class HighwayRestService {
         var totalPages: Int?
         var page = 1
         while page <= 20 {
-            guard let payload = await exPayload(
+            let response = await exPayload(
                 path: "locationinfo/locationinfoRest", key: serviceKey,
-                query: [("numOfRows", "99"), ("pageNo", String(page))]) else {
-                return (nil, "위치 정보 \(page)페이지 조회 실패 · 수집 \(locationRows.count)행")
+                query: [("numOfRows", "99"), ("pageNo", String(page))])
+            guard let payload = response.payload else {
+                return (nil, "위치 정보 \(page)페이지 조회 실패 · \(response.diagnostic) · 수집 \(locationRows.count)행")
+            }
+            if let known = totalCount, let next = payload.count, known != next {
+                return (nil, "위치 정보 총행수 변경 · 부분 결과 폐기")
+            }
+            if let known = totalPages, let next = payload.pageSize, known != next {
+                return (nil, "위치 정보 페이지 수 변경 · 부분 결과 폐기")
             }
             if totalCount == nil { totalCount = payload.count }
             if totalPages == nil { totalPages = payload.pageSize }
@@ -844,16 +904,16 @@ final class HighwayRestService {
             if payload.list.isEmpty { break }
             page += 1
         }
-        guard let totalCount, let totalPages, page >= totalPages,
-              locationRows.count >= totalCount else {
+        guard ProviderDiagnostics.completeCatalogue(locationRows: locationRows.count,
+              count: totalCount, lastPage: page, pages: totalPages) else {
             return (nil, "위치 정보 수집 불완전 · \(locationRows.count)/\(totalCount ?? -1)행")
         }
         // 2) 영업시설 정보(상하행 구분) 전체
-        guard let info = await exPayload(path: "restinfo/hiwaySvarInfoList", key: serviceKey,
-                                         query: []) else {
-            return (nil, "영업시설 정보 조회 실패")
+        let response = await exPayload(path: "restinfo/hiwaySvarInfoList", key: serviceKey, query: [])
+        guard let info = response.payload else {
+            return (nil, "영업시설 정보 조회 실패 · \(response.diagnostic)")
         }
-        guard let infoCount = info.count, info.list.count >= infoCount else {
+        guard ProviderDiagnostics.completeDirections(rows: info.list.count, count: info.count) else {
             return (nil, "영업시설 정보 수집 불완전 · \(info.list.count)/\(info.count ?? -1)행")
         }
         // 상하행은 영업부대시설코드(bsopAdtnlFcltCd)·휴게소코드(svarCd)로 연결한다.
@@ -899,35 +959,24 @@ final class HighwayRestService {
     /// 기본 User-Agent가 막히는 경우가 있어 앱 이름을 밝힌다.
     nonisolated private static func exPayload(path: String, key: String,
                                               query: [(String, String)])
-        async -> (list: [[String: String]], count: Int?, pageSize: Int?)? {
+        async -> (payload: ProviderDiagnostics.ExPayload?, diagnostic: String) {
         var components = URLComponents(string: "https://data.ex.co.kr/openapi/\(path)")
         components?.queryItems = [URLQueryItem(name: "key", value: key),
                                   URLQueryItem(name: "type", value: "json")]
             + query.map { URLQueryItem(name: $0.0, value: $0.1) }
-        guard let url = components?.url else { return nil }
+        guard let url = components?.url else { return (nil, "요청 주소 생성 실패") }
         var request = URLRequest(url: url)
         request.setValue("DriveLog", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 20
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (json["code"] as? String) == "SUCCESS",
-              let rawList = json["list"] as? [[String: Any]] else { return nil }
-        let list = rawList.map { element -> [String: String] in
-            var row: [String: String] = [:]
-            for (field, value) in element {
-                if let string = value as? String { row[field] = string }
-                else if let number = value as? NSNumber { row[field] = number.stringValue }
-            }
-            return row
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            guard status == 200 else { return (nil, ProviderDiagnostics.http(status)) }
+            return ProviderDiagnostics.ex(data)
+        } catch {
+            return (nil, ProviderDiagnostics.transport(error))
         }
-        func intValue(_ value: Any?) -> Int? {
-            if let number = value as? NSNumber { return number.intValue }
-            if let text = value as? String { return Int(text) }
-            return nil
-        }
-        return (list, intValue(json["count"]), intValue(json["pageSize"]))
     }
 
     // MARK: 공공데이터포털 충전기
@@ -1008,41 +1057,60 @@ final class HighwayRestService {
         let unresolved = seeds.filter { seedZcodes[$0.id] == nil }
         guard !unresolved.isEmpty, !lastKakaoKey.isEmpty else { return }
         let apiKey = lastKakaoKey
-        let resolved = await withTaskGroup(of: (String, String?).self) { group -> [(String, String?)] in
+        let requestGeneration = generation
+        let resolved = await withTaskGroup(of: (String, RegionCodeObservation).self) { group -> [(String, RegionCodeObservation)] in
             for seed in unresolved {
                 group.addTask {
                     (seed.id, await Self.regionZcode(lat: seed.latitude, lon: seed.longitude, apiKey: apiKey))
                 }
             }
-            var collected: [(String, String?)] = []
+            var collected: [(String, RegionCodeObservation)] = []
             for await item in group { collected.append(item) }
             return collected
         }
-        for (id, zcode) in resolved {
-            if let zcode { seedZcodes[id] = zcode }
+        guard requestGeneration == generation, apiKey == lastKakaoKey else { return }
+        var diagnostics: [String: Int] = [:]
+        for (id, result) in resolved {
+            if let zcode = result.code { seedZcodes[id] = zcode }
+            if let diagnostic = result.diagnostic { diagnostics[diagnostic, default: 0] += 1 }
         }
-        onLog?("진단: 휴게소 지역 코드 · 휴게소 \(seeds.count)곳 · 시도 \(neededZcodes().joined(separator: ","))")
+        onLog?("진단: 카카오 REST 휴게소 지역 코드 · 휴게소 \(seeds.count)곳 · 확인 \(seedZcodes.count)곳")
+        if !diagnostics.isEmpty {
+            let summary = diagnostics.keys.sorted().map { key in "\(key) ×\(diagnostics[key] ?? 0)" }.joined(separator: " · ")
+            onLog?("진단: 카카오 REST 지역 코드 오류 · " + summary)
+        }
     }
 
     /// 카카오 좌표→행정구역 변환에서 시도 코드(행정구역코드 앞 2자리)만 뽑는다.
-    nonisolated private static func regionZcode(lat: Double, lon: Double, apiKey: String) async -> String? {
+    nonisolated private static func regionZcode(lat: Double, lon: Double, apiKey: String) async -> RegionCodeObservation {
         var components = URLComponents(string: "https://dapi.kakao.com/v2/local/geo/coord2regioncode.json")
         components?.queryItems = [
             URLQueryItem(name: "x", value: String(lon)),
             URLQueryItem(name: "y", value: String(lat)),
         ]
-        guard let url = components?.url else { return nil }
+        guard let url = components?.url else { return RegionCodeObservation(code: nil, diagnostic: "요청 주소 생성 실패") }
         var request = URLRequest(url: url)
         request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 10
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let documents = json["documents"] as? [[String: Any]] else { return nil }
+        let data: Data
+        do {
+            let (body, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            guard status == 200 else {
+                return RegionCodeObservation(code: nil, diagnostic: ProviderDiagnostics.http(status, kakaoData: body))
+            }
+            data = body
+        } catch {
+            return RegionCodeObservation(code: nil, diagnostic: ProviderDiagnostics.transport(error))
+        }
+        guard let json = ProviderDiagnostics.jsonObject(data),
+              let documents = json["documents"] as? [[String: Any]] else {
+            return RegionCodeObservation(code: nil, diagnostic: "지역 코드 응답 형식 오류")
+        }
         // 법정동(B) 코드가 공공데이터 zcode와 같은 행정구역코드 체계다.
         let document = documents.first { ($0["region_type"] as? String) == "B" } ?? documents.first
-        guard let code = document?["code"] as? String, code.count >= 2 else { return nil }
-        return String(code.prefix(2))
+        guard let code = document?["code"] as? String, code.count >= 2 else { return RegionCodeObservation(code: nil, diagnostic: "지역 코드 없음") }
+        return RegionCodeObservation(code: String(code.prefix(2)))
     }
 
     /// 지역별 조회 결과를 기존 stations와 합친다. 성공한 지역만 새 값으로 바꾸고
@@ -1456,12 +1524,12 @@ final class HighwayRestService {
             } catch {
                 return StationFetchOutcome(
                     stations: nil,
-                    diagnostic: "네트워크 오류 \((error as NSError).code) · \(page)페이지 · 수집 \(rows.count)/\(totalCount ?? -1)행 · 부분 결과 폐기")
+                    diagnostic: "\(ProviderDiagnostics.transport(error)) · \(page)페이지 · 수집 \(rows.count)/\(totalCount ?? -1)행 · 부분 결과 폐기")
             }
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                return StationFetchOutcome(
-                    stations: nil,
-                    diagnostic: "HTTP \(http.statusCode) · \(page)페이지 · 수집 \(rows.count)/\(totalCount ?? -1)행 · 부분 결과 폐기")
+            let status = (response as? HTTPURLResponse)?.statusCode
+            guard let status, (200...299).contains(status) else {
+                return StationFetchOutcome(stations: nil,
+                    diagnostic: "\(ProviderDiagnostics.http(status)) · \(page)페이지 · 수집 \(rows.count)/\(totalCount ?? -1)행 · 부분 결과 폐기")
             }
             let payload = parsePayload(data)
             lastDiagnostic = payload.diagnostic
@@ -1521,9 +1589,8 @@ final class HighwayRestService {
             if let rows = findChargerRows(object), !rows.isEmpty {
                 return (rows, findTotalCount(object), "정상 응답(구조 탐색) · 행 \(rows.count)")
             }
-            let keys = (object as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "배열"
             return ([], findTotalCount(object),
-                    "JSON 파싱 결과 0행 · \(data.count)바이트 · 최상위 키 \(keys)")
+                    "JSON 파싱 결과 0행 · \(data.count)바이트")
         }
         let xml = xmlPayload(data)
         return (xml.rows, xml.totalCount,
@@ -1535,10 +1602,10 @@ final class HighwayRestService {
         guard let response = json["response"] as? [String: Any] else { return nil }
         let header = response["header"] as? [String: Any]
         let resultCode = header?["resultCode"] as? String ?? ""
-        let resultMsg = header?["resultMsg"] as? String ?? ""
         if !resultCode.isEmpty, resultCode != "00", resultCode != "0" {
-            // 키 미등록·한도 초과 등은 resultCode로 구분된다.
-            return ([], nil, "API 오류 resultCode=\(resultCode) \(resultMsg)")
+            // 정해진 숫자 코드만 기록한다. 본문 메시지는 개인정보/URL을 포함할 수 있다.
+            let safeCode = Int(resultCode).flatMap { (-99999...99999).contains($0) ? String($0) : nil } ?? "미확인"
+            return ([], nil, "API 오류 resultCode=\(safeCode)")
         }
         let body = response["body"] as? [String: Any]
         var total = (body?["totalCount"] as? NSNumber)?.intValue

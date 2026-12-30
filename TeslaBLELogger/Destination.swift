@@ -325,13 +325,14 @@ enum KakaoPlaceSearch {
             URLQueryItem(name: "size", value: String(max(1, min(limit, 30)))),
         ]
         var request = URLRequest(url: components.url!)
-        request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("KakaoAK \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = timeout
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let detail = ProviderDiagnostics.http((response as? HTTPURLResponse)?.statusCode, kakaoData: data)
             throw NSError(domain: "KakaoAddressSearch", code: code,
-                          userInfo: [NSLocalizedDescriptionKey: "카카오 주소 검색 실패 (HTTP \(code)). 키를 확인하세요"])
+                          userInfo: [NSLocalizedDescriptionKey: "카카오 주소 검색 실패 · \(detail)"])
         }
         let decoded = try JSONDecoder().decode(AddressResponse.self, from: data)
         return decoded.documents.compactMap { doc in
@@ -376,12 +377,14 @@ enum KakaoPlaceSearch {
             URLQueryItem(name: "y", value: String(latitude)),
         ]
         var request = URLRequest(url: components.url!)
-        request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("KakaoAK \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 8
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let detail = ProviderDiagnostics.http((response as? HTTPURLResponse)?.statusCode, kakaoData: data)
             throw NSError(domain: "KakaoCoordAddress", code: code,
-                          userInfo: [NSLocalizedDescriptionKey: "카카오 주소 변환 실패 (HTTP \(code))"])
+                          userInfo: [NSLocalizedDescriptionKey: "카카오 주소 변환 실패 · \(detail)"])
         }
         let decoded = try JSONDecoder().decode(CoordAddressResponse.self, from: data)
         guard let doc = decoded.documents.first,
@@ -410,12 +413,14 @@ enum KakaoPlaceSearch {
         }
         components.queryItems = items
         var request = URLRequest(url: components.url!)
-        request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("KakaoAK \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 8
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let detail = ProviderDiagnostics.http((response as? HTTPURLResponse)?.statusCode, kakaoData: data)
             throw NSError(domain: "KakaoPlaceSearch", code: code,
-                          userInfo: [NSLocalizedDescriptionKey: "카카오 검색 실패 (HTTP \(code)). 키를 확인하세요"])
+                          userInfo: [NSLocalizedDescriptionKey: "카카오 검색 실패 · \(detail)"])
         }
         let decoded = try JSONDecoder().decode(Response.self, from: data)
         return decoded.documents.compactMap { doc in
@@ -4019,7 +4024,7 @@ enum KakaoRecommendedRoutePlanner {
 
     /// 카카오 길찾기 1회 호출. 실패 사유를 버리지 않고 FetchOutcome으로 돌려준다.
     /// - 요청 파라미터: origin=경도,위도 / destination=경도,위도 / waypoints=경도,위도|... / priority=RECOMMEND|TIME.
-    /// - HTTP 상태 코드를 확인하고, 카카오 result_code != 0 이면 오류 문구(result_msg)를 함께 남긴다.
+    /// - HTTP 상태·카카오 result_code를 구별하고 응답 본문은 진단에 남기지 않는다.
     /// - 시간 초과는 이미 충분히 기다렸으므로 다시 보내지 않고, 그 밖의 연결 오류만 0.3초 뒤 한 번 재시도한다.
     private static func fetch(originLat: Double, originLon: Double,
                               waypoints: [DestinationPlace], final: DestinationPlace,
@@ -4060,10 +4065,9 @@ enum KakaoRecommendedRoutePlanner {
                 let (body, response) = try await URLSession.shared.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(status) else {
-                    // HTTP 오류는 재시도하지 않는다. 본문에 카카오 오류 문구가 있으면 붙인다.
-                    let message = kakaoErrorMessage(in: body)
-                    return FetchOutcome.fail("HTTP \(status)",
-                                             detail: "HTTP \(status)\(message.isEmpty ? "" : " · \(message)")")
+                    // 인증/권한/한도 오류는 재시도하지 않는다. 길이나 키를 포함할 수 있는 본문은 기록하지 않는다.
+                    let detail = ProviderDiagnostics.http((response as? HTTPURLResponse)?.statusCode, kakaoData: body)
+                    return FetchOutcome.fail(detail, detail: detail)
                 }
                 data = body
                 break
@@ -4079,7 +4083,7 @@ enum KakaoRecommendedRoutePlanner {
                     shortReason = "서버 연결 실패"
                 default: shortReason = "네트워크 오류(\(code?.rawValue ?? -1))"
                 }
-                let detail = "\(shortReason) · \(error.localizedDescription)(URLError \(code?.rawValue ?? -1))"
+                let detail = ProviderDiagnostics.transport(error)
                 if code == .cancelled {
                     return FetchOutcome.fail("요청 취소", detail: detail, network: true)
                 }
@@ -4096,19 +4100,9 @@ enum KakaoRecommendedRoutePlanner {
         guard let data else {
             return FetchOutcome.fail(failureReason, detail: failureDetail, network: true)
         }
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return FetchOutcome.fail("응답 해석 실패", detail: "응답 해석 실패(\(data.count)B)")
-        }
-        guard let routes = json["routes"] as? [[String: Any]], let route = routes.first else {
-            let message = kakaoErrorMessage(in: data)
-            return FetchOutcome.fail("카카오 경로 응답 없음",
-                                     detail: "카카오 경로 응답 없음\(message.isEmpty ? "" : " · \(message)")")
-        }
-        let resultCode = (route["result_code"] as? NSNumber)?.intValue ?? -1
-        guard resultCode == 0 else {
-            let message = (route["result_msg"] as? String) ?? kakaoErrorMessage(in: data)
-            return FetchOutcome.fail("카카오 결과 \(resultCode)",
-                                     detail: "카카오 result_code \(resultCode)\(message.isEmpty ? "" : " · \(message)")")
+        let parsed = ProviderDiagnostics.kakaoRoute(data)
+        guard let route = parsed.route else {
+            return FetchOutcome.fail("카카오 " + parsed.diagnostic, detail: parsed.diagnostic)
         }
         guard let summary = route["summary"] as? [String: Any],
               let sections = route["sections"] as? [[String: Any]] else {
@@ -4169,18 +4163,6 @@ enum KakaoRecommendedRoutePlanner {
                                   guideAlongM: guideAlongM, sectionBoundsM: sectionBoundsM,
                                   tollFare: tollFare)
         return FetchOutcome.ok(routeData)
-    }
-
-    /// 카카오 오류 응답 본문에서 짧은 오류 문구를 꺼낸다(msg · message · error.message).
-    private static func kakaoErrorMessage(in data: Data) -> String {
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "" }
-        if let msg = json["msg"] as? String, !msg.isEmpty { return msg }
-        if let message = json["message"] as? String, !message.isEmpty { return message }
-        if let error = json["error"] as? [String: Any], let message = error["message"] as? String,
-           !message.isEmpty {
-            return message
-        }
-        return ""
     }
 }
 

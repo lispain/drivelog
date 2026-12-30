@@ -367,6 +367,8 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     @Published var laneInfos: [RouteLaneInfo] = []
     private(set) var isRunning = false
     private var initializedKey = ""
+    private var initializationRetry = ProviderRetryGate()
+    private var initializationGeneration = 0
     private var lastKatec: (x: Double, y: Double)?
     /// 경로상 안전정보와 주변 안전정보를 따로 보관해 합친다. 목적지 없는
     /// 안전운행 모드에서는 카메라가 주변 목록으로만 오는 경우가 있어,
@@ -515,6 +517,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if initializedKey.isEmpty { initializedKey = trimmed }
+        if initializedKey == trimmed { initializationRetry.reset() }
     }
 
     /// 네이티브 앱 키가 있으면 SDK 초기화 후 안전운행 모드를 시작한다.
@@ -522,32 +525,55 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     func startIfNeeded(nativeKey: String) {
         let key = nativeKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !isRunning else { return }
+        guard initializationRetry.canAttempt(key: key, delay: 60) else { return }
         isRunning = true
         if initializedKey == key {
             startSafetyGuide()
+            if !isRunning {
+                initializationRetry.markFailure(key: key)
+                onLog?("진단: 카카오 SDK 안내 시작 실패")
+            }
             return
         }
+        guard let sdk = KNSDK.sharedInstance() else {
+            isRunning = false
+            isGuiding = false
+            initializationRetry.markFailure(key: key)
+            statusText = "카카오 단속 안내 SDK를 시작하지 못했습니다."
+            onLog?("진단: 카카오 SDK 초기화 실패 · SDK 없음")
+            return
+        }
+        initializationGeneration += 1
+        let generation = initializationGeneration
         statusText = "카카오 단속 안내 연결 중..."
-        KNSDK.sharedInstance()?.initialize(
+        sdk.initialize(
             withAppKey: key,
             clientVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.4"
         ) { [weak self] error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.initializationGeneration == generation, self.isRunning else { return }
                 if let error {
                     self.isRunning = false
                     self.isGuiding = false
-                    self.statusText = "카카오 단속 안내 인증 실패(\(error.code)). 네이티브 앱 키와 번들 ID 등록을 확인하세요."
+                    self.initializationRetry.markFailure(key: key)
+                    self.statusText = "카카오 단속 안내 초기화 실패(\(error.code)). 네이티브 앱 키와 앱 등록 상태를 확인하세요."
+                    self.onLog?("진단: 카카오 SDK 초기화 실패 · 코드 \(error.code) · 60초 후 재시도 가능")
                     return
                 }
+                self.initializationRetry.reset()
                 self.initializedKey = key
                 self.startSafetyGuide()
+                if !self.isRunning {
+                    self.initializationRetry.markFailure(key: key)
+                    self.onLog?("진단: 카카오 SDK 안내 시작 실패")
+                }
             }
         }
     }
 
     func stop() {
         guard isRunning else { return }
+        initializationGeneration += 1
         KNSDK.sharedInstance()?.sharedGuidance()?.stop()
         isRunning = false
         isGuiding = false

@@ -44,6 +44,14 @@ enum LogPrivacy {
     private static let diagnostics = try! NSRegularExpression(
         pattern: #"(?:payload\s+\d+B|경유지\s+\d+곳|\d+(?:\.\d+)?\s*(?:km|m|초|분|회|곳)|\d+/\d+)"#)
 
+    // Older test builds emitted fixed-width location wire values as hex.
+    // Strip values inside location blocks only, keeping field numbers/types and
+    // leaving useful DriveState telemetry untouched. Reload and export both use this sanitizer.
+    private static let probeLocationBlock = try! NSRegularExpression(
+        pattern: #"(?i)\blocation\{[^}]*\}"#)
+    private static let probeNumericValue = try! NSRegularExpression(
+        pattern: #"(?i)(\b\d+:(?:f64|f32|v))=(?:0x[0-9a-f]+|[0-9]+)"#)
+
     private static let patterns: [(NSRegularExpression, String)] = [
         (#"(?i)https?://[^\s<>\x22']+"#, "[URL 가림]"),
         (#"(?i)\b(?:bearer|kakaoak)\s+[^\s,;\x22']+"#, "[인증값 가림]"),
@@ -102,6 +110,16 @@ enum LogPrivacy {
                 Range(match.range, in: body).map { String(body[$0]) }
             }
             body = prefix + " " + placeholder + (values.isEmpty ? "" : " · " + values.joined(separator: " · "))
+        }
+        if body.hasPrefix("[BLE 탐색] ") {
+            let matches = probeLocationBlock.matches(in: body, range: NSRange(body.startIndex..., in: body))
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: body) else { continue }
+                let original = String(body[range])
+                let masked = probeNumericValue.stringByReplacingMatches(
+                    in: original, range: NSRange(original.startIndex..., in: original), withTemplate: "$1")
+                body.replaceSubrange(range, with: masked)
+            }
         }
         for (pattern, replacement) in patterns {
             body = pattern.stringByReplacingMatches(in: body, range: NSRange(body.startIndex..., in: body),

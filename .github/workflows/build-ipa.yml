@@ -42,6 +42,11 @@ jobs:
           swiftc -I Packages/TeslaBLEKeyKit/Sources/CZlib Packages/TeslaBLEKeyKit/Sources/TeslaBLEKeyKit/ZlibResponse.swift Tests/ZlibResponseSmoke.swift -lz -o "$RUNNER_TEMP/zlib-smoke"
           "$RUNNER_TEMP/zlib-smoke"
 
+      - name: Verify private provider diagnostics and retry gates
+        run: |
+          swiftc TeslaBLELogger/ProviderDiagnostics.swift Tests/ProviderDiagnosticsSmoke.swift -o "$RUNNER_TEMP/provider-smoke"
+          "$RUNNER_TEMP/provider-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

@@ -1381,16 +1381,24 @@ struct LogbookView: View {
     }
 
     private func fsdSummary(_ stats: FSDTripStats) -> some View {
-        DriveCard(spacing: 8) {
+        // Keep formatting outside the result builder so Xcode need not infer
+        // nested optional/map/ternary expressions inside the generic card.
+        let assisted: String = stats.counterIntervals > 0 ? String(format: "%.1f km", stats.assistedKm) : "-"
+        let percent: String = stats.usagePercent.map { String(format: "%.0f%%", $0) } ?? "-"
+        let minutes: String = stats.activeIntervals > 0 ? String(format: "%.0f분", stats.confirmedActiveSeconds / 60) : "-"
+        let observed: String = stats.counterIntervals > 0 ? String(format: "%.1f km", stats.observedKm) : "-"
+        let activations: String = stats.activeIntervals > 0 ? "\(stats.observedActivations)회" : "-"
+        let footer: String = "BLE 확인 거리 \(observed) · 관측 시작 \(activations) · 미수집 구간 제외"
+        return DriveCard(spacing: 8) {
             Text("Assisted Driving")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(DriveTheme.green)
             HStack(spacing: 8) {
-                DriveStatTile(value: stats.counterIntervals > 0 ? String(format: "%.1f km", stats.assistedKm) : "-", label: "FSD 거리")
-                DriveStatTile(value: stats.usagePercent.map { String(format: "%.0f%%", $0) } ?? "-", label: "확인 구간 비율")
-                DriveStatTile(value: stats.activeIntervals > 0 ? String(format: "%.0f분", stats.confirmedActiveSeconds / 60) : "-", label: "확인 시간")
+                DriveStatTile(value: assisted, label: "FSD 거리")
+                DriveStatTile(value: percent, label: "확인 구간 비율")
+                DriveStatTile(value: minutes, label: "확인 시간")
             }
-            Text("BLE 확인 거리 " + (stats.counterIntervals > 0 ? String(format: "%.1f km", stats.observedKm) : "-") + " · 관측 시작 " + (stats.activeIntervals > 0 ? "\(stats.observedActivations)회" : "-") + " · 미수집 구간 제외")
+            Text(footer)
                 .font(.system(size: 11))
                 .foregroundStyle(DriveTheme.textSecondary)
         }

@@ -7,6 +7,13 @@ struct LogPrivacySmoke {
         precondition(LogPrivacy.redact(normal) == normal)
         let probe = "[2026-12-29 09:11:22.123] [BLE 탐색] DriveState [필드+속도] BLE속도=59.5km/h 카카오=구간진행/제한=60 거리=423m 구간잔여=423m 평균=59 drive{21:bytes=15/abcdef0123456789,17:v=138}"
         precondition(LogPrivacy.redact(probe) == probe)
+        // Synthetic bit patterns, not a real vehicle location.
+        let legacyLocation = "[2026-12-29 09:11:23.123] [BLE 탐색] LocationState [필드] location{122:f64=0x4000000000000000,123:f64=0x4010000000000000,128:f32=0x3f800000,129:v=42} drive{25:v=1}"
+        let maskedLocation = LogPrivacy.redact(legacyLocation)
+        precondition(maskedLocation.contains("location{122:f64,123:f64,128:f32,129:v}"))
+        precondition(maskedLocation.contains("drive{25:v=1}"))
+        precondition(LogPrivacy.redact(maskedLocation) == maskedLocation)
+        precondition(LogPrivacy.redactStoredText(normal + "\n" + legacyLocation) == [normal, maskedLocation])
         let route = "[09:12:00] 목적지 BLE 전송 시작: 비밀상호 · 비밀집주소 · location:위도|경도|이름(field 90), payload 123B"
         let cleanRoute = LogPrivacy.redact(route)
         precondition(!cleanRoute.contains("비밀상호") && !cleanRoute.contains("비밀집주소"))
