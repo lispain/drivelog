@@ -317,6 +317,7 @@ struct SettingsView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled().driveField()
                     Text("네이버 경로·ETA · 실패 시 카카오 전환. 단속·실시간 안내는 기존 카카오 SDK 유지. 키는 Keychain에 저장됩니다.")
                         .font(.system(size: 12)).foregroundStyle(DriveTheme.textSecondary)
+                    NaverAPITestPanel(credentials: model.naverCredentials)
                     Link("네이버 클라우드 Maps 인증 정보", destination: URL(string: "https://console.ncloud.com/")!)
                         .font(.system(size: 12, weight: .semibold))
                     Group {

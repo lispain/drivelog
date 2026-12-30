@@ -809,6 +809,7 @@ struct DestinationView: View {
             .sheet(item: $pendingRoutePlan) { pending in
                 RouteCompareSheet(pending: pending,
                                   nativeAppKey: model.kakaoNativeKey,
+                                  naverClientID: model.naverClientID,
                                   vehicleConnected: vehicleConnected,
                                   isSendingDestination: model.isSendingDestination,
                                   onSend: { option in
@@ -2325,8 +2326,8 @@ struct CommuteRouteSheet: View {
                 Text(direction.missingAddressHint)
                     .font(.system(size: 12))
                     .foregroundStyle(DriveTheme.textTertiary)
-            } else if let final, !previewPolyline.isEmpty, !model.kakaoNativeKey.isEmpty {
-                RouteCompareMapView(
+            } else if let final, !previewPolyline.isEmpty, (!model.kakaoNativeKey.isEmpty || !model.naverClientID.isEmpty) {
+                DriveRouteMapView(
                     candidates: [RouteCandidateOverlay(id: "commute-preview",
                                                        points: previewPolyline,
                                                        autoWaypoints: previewWaypointPoints)],
@@ -2334,6 +2335,7 @@ struct CommuteRouteSheet: View {
                     destination: CLLocationCoordinate2D(latitude: final.latitude,
                                                         longitude: final.longitude),
                     nativeAppKey: model.kakaoNativeKey,
+                    naverClientID: model.naverClientID,
                     unavailableHint: "경로 요약은 위에 그대로 보여요")
                     .frame(height: 190)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -4292,6 +4294,7 @@ struct RouteCompareSheet: View {
     var pending: PendingRoutePlan
     /// 설정에 입력한 카카오 네이티브 앱 키. 팝업 지도(KNSDK)를 초기화할 때 쓴다.
     var nativeAppKey: String = ""
+    var naverClientID: String = ""
     /// 차량 BLE 연결 상태(0.7.179). 끊겨 있으면 전송 버튼을 흐리게 표시하고 탭 시 안내만 띄운다.
     var vehicleConnected: Bool = true
     /// 실제 전송 중인지(중복 전송 방지). 0.7.179.
@@ -4330,12 +4333,13 @@ struct RouteCompareSheet: View {
                 .foregroundStyle(DriveTheme.textPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            RouteCompareMapView(candidates: candidateOverlays,
+            DriveRouteMapView(candidates: candidateOverlays,
                                 selectedID: selectedOption.id,
                                 destination: CLLocationCoordinate2D(
                                     latitude: pending.finalStop.place.latitude,
                                     longitude: pending.finalStop.place.longitude),
-                                nativeAppKey: nativeAppKey)
+                                nativeAppKey: nativeAppKey,
+                                naverClientID: naverClientID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 

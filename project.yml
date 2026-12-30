@@ -6,6 +6,9 @@ options:
 packages:
   TeslaBLEKeyKit:
     path: Packages/TeslaBLEKeyKit
+  NMapsMap:
+    url: https://github.com/navermaps/SPM-NMapsMap.git
+    exactVersion: 3.24.3
   KNSDK:
     url: https://github.com/kakaomob/KNSDK-UI.git
     exactVersion: 1.12.22
@@ -18,6 +21,8 @@ targets:
     dependencies:
       - package: TeslaBLEKeyKit
       - package: KNSDK
+      - package: NMapsMap
+        product: NMapsMap
       - target: DriveLogWidget
         embed: true
     info:
