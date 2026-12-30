@@ -45,7 +45,12 @@ struct BLEFieldProbe {
                 }
             }
         }
-        return Self.prefix + "프로필 관측 " + label + " · " + String(profileMarks[label]?.count ?? 0) + "회 · 반복 비교 " + String(repeated.count) + "종 · 후보 " + (candidates.isEmpty ? "없음/미확인" : candidates.sorted().prefix(24).joined(separator: ","))
+        let markCount: Int = profileMarks[label]?.count ?? 0
+        let repeatedCount: Int = repeated.count
+        let candidateText: String = candidates.isEmpty
+            ? "없음/미확인"
+            : candidates.sorted().prefix(24).joined(separator: ",")
+        return "\(Self.prefix)프로필 관측 \(label) · \(markCount)회 · 반복 비교 \(repeatedCount)종 · 후보 \(candidateText)"
     }
 
     mutating func reset() {
