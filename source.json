@@ -14,7 +14,7 @@
           "date": "2026-12-30T21:43:19Z",
           "size": 38314138,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 250 · 9142640",
+          "localizedDescription": "테스트 · 빌드 250 · 9142640\n\n• 출발 직후 잠깐 갈라지는 길도 구분해 경유지 우선 지정\n• 경유지 추가 후 선택한 경로와 재탐색 경로의 형태를 다시 비교\n• 분기점 자동 경유지는 GPS가 정확하고 충분히 가까워졌을 때만 전환\n※ 테슬라의 실제 경로 선택은 실차 확인 필요.",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52844507839/DriveLog-unsigned.ipa"
         }
       ],
