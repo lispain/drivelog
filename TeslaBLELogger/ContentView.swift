@@ -806,7 +806,7 @@ struct SettingsView: View {
                                isOn: $bleTelemetryCompression)
                 DriveHairline()
                 DriveToggleRow(title: "BLE 추가 필드 탐색 (실험)",
-                               subtitle: "P단 정차 중 GUI/차량 설정 읽기 · 실패 3회 시 중단",
+                               subtitle: "P/D단 자동 관측 · 주행 우선 · 연속 실패 3회 시 중단",
                                isOn: $bleExtendedProbe)
                 DriveHairline()
                 if let sample = model.lastSample,
@@ -834,7 +834,7 @@ struct SettingsView: View {
                 }
                 if bleExtendedProbe {
                     let canMark = model.lastSample.map { $0.driveStateFresh && $0.gear == .park && ($0.speedKmh ?? 999) <= 1 && abs(Date().timeIntervalSince($0.date)) < 3 } ?? false
-                    Menu("주행 프로필 관측 라벨") {
+                    Menu("정차 중 프로필 관측 라벨") {
                         ForEach(["신속", "스탠다드", "컴포트", "나무늘보"], id: \.self) { profile in
                             Button(profile) {
                                 guard let sample = model.lastSample, sample.driveStateFresh, sample.gear == .park,
@@ -843,7 +843,7 @@ struct SettingsView: View {
                             }
                         }
                     }.disabled(!canMark)
-                    Text("P단에서 변경 후 응답을 기다리고 각 프로필을 2회 이상 기록하면 후보 필드만 비교합니다.")
+                    Text("D단에서도 자동으로 변화 시점을 기록합니다. 운행 후 진단 로그를 공유하세요. 수동 라벨은 P단에서만 가능하며 실제 프로필 판정값은 아닙니다.")
                         .font(.caption).foregroundStyle(DriveTheme.textSecondary)
                     DriveHairline()
                 }

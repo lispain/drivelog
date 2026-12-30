@@ -16,6 +16,7 @@ struct BLEFieldProbe {
     private var failureLoggedAt: [String: Date] = [:]
     private var latest: [String: (date: Date, fingerprints: [String: Data])] = [:]
     private var profileMarks: [String: [[String: Data]]] = [:]
+    private var profileLogKey = SymmetricKey(size: .bits256)
 
     /// 두 번 이상 반복된 각 라벨의 안정 필드만 비교한다. 라벨은 사용자 입력이며 판정값이 아니다.
     mutating func markProfile(_ label: String, now: Date = Date()) -> String {
@@ -58,6 +59,7 @@ struct BLEFieldProbe {
         failureLoggedAt.removeAll()
         latest.removeAll()
         profileMarks.removeAll()
+        profileLogKey = SymmetricKey(size: .bits256)
     }
 
     /// 공백도 남겨 "값 변화 없음"과 "응답을 받지 못함"을 구별한다.
@@ -71,7 +73,7 @@ struct BLEFieldProbe {
 
     /// 카테고리별 별도 비교. 카메라 표시는 카카오 SDK 기준이며 테슬라 감속 원인을 뜻하지 않는다.
     mutating func observe(category: String, blocks: [(String, Data)], speedKmh: Double?,
-                          camera: CameraAlert?, now: Date = Date()) -> String? {
+                          camera: CameraAlert?, profileTracking: Bool = false, now: Date = Date()) -> String? {
         failureLoggedAt.removeValue(forKey: category)
         let fields = blocks.map { name, bytes in
             "\(name){\(Self.describe(bytes, redactNumeric: name != "drive", driveAllowlist: name == "drive"))}"
@@ -122,7 +124,25 @@ struct BLEFieldProbe {
         let average = camera.flatMap { $0.sectionAvgSpeedKmh }.map { String($0) } ?? "-"
         let changes = [fieldsChanged ? "필드" : nil, cameraChanged ? "카메라" : nil,
                        speedChanged ? "속도" : nil, heartbeat ? "기준" : nil].compactMap { $0 }.joined(separator: "+")
-        return "\(Self.prefix)\(category) [\(changes)] BLE속도=\(speed)km/h 카카오=\(cameraState) 거리=\(distance)m 구간잔여=\(remain)m 평균=\(average) 변경필드=\(changedText) \(fields)"
+        // Session-keyed tokens permit time-based comparisons without exporting raw settings.
+        // Exclude known changing mileage/counters and avoid logging location/charge/shift data.
+        let tokens = profileTracking ? profileTokens(fingerprints) : ""
+        let profileText = profileTracking ? " 프로필지문=\(tokens.isEmpty ? "-" : tokens)" : ""
+        return "\(Self.prefix)\(category) [\(changes)] BLE속도=\(speed)km/h 카카오=\(cameraState) 거리=\(distance)m 구간잔여=\(remain)m 평균=\(average) 변경필드=\(changedText)\(profileText) \(fields)"
+    }
+
+    private func profileTokens(_ fingerprints: [String: Data]) -> String {
+        let candidates = fingerprints.keys.sorted().filter { key in
+            if key.hasPrefix("extra") { return true }
+            guard key.hasPrefix("drive."), let number = Int(key.dropFirst(6)) else { return false }
+            return !(16...25).contains(number)
+        }
+        return candidates.prefix(24).compactMap { key -> String? in
+            guard let value = fingerprints[key] else { return nil }
+            let token = HMAC<SHA256>.authenticationCode(for: Data(key.utf8) + value, using: profileLogKey)
+                .prefix(6).map { String(format: "%02x", $0) }.joined()
+            return "\(key)=\(token)"
+        }.joined(separator: ",")
     }
 
     /// protobuf wire 형식의 필드 번호·숫자 값·바이트 길이/해시를 출력한다.

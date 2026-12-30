@@ -37,6 +37,11 @@ jobs:
           swiftc TeslaBLELogger/BLEWireFields.swift TeslaBLELogger/FSDBLEState.swift TeslaBLELogger/Models.swift Tests/FSDBLESmoke.swift -o "$RUNNER_TEMP/fsd-smoke"
           "$RUNNER_TEMP/fsd-smoke"
 
+      - name: Verify automatic BLE profile observations
+        run: |
+          swiftc TeslaBLELogger/BLEWireFields.swift TeslaBLELogger/BLEFieldProbe.swift Tests/BLEProfileProbeSmoke.swift -o "$RUNNER_TEMP/ble-profile-smoke"
+          "$RUNNER_TEMP/ble-profile-smoke"
+
       - name: Verify bounded zlib response decoding
         run: |
           swiftc -I Packages/TeslaBLEKeyKit/Sources/CZlib Packages/TeslaBLEKeyKit/Sources/TeslaBLEKeyKit/ZlibResponse.swift Tests/ZlibResponseSmoke.swift -lz -o "$RUNNER_TEMP/zlib-smoke"
@@ -57,7 +62,7 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            VERSION_ARGS=(MARKETING_VERSION=0.8.21 CURRENT_PROJECT_VERSION=248)
+            VERSION_ARGS=(MARKETING_VERSION=0.8.22 CURRENT_PROJECT_VERSION=249)
           fi
           xcodebuild \
             -project TeslaBLELogger.xcodeproj \
@@ -77,8 +82,8 @@ jobs:
           if [ -z "$APP_PATH" ]; then echo "빌드된 .app을 찾지 못했습니다"; exit 1; fi
           echo "App: $APP_PATH"
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.21"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "248"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.22"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "249"
           fi
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/

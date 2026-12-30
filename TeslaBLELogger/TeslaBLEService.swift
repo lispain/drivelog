@@ -298,7 +298,8 @@ final class TeslaBLEService {
                 pendingLocation = nil
                 selectedLocationDate = nil
                 lastExtraProbeAt = .distantPast
-                extraProbeConfigDone = false
+                lastExtraConfigProbeAt = .distantPast
+                extraProbeWasEnabled = false
                 extraProbeFailures = 0
                 lastCompressionRequested = nil
                 compressionRetryAt = .distantPast
@@ -339,7 +340,7 @@ final class TeslaBLEService {
                         // The sample has already reached UI/recorder before the optional query.
                         // Do not run a secondary query if navigation is waiting.
                         if !destinationCommandPending {
-                            try await fetchOneAuxiliary(vehicle, sample: sample)
+                            try await fetchOneAuxiliary(vehicle, sample: sample, turnStartedAt: turnStartedAt)
                         }
                         logPollSummaryIfNeeded()
                         // 목표 주기: 주행 0.4초, 실패 후 0.7초, 주차 2초. 응답이 온 뒤 추가로 자는 게
@@ -712,22 +713,34 @@ final class TeslaBLEService {
     /// Serial secondary read after publishing drive, at most one per turn.
     /// A failure is not a failed drive sample; do not retry it before its next interval.
     private var lastExtraProbeAt = Date.distantPast
-    private var extraProbeConfigDone = false
+    private var lastExtraConfigProbeAt = Date.distantPast
+    private var extraProbeWasEnabled = false
     private var extraProbeFailures = 0
 
-    private func fetchOneAuxiliary(_ vehicle: TeslaVehicle, sample: VehicleSample) async throws {
+    private func fetchOneAuxiliary(_ vehicle: TeslaVehicle, sample: VehicleSample, turnStartedAt: Date) async throws {
         let now = Date()
+        let probeEnabled = UserDefaults.standard.bool(forKey: "bleExtendedProbe")
+        if probeEnabled != extraProbeWasEnabled {
+            extraProbeWasEnabled = probeEnabled
+            extraProbeFailures = 0
+            lastExtraProbeAt = .distantPast
+            lastExtraConfigProbeAt = .distantPast
+            log("진단: BLE 프로필 자동 탐색 \(probeEnabled ? "ON" : "OFF")")
+        }
         let chargeInterval: TimeInterval = isDrivingPoll ? 15 : 10
         let locationInterval: TimeInterval = isDrivingPoll ? 8 : 30
         let chargeDue = now.timeIntervalSince(lastChargeFetchAt) >= chargeInterval
         let locationDue = now.timeIntervalSince(lastLocationFetchAt) >= locationInterval
         guard chargeDue || locationDue else {
-            // Opt-in, stationary P only, one extra read per turn, bounded failure cooldown.
-            if UserDefaults.standard.bool(forKey: "bleExtendedProbe"),
-               sample.gear == .park, lastKnownGearAt.map({ now.timeIntervalSince($0) < 1 }) == true,
-               sample.speedKmh.map({ $0 >= 0 && $0 < 1 }) == true,
-               now.timeIntervalSince(lastExtraProbeAt) >= (extraProbeFailures > 0 ? 60 : 5) {
-                try await fetchExtraProbe(vehicle, now: now)
+            // Opt-in read-only probe: fresh P or D; never compete with overdue charge/location.
+            let parked = sample.gear == .park && sample.speedKmh.map { $0 >= 0 && $0 < 1 } == true
+            let driving = sample.gear == .drive
+            if probeEnabled, sample.driveStateFresh, parked || driving,
+               lastKnownGearAt.map({ now.timeIntervalSince($0) >= 0 && now.timeIntervalSince($0) < 1 }) == true,
+               now >= pollingCooldownUntil, !destinationCommandPending,
+               !driving || now.timeIntervalSince(turnStartedAt) <= 0.8,
+               now.timeIntervalSince(lastExtraProbeAt) >= (extraProbeFailures > 0 ? 60 : (driving ? 4 : 5)) {
+                try await fetchExtraProbe(vehicle, now: now, driving: driving)
             }
             return
         }
@@ -754,19 +767,20 @@ final class TeslaBLEService {
         }
     }
 
-    private func fetchExtraProbe(_ vehicle: TeslaVehicle, now: Date) async throws {
-        guard !pollingRequestInFlight, self.vehicle === vehicle else { return }
+    private func fetchExtraProbe(_ vehicle: TeslaVehicle, now: Date, driving: Bool) async throws {
+        guard !pollingRequestInFlight, !destinationCommandPending, self.vehicle === vehicle else { return }
         guard extraProbeFailures < 3 else { return }
+        // GUI first, then refresh vehicle configuration at a lower cadence.
+        let field: UInt8 = lastExtraProbeAt != .distantPast && now.timeIntervalSince(lastExtraConfigProbeAt) >= 15 ? 6 : 1
         lastExtraProbeAt = now
-        let field: UInt8 = extraProbeConfigDone ? 1 : 6
+        if field == 6 { lastExtraConfigProbeAt = now }
         let category = field == 1 ? "GuiSettings" : "VehicleConfig"
-        extraProbeConfigDone = true
         pollingVehicle = vehicle
         defer { if pollingVehicle === vehicle { pollingVehicle = nil } }
         do {
             let reply = try await vehicle.probeVehicleDataCategory(field,
                 responseFlags: compressionEnabled && now >= compressionRetryAt
-                    ? TeslaVehicle.compressedTelemetryFlags : TeslaVehicle.defaultFlags, timeout: 1.8)
+                    ? TeslaVehicle.compressedTelemetryFlags : TeslaVehicle.defaultFlags, timeout: driving ? 1.2 : 1.8)
             try Task.checkCancellation()
             guard case .vehicleData(let data) = reply.response.responseMsg else {
                 throw TeslaError.malformedResponse("missing probe data")
@@ -779,7 +793,7 @@ final class TeslaBLEService {
             }
             guard !blocks.isEmpty else { throw TeslaError.malformedResponse("probe category unavailable") }
             extraProbeFailures = 0
-            if let line = fieldProbe.observe(category: category, blocks: blocks, speedKmh: nil, camera: nil) { log(line) }
+            if let line = fieldProbe.observe(category: category, blocks: blocks, speedKmh: nil, camera: nil, profileTracking: true) { log(line) }
         } catch {
             if Task.isCancelled { throw CancellationError() }
             if Self.isSessionLossError(error) { throw error }
@@ -831,7 +845,8 @@ final class TeslaBLEService {
         }
         if let line = fieldProbe.observe(category: receivedRequestedState ? category : category + "/partial",
                                          blocks: blocks, speedKmh: speed,
-                                         camera: KakaoSafetyService.shared.alert) {
+                                         camera: KakaoSafetyService.shared.alert,
+                                         profileTracking: drive && UserDefaults.standard.bool(forKey: "bleExtendedProbe")) {
             log(line)
         }
         if reply.compressed { compressedReplies += 1 } else { plainReplies += 1 }
