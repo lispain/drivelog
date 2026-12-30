@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5233a4f1b8771f867f52f52e4b47d758cef7a4de/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/eee4710b7613c8a525725ab7bd3d1135b2634b4d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5233a4f1b8771f867f52f52e4b47d758cef7a4de/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/eee4710b7613c8a525725ab7bd3d1135b2634b4d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
-          "version": "0.8.18",
-          "date": "2026-12-29T23:33:06Z",
-          "size": 35160763,
+          "version": "0.8.19",
+          "date": "2026-12-30T12:24:19Z",
+          "size": 35202824,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 245 · 5233a4f\n• 자동 전환 경로 상세: 남은 경유지를 거쳐 최종 목적지까지 표시\n• 과속 경고음: 짧고 또렷한 3음 차임으로 변경\n• 장소 검색: 검색어와 실제 장소 유형을 함께 판단해 역·학교·병원 등 우선 표시",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52629533649/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 246 · eee4710",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52748382835/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
