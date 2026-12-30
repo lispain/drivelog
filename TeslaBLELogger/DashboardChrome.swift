@@ -313,6 +313,46 @@ enum SpeedClusterStyle: String, CaseIterable {
     }
 }
 
+// MARK: - Assisted Driving 배지 (테슬라 블루, 0.8.24)
+
+/// FSD(Assisted Driving)가 켜져 있을 때 기어 자리에 띄우는 배지.
+/// 사용자가 고른 3번 테슬라 블루: 글자 `#3B82FF`, 캡슐 배경 `#0E2246`.
+/// 설정의 "계기판 보면서 직접 조절" 편집기에서 위치를 옮길 수 있어 실사용·편집기가 같은 뷰를 쓴다.
+struct AssistedDrivingBadge: View {
+    /// 테슬라 블루 글자색 `#3B82FF` = rgb(59, 130, 255).
+    static let textBlue = Color(red: 59 / 255.0, green: 130 / 255.0, blue: 255 / 255.0)
+    /// 짙은 남색 캡슐 배경 `#0E2246` = rgb(14, 34, 70).
+    static let capsuleBlue = Color(red: 14 / 255.0, green: 34 / 255.0, blue: 70 / 255.0)
+
+    var body: some View {
+        Text("Assisted Driving")
+            .font(.system(size: 19, weight: .semibold))
+            .foregroundStyle(Self.textBlue)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(Self.capsuleBlue, in: Capsule())
+            .accessibilityLabel("Assisted Driving")
+    }
+}
+
+/// 실사용 주행 화면에서 저장된 위치(게이지 정사각 중심 기준 오프셋)에 Assisted Driving 배지를 띄운다.
+/// 편집기(`GuideLayoutEditorView`)가 저장하는 값과 같은 `@AppStorage` 키를 읽는다.
+struct AssistedDrivingBadgeOverlay: View {
+    @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetX)
+    private var offsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
+    @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetY)
+    private var offsetY = AssistedDrivingBadgeMetrics.defaultOffsetY
+
+    var body: some View {
+        AssistedDrivingBadge()
+            .offset(x: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetX(offsetX)),
+                    y: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetY(offsetY)))
+            .allowsHitTesting(false)
+    }
+}
+
 /// 원형 게이지를 걷어 낸 뒤의 속도 표시 본체: 기어 P R N D + 큰 속도 + 단위.
 /// 실사용과 편집기 배경이 같은 치수로 그린다.
 /// 0.7.147: 스타일(italic·rounded·mono)은 글꼴·강조 모양만 바꾸고, 기어 행(24pt) ·
@@ -368,14 +408,9 @@ struct DashboardSpeedCluster: View {
     @ViewBuilder
     private var gearRow: some View {
         if assistedDriving {
-            Text("Assisted Driving")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(DriveTheme.green)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background(DriveTheme.green.opacity(0.12), in: Capsule())
+            // 0.8.24: `Assisted Driving` 배지는 편집기에서 옮긴 위치에 따로 띄우므로
+            // 여기서는 기어 행 자리(24pt)만 비워 둔다(속도·단위 위치는 그대로).
+            Color.clear
                 .frame(width: Metrics.width, height: Metrics.gearRowHeight)
         } else {
         HStack(spacing: Metrics.gearSpacing) {

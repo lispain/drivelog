@@ -2,7 +2,14 @@
 
 Copy/update the task-specific section for every meaningful task. Use **PENDING**, **PASS**, **FAIL**, **BLOCKED**, or **N/A** (with reason). A claim of PASS requires evidence. Do not mark an unavailable real-device test as PASS.
 
-## Current task: distinguish short route branches (2026-12-31 KST)
+## Current task: Assisted Driving badge Tesla blue + layout editor item (2026-12-31 KST)
+- Outcome: FSD `Assisted Driving` badge uses the chosen Tesla blue (text `#3B82FF`, capsule `#0E2246`); the dashboard layout editor can select the actual badge, drag/save/reset its position, and the live dashboard renders it at the saved position (default = speed cluster gear-row slot).
+- Scope: `DashboardChrome.swift` (badge view + overlay), `DriveUI.swift` (offset keys/metrics/reset), `GuideLayoutEditor.swift` (editor target + sample + drag/save/reset), `Dashboard.swift` (live overlay), `ContentView.swift` (editor hint), `.github/workflows/build-ipa.yml` (test version 0.8.24 (251)). `main` has no Assisted Driving feature and is not changed.
+- Starting SHA: test `9142640752659ad72ba0d30237448714d254c816`; test version 0.8.24 (251).
+- Acceptance: badge colors match the confirmed third preview; default position unchanged from 0.8.23; drag moves badge inside clamped range; reset returns to default; position persists in UserDefaults; existing editor targets (junction/lane/camera) unchanged; CI build and Publish app sources (`source-test`) succeed.
+- Roles: lead integration and builder; CI evidence pending until observed. No real-device/vehicle observation requested for this UI change.
+
+## Previous task: distinguish short route branches (2026-12-31 KST)
 - Outcome: choose automatic pins on route-specific branches, including short initial differences; do not discard branch pins before the branch is reached.
 - Scope: route geometry, automatic candidate selection, provider shape verification, per-stop branch arrival guard, regression smoke tests, test CI. Do not change pin design, provider credentials, manual waypoint settings, accounting or BLE polling.
 - Starting SHA: 3cc88b1263a5c85b27f9869775875c150074d21e; planned test version 0.8.23 (250).

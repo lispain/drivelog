@@ -563,7 +563,7 @@ struct SettingsView: View {
                 DrivePrimaryButton(title: "계기판 보면서 직접 조절") {
                     showGuideLayoutEditor = true
                 }
-                Text("계기판 위 아이콘을 탭해 이름을 확인한 뒤, 아이콘을 끌어 옮기고 모서리 점을 끌어 크기를 조절해요.")
+                Text("계기판 위 아이콘·배지를 탭해 이름을 확인한 뒤, 끌어 옮기고 모서리 점을 끌어 크기를 조절해요.")
                     .font(.system(size: 12))
                     .foregroundStyle(DriveTheme.textTertiary)
             }

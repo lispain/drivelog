@@ -149,6 +149,12 @@ enum DriveSettingsKey {
     static func cameraOffsetYKey(_ kind: CameraAlertKind) -> String {
         "settings.cameraAlert.\(kind.rawValue).offsetY"
     }
+
+    // Assisted Driving 배지 위치 (0.8.24)
+    /// Assisted Driving 배지 좌우 오프셋(pt). 게이지 정사각 중심 기준, 기본 0.
+    static let assistedDrivingBadgeOffsetX = "settings.assistedDrivingBadge.offsetX"
+    /// Assisted Driving 배지 상하 오프셋(pt). 게이지 정사각 중심 기준, 기본 -72.5(속도 블록 기어 행 자리).
+    static let assistedDrivingBadgeOffsetY = "settings.assistedDrivingBadge.offsetY"
 }
 
 /// 주행 화면 우하단에 표시되는 단속 안내 아이콘 종류(0.7.128).
@@ -203,6 +209,28 @@ enum CameraAlertMetrics {
     static func clampScale(_ value: Double) -> Double {
         min(max(value, scaleRange.lowerBound), scaleRange.upperBound)
     }
+
+    static func clampOffsetX(_ value: Double) -> Double {
+        min(max(value, offsetXRange.lowerBound), offsetXRange.upperBound)
+    }
+
+    static func clampOffsetY(_ value: Double) -> Double {
+        min(max(value, offsetYRange.lowerBound), offsetYRange.upperBound)
+    }
+}
+
+/// Assisted Driving 배지 위치 범위와 기본값(0.8.24).
+/// 배지는 게이지 정사각(실사용·편집기 공용)의 정중앙을 기준으로 좌우·상하 오프셋(pt)만큼 옮긴다.
+/// 기본값은 예전처럼 속도 블록(P R N D·속도·km/h, 220×169)의 기어 행(위 12pt) 자리다.
+enum AssistedDrivingBadgeMetrics {
+    /// 좌우 이동 범위(pt). 기본 위치(가로 정중앙)에서 좌우로 옮길 수 있는 한계.
+    static let offsetXRange: ClosedRange<Double> = -160...160
+    /// 상하 이동 범위(pt). 기본 위치(위쪽 기어 행)에서 목적지 카드~하단 카드까지 옮길 수 있는 한계.
+    static let offsetYRange: ClosedRange<Double> = -220...220
+    /// 기본 좌우 오프셋(pt). 가로 정중앙.
+    static let defaultOffsetX: Double = 0
+    /// 기본 상하 오프셋(pt). 169pt 속도 블록 중심에서 기어 행(24pt) 중심까지: -(169/2) + (24/2) = -72.5.
+    static let defaultOffsetY: Double = -72.5
 
     static func clampOffsetX(_ value: Double) -> Double {
         min(max(value, offsetXRange.lowerBound), offsetXRange.upperBound)
@@ -426,6 +454,14 @@ enum DriveSettings {
         cameraPlacementLock.lock()
         cameraPlacementCache[kind] = fallback
         cameraPlacementLock.unlock()
+    }
+    /// Assisted Driving 배지 위치를 기본값(가로 정중앙, 속도 블록 기어 행 자리)으로 되돌린다(0.8.24).
+    static func resetAssistedDrivingBadgePlacement() {
+        let defaults = UserDefaults.standard
+        defaults.set(AssistedDrivingBadgeMetrics.defaultOffsetX,
+                     forKey: DriveSettingsKey.assistedDrivingBadgeOffsetX)
+        defaults.set(AssistedDrivingBadgeMetrics.defaultOffsetY,
+                     forKey: DriveSettingsKey.assistedDrivingBadgeOffsetY)
     }
     /// 고속도로 단속 안내 거리(m). 기본값 1,200m.
     static var highwayCameraAlertDistance: Int {

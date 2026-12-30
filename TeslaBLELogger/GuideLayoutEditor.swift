@@ -8,6 +8,8 @@ enum GuideEditTarget: Hashable {
     case junction(JunctionAspectKind)
     case lane
     case camera(CameraAlertKind)
+    /// FSD(Assisted Driving) 배지(0.8.24). 위치만 옮기고 크기는 바꾸지 않는다.
+    case assistedDriving
 
     /// 확인 팝업과 상단 패널에 보여 주는 아이콘 이름.
     var label: String {
@@ -15,7 +17,14 @@ enum GuideEditTarget: Hashable {
         case .junction(let kind): return "정션뷰(\(kind.label))"
         case .lane: return "차선 안내"
         case .camera(let kind): return kind == .sectionAvg ? "구간 평균속도" : kind.label
+        case .assistedDriving: return "Assisted Driving"
         }
+    }
+
+    /// 모서리 핸들로 크기를 조절할 수 있는 항목인지. Assisted Driving 배지는 위치만 옮긴다(0.8.24).
+    var supportsResize: Bool {
+        if case .assistedDriving = self { return false }
+        return true
     }
 }
 
@@ -101,6 +110,11 @@ struct GuideLayoutEditorView: View {
     @AppStorage(DriveSettingsKey.laneGuideOffsetX) private var laneOffsetX = RouteGuideMetrics.defaultLaneOffsetX
     @AppStorage(DriveSettingsKey.laneGuideOffsetY) private var laneOffsetY = RouteGuideMetrics.defaultLaneOffsetY
     @AppStorage(DriveSettingsKey.laneGuideScale) private var laneScale = RouteGuideMetrics.defaultLaneScale
+    // 0.8.24: Assisted Driving 배지 위치(게이지 정사각 중심 기준 오프셋). 드래그하면 바로 저장된다.
+    @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetX)
+    private var assistedOffsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
+    @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetY)
+    private var assistedOffsetY = AssistedDrivingBadgeMetrics.defaultOffsetY
 
     // 선택된 정션뷰 비율의 값. 비율을 바꾸면 그 비율에 저장된 값을 다시 읽는다.
     @State private var junctionPreset = RouteGuideMetrics.defaultJunctionPreset
@@ -139,12 +153,23 @@ struct GuideLayoutEditorView: View {
         guard let target = confirmedTarget else { return false }
         switch target {
         case .junction: return false
-        case .lane, .camera: return true
+        case .lane, .camera, .assistedDriving: return true
         }
     }
 
     private var controlBarAlignment: Alignment {
         controlBarAtBottom ? .bottom : .top
+    }
+
+    /// 조절 막대 아래 도움말. Assisted Driving 배지는 위치만 옮길 수 있다.
+    private var controlHint: String {
+        guard let target = confirmedTarget else {
+            return "계기판 위 아이콘·배지를 탭하면 이름을 확인한 뒤, 끌어 옮기고 모서리 점을 끌어 크기를 조절할 수 있어요."
+        }
+        if !target.supportsResize {
+            return "‘\(target.label)’ 배지만 움직여요. 배지를 끌어서 원하는 위치로 옮기세요."
+        }
+        return "‘\(target.label)’ 아이콘만 움직여요. 아이콘을 끌어 옮기고, 모서리 점을 끌어 크기를 조절해요."
     }
 
     private var aspectBinding: Binding<JunctionAspectKind> {
@@ -210,8 +235,10 @@ struct GuideLayoutEditorView: View {
                     confirmedTarget = target
                 }
             }
-        } message: { _ in
-            Text("확인을 누르면 이 아이콘만 손가락으로 끌어 옮기고, 모서리 점을 끌어 크기를 조절할 수 있어요.")
+        } message: { target in
+            Text(target.supportsResize
+                 ? "확인을 누르면 이 아이콘만 손가락으로 끌어 옮기고, 모서리 점을 끌어 크기를 조절할 수 있어요."
+                 : "확인을 누르면 이 배지만 손가락으로 끌어 옮길 수 있어요.")
         }
         .onAppear {
             guard !didLoadJunction else { return }
@@ -227,7 +254,7 @@ struct GuideLayoutEditorView: View {
 
     private var confirmAlertTitle: String {
         guard let target = pendingTarget else { return "" }
-        return "‘\(target.label)’ 아이콘을 조절할까요?"
+        return "‘\(target.label)’ \(target.supportsResize ? "아이콘" : "배지")를 조절할까요?"
     }
 
     private var confirmAlertPresented: Binding<Bool> {
@@ -258,8 +285,35 @@ struct GuideLayoutEditorView: View {
             if laneEnabled {
                 laneSample(containerSize: containerSize)
             }
+            // 0.8.24: Assisted Driving 배지는 마지막(맨 위)에 두어 다른 오버레이와 겹쳐도 탭해 고를 수 있게 한다.
+            assistedDrivingSample()
         }
         .frame(width: containerSize.width, height: containerSize.height)
+    }
+
+    /// 배경 게이지 정사각의 정중앙을 기준으로 저장된 오프셋 위치에 Assisted Driving 배지 샘플을 띄운다.
+    /// 실사용(`DashboardView.gauge`의 `AssistedDrivingBadgeOverlay`)과 같은 뷰·오프셋 계산을 쓴다.
+    @ViewBuilder
+    private func assistedDrivingSample() -> some View {
+        if gaugeFrame.width > 1, gaugeFrame.height > 1 {
+            let target = GuideEditTarget.assistedDriving
+            AssistedDrivingBadge()
+                .overlay {
+                    if confirmedTarget == target {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(DriveTheme.blue, style: StrokeStyle(lineWidth: 2.5, dash: [7, 5]))
+                            .padding(-3)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { requestConfirmation(for: target) }
+                .gesture(dragGesture(for: target, containerSize: CGSize(width: gaugeFrame.width,
+                                                                      height: gaugeFrame.height)))
+                .offset(x: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetX(assistedOffsetX)),
+                        y: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetY(assistedOffsetY)))
+                .frame(width: gaugeFrame.width, height: gaugeFrame.height, alignment: .center)
+                .position(x: gaugeFrame.midX, y: gaugeFrame.midY)
+        }
     }
 
     private func junctionSample(containerSize: CGSize) -> some View {
@@ -322,10 +376,10 @@ struct GuideLayoutEditorView: View {
     /// 화면 세로 정중앙(x = 너비/2)을 위끝~아래끝으로 잇는 세로 점선을 함께 그린다(0.7.140).
     /// 터치는 받지 않아 드래그·탭을 방해하지 않는다.
     private func alignmentGuideOverlay(previewSize: CGSize) -> some View {
-        let centerLineColor: Color = confirmedTarget == .lane
+        let centerLineColor: Color = (confirmedTarget == .lane || confirmedTarget == .assistedDriving)
             ? DriveTheme.blue.opacity(0.9)
             : Color.white.opacity(0.3)
-        let centerLineWidth: CGFloat = confirmedTarget == .lane ? 1.5 : 1
+        let centerLineWidth: CGFloat = (confirmedTarget == .lane || confirmedTarget == .assistedDriving) ? 1.5 : 1
         return ZStack(alignment: .topLeading) {
             guideDashedVerticalLine(x: previewSize.width / 2,
                                     color: centerLineColor,
@@ -493,6 +547,13 @@ struct GuideLayoutEditorView: View {
                     applyPosition(target, preset: base.preset, offsetX: newX, offsetY: newY)
                     return
                 }
+                // 0.8.24: Assisted Driving 배지는 게이지 정사각 중심 기준 오프셋으로 자유롭게 옮긴다.
+                if target == .assistedDriving {
+                    let newX = AssistedDrivingBadgeMetrics.clampOffsetX(base.offsetX + Double(value.translation.width))
+                    let newY = AssistedDrivingBadgeMetrics.clampOffsetY(base.offsetY + Double(value.translation.height))
+                    applyPosition(target, preset: base.preset, offsetX: newX, offsetY: newY)
+                    return
+                }
                 var newOffsetX = Double(RouteGuideMetrics.xOffset(base.offsetX + Double(value.translation.width)))
                 // 차선 안내는 손가락으로 정중앙을 맞추기 쉽게 ±6pt 안이면 0으로 스냅한다(0.7.140).
                 if target == .lane, abs(newOffsetX) <= 6 { newOffsetX = 0 }
@@ -588,6 +649,7 @@ struct GuideLayoutEditorView: View {
         case .junction: return junctionPreset
         case .lane: return lanePreset
         case .camera: return "bottom"
+        case .assistedDriving: return "center"
         }
     }
 
@@ -596,6 +658,7 @@ struct GuideLayoutEditorView: View {
         case .junction: return junctionOffsetX
         case .lane: return laneOffsetX
         case .camera: return cameraOffsetX
+        case .assistedDriving: return assistedOffsetX
         }
     }
 
@@ -604,6 +667,7 @@ struct GuideLayoutEditorView: View {
         case .junction: return junctionOffsetY
         case .lane: return laneOffsetY
         case .camera: return cameraOffsetY
+        case .assistedDriving: return assistedOffsetY
         }
     }
 
@@ -612,6 +676,7 @@ struct GuideLayoutEditorView: View {
         case .junction: return RouteGuideMetrics.clampScale(junctionScale)
         case .lane: return RouteGuideMetrics.clampScale(laneScale)
         case .camera: return CameraAlertMetrics.clampScale(cameraScale)
+        case .assistedDriving: return 1
         }
     }
 
@@ -633,6 +698,9 @@ struct GuideLayoutEditorView: View {
             cameraOffsetX = CameraAlertMetrics.clampOffsetX(offsetX)
             cameraOffsetY = CameraAlertMetrics.clampOffsetY(offsetY)
             persistCamera()
+        case .assistedDriving:
+            assistedOffsetX = AssistedDrivingBadgeMetrics.clampOffsetX(offsetX)
+            assistedOffsetY = AssistedDrivingBadgeMetrics.clampOffsetY(offsetY)
         }
     }
 
@@ -647,6 +715,8 @@ struct GuideLayoutEditorView: View {
             cameraScale = roundedScale(CameraAlertMetrics.clampScale(value),
                                        step: CameraAlertMetrics.scaleStep)
             persistCamera()
+        case .assistedDriving:
+            break
         }
     }
 
@@ -707,6 +777,10 @@ struct GuideLayoutEditorView: View {
         case .camera(let kind):
             DriveSettings.resetCameraPlacement(kind)
             if kind == cameraKind { loadCameraSettings(for: kind) }
+        case .assistedDriving:
+            DriveSettings.resetAssistedDrivingBadgePlacement()
+            assistedOffsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
+            assistedOffsetY = AssistedDrivingBadgeMetrics.defaultOffsetY
         }
     }
 
@@ -829,8 +903,7 @@ struct GuideLayoutEditorView: View {
                         .clipShape(Capsule())
                         .buttonStyle(.plain)
                 }
-                Text(confirmedTarget.map { "‘\($0.label)’ 아이콘만 움직여요. 아이콘을 끌어 옮기고, 모서리 점을 끌어 크기를 조절해요." }
-                     ?? "계기판 위 아이콘을 탭하면 이름을 확인한 뒤, 아이콘을 끌어 옮기고 모서리 점을 끌어 크기를 조절할 수 있어요.")
+                Text(controlHint)
                     .font(.system(size: 11))
                     .foregroundStyle(DriveTheme.textTertiary)
                     .frame(maxWidth: .infinity, alignment: .leading)

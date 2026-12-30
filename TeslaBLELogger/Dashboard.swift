@@ -1673,6 +1673,11 @@ struct DashboardView: View {
                                   speedText: showsSpeed ? "\(Int(speed))" : "-",
                                   speedColor: over ? DriveTheme.red : Color.white,
                                   assistedDriving: model.isAssistedDriving)
+            // 0.8.24: FSD(Assisted Driving) 배지는 속도 블록 기어 행 자리를 기본으로,
+            // 설정의 배치 편집기에서 옮긴 위치(게이지 정사각 중심 기준 오프셋)에 따로 띄운다.
+            if model.isAssistedDriving {
+                AssistedDrivingBadgeOverlay()
+            }
             // 단속 카메라가 잡혀 있으면 카메라 제한속도 표지판과 남은 거리 배지를
             // 우측 하단에 띄운다. 카메라가 없으면 표지판을 비운다.
             if let camera = activeCamera {
