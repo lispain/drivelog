@@ -14,7 +14,7 @@
           "date": "2026-12-30T12:24:19Z",
           "size": 35202824,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 246 · eee4710",
+          "localizedDescription": "테스트 · 빌드 246 · eee4710\n• FSD 실험 상태: 녹색 Assisted Driving 표시와 주행기록 내 확인 거리·시간 통계\n• BLE: 압축 응답 및 일반 응답 전환, 타임아웃·연결 안정성 개선\n• 카카오 SDK·REST 인증/통신/경로 오류 구분 및 조회 재시도 제한\n• 도로공사 휴게소·충전기 조회 진단, 기존 목록 유지 및 개인정보 가림 강화",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52748382835/DriveLog-unsigned.ipa"
         }
       ],
