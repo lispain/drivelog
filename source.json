@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/fcd336ba1f3f7a5af0051ee971169f05602c6a13/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/9142640752659ad72ba0d30237448714d254c816/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/fcd336ba1f3f7a5af0051ee971169f05602c6a13/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/9142640752659ad72ba0d30237448714d254c816/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
-          "version": "0.8.22",
-          "date": "2026-12-30T21:14:25Z",
-          "size": 38291810,
+          "version": "0.8.23",
+          "date": "2026-12-30T21:43:19Z",
+          "size": 38314138,
           "minOSVersion": "16.2",
-          "localizedDescription": "• D단 주행 중 BLE 프로필 자동 탐색\n• 주행 데이터 우선 처리 및 보조 읽기 연속 실패 시 탐색 중단\n• 세션별 미정의 BLE 필드 변화 비교 및 진단 로그 개선\n• 네이버 위성·하이브리드 지도 지원 및 지도 유형 전환\n• 네이버 API 연결 테스트 (길찾기·주소 검색·좌표→주소)\n\n※ BLE 프로필 실제 판별은 실차 검증 필요\n테스트 · 빌드 249 · fcd336b",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52838426590/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 250 · 9142640",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52844507839/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
