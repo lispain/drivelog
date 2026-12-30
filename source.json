@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/3d85e0201d44515a67b0f14a1c7f50bde0fd4bdd/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/fcd336ba1f3f7a5af0051ee971169f05602c6a13/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/3d85e0201d44515a67b0f14a1c7f50bde0fd4bdd/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/fcd336ba1f3f7a5af0051ee971169f05602c6a13/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
-          "version": "0.8.20",
-          "date": "2026-12-30T19:27:40Z",
-          "size": 35355535,
+          "version": "0.8.22",
+          "date": "2026-12-30T21:14:25Z",
+          "size": 38291810,
           "minOSVersion": "16.2",
-          "localizedDescription": "• 네이버 경로 API 추가 (추천·최단·무료 도로, 도착 예정 시간, 주소 변환)\n• 카카오 안내 유지 및 경로 조회 실패 시 대체 API 사용\n• FSD 주행 분석: 사용 거리, 전비 비교, 연속 주행 및 경로 표시\n• 주행 프로필 반복 관측 및 BLE 미정의 필드 탐색 개선\n• 고정밀 GPS 품질 및 수신 상태 표시\n• BLE 안정성 개선 유지 (zlib 압축 지원, 타임아웃 대응 및 폰 GPS 보완)\n\n※ FSD·주행 프로필 탐색 및 압축 응답은 실차 검증 필요\n테스트 · 빌드 247 · 3d85e02",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52793071442/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 249 · fcd336b",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52838426590/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
