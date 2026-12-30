@@ -22,6 +22,11 @@ jobs:
           swiftc TeslaBLELogger/RouteDetailSupport.swift Tests/RouteDetailSmoke.swift -o "$RUNNER_TEMP/route-detail-smoke"
           "$RUNNER_TEMP/route-detail-smoke"
 
+      - name: Verify route branch geometry and switching
+        run: |
+          swiftc TeslaBLELogger/RouteGeometrySupport.swift Tests/RouteGeometrySmoke.swift -o "$RUNNER_TEMP/route-geometry-smoke"
+          "$RUNNER_TEMP/route-geometry-smoke"
+
       - name: Verify selected alert chime
         run: |
           swiftc TeslaBLELogger/OverSpeedChime.swift Tests/OverSpeedChimeSmoke.swift -o "$RUNNER_TEMP/overspeed-chime-smoke"
@@ -62,7 +67,7 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            VERSION_ARGS=(MARKETING_VERSION=0.8.22 CURRENT_PROJECT_VERSION=249)
+            VERSION_ARGS=(MARKETING_VERSION=0.8.23 CURRENT_PROJECT_VERSION=250)
           fi
           xcodebuild \
             -project TeslaBLELogger.xcodeproj \
@@ -82,8 +87,8 @@ jobs:
           if [ -z "$APP_PATH" ]; then echo "빌드된 .app을 찾지 못했습니다"; exit 1; fi
           echo "App: $APP_PATH"
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.22"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "249"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.23"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "250"
           fi
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
@@ -94,4 +99,5 @@ jobs:
         with:
           name: DriveLog-unsigned-ipa
           path: DriveLog-unsigned.ipa
+
 

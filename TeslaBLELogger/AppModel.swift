@@ -1592,6 +1592,11 @@ final class AppModel: ObservableObject {
 
     /// 정차지 index에 적용되는 자동 전환 거리(m). 경유지별 값이 있으면 그 값을, 없으면 공통 값을 쓴다.
     private func switchMeters(at index: Int) -> Double {
+        if routeStops.indices.contains(index), routeStops[index].isAutoRouteWaypoint == true,
+           let radius = routeStops[index].branchSwitchRadiusM,
+           radius.isFinite, radius >= 35, radius <= 10_000 {
+            return radius
+        }
         if let list = routeAutoSwitchMetersPerStop, index >= 0, index < list.count {
             return list[index]
         }
@@ -1853,6 +1858,16 @@ final class AppModel: ObservableObject {
             return
         }
         let threshold = currentSwitchMeters
+        if current.isAutoRouteWaypoint == true, let radius = current.branchSwitchRadiusM {
+            // 짧은 분기 핀은 보통 1~5km 전에 전환하면 아직 공통도로 위일 수 있다.
+            // 저장된 분기 전용 반경과 위치 오차까지 만족했을 때만 넘긴다.
+            guard RouteGeometrySupport.branchSwitchReached(distanceM: meters,
+                                                            accuracyM: location.horizontalAccuracy,
+                                                            radiusM: radius) else { return }
+            service.onLog?("분기 경유지 근접 확인 (\(Int(meters))m · \(source)), 다음 목적지 자동 전송")
+            sendNextStop()
+            return
+        }
         if meters <= threshold {
             service.onLog?("경유지 \(Self.kmText(threshold)) 이내 (\(Int(meters))m · \(source)), 다음 목적지 자동 전송")
             sendNextStop()
@@ -1878,6 +1893,7 @@ final class AppModel: ObservableObject {
 
     /// 자동 전환 거리를 화면·로그 문구에 쓰이는 짧은 문자열로 만든다(2km·3.5km).
     static func kmText(_ meters: Double) -> String {
+        if meters >= 0, meters < 1000 { return "\(Int(meters.rounded(.down)))m" }
         let km = meters / 1000
         if abs(km - km.rounded()) < 0.01 { return "\(Int(km.rounded()))km" }
         return String(format: "%.1fkm", km)
@@ -2561,4 +2577,5 @@ final class AppModel: ObservableObject {
     }
 
 }
+
 

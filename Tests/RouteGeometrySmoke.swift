@@ -1,0 +1,95 @@
+import Foundation
+
+@main
+struct RouteGeometrySmoke {
+    typealias Point = RouteGeometrySupport.Point
+
+    private static let metersPerLat = 111_320.0
+    private static let metersPerLon = metersPerLat
+    // Synthetic geometry around the equator; no personal routes.
+    private static func point(_ x: Double, _ y: Double, _ along: Double) -> Point {
+        (lat: y / metersPerLat, lon: x / metersPerLon, alongM: along)
+    }
+
+    private static func assert(_ condition: @autoclosure () -> Bool, _ message: String) {
+        guard condition() else { fatalError(message) }
+    }
+
+    static func main() {
+        let sparse = [point(0, 0, 0), point(1000, 0, 1000)]
+        let dense = (0...10).map { point(Double($0 * 100), 0, Double($0 * 100)) }
+        let query = [point(500, 30, 0), point(-20, 0, 20)]
+        let ds = RouteGeometrySupport.distances(from: query, to: sparse)
+        assert(abs(ds[0] - 30) < 0.01, "distance to middle of segment, not vertex")
+        assert(abs(ds[1] - 20) < 0.01, "projection clamps to segment endpoint")
+        assert(RouteGeometrySupport.isFaithful(sparse, dense), "same geometry with different sampling")
+        assert(RouteGeometrySupport.isFaithful(dense, sparse), "same geometry both directions")
+
+        let interpolated = RouteGeometrySupport.sampled(sparse, step: 60)
+        assert(interpolated.first?.alongM == 0 && interpolated.last?.alongM == 1000, "sample endpoints")
+        assert(interpolated.contains { $0.alongM == 480 }, "interpolate sparse route")
+        let alternate = [point(0, 0, 0), point(100, 100, 141.42), point(500, 100, 541.42),
+                         point(900, 0, 953.73), point(1000, 0, 1053.73)]
+        let candidates = RouteGeometrySupport.sampled(alternate, step: 40)
+        let separated = RouteGeometrySupport.distances(from: candidates, to: sparse)
+        let runs = RouteGeometrySupport.runs(points: candidates, distances: separated)
+        assert(!runs.isEmpty && runs[0].lowerBound > 0, "short departing and rejoining branch found")
+        assert(candidates[runs[0].upperBound].alongM < candidates.last!.alongM, "pin before merge")
+        assert(!RouteGeometrySupport.isFaithful(sparse, alternate), "same-length reroute on different road rejected")
+        // Third route overlapping the alternate must not erase its difference from sparse:
+        // caller checks pairs independently rather than reducing distances over a union.
+        let shared = RouteGeometrySupport.distances(from: candidates, to: alternate)
+        assert(RouteGeometrySupport.runs(points: candidates, distances: shared).isEmpty,
+               "same-route comparison gives no divergent branch")
+        assert(!runs.isEmpty, "other pair still differs")
+
+        let oneWobble = [point(0, 0, 0), point(40, 0, 40), point(80, 100, 80),
+                         point(120, 0, 120), point(160, 0, 160)]
+        let wobbleDist = [0.0, 0, 100, 0, 0]
+        assert(RouteGeometrySupport.runs(points: oneWobble, distances: wobbleDist).isEmpty,
+               "isolated sample is not a branch")
+        assert(RouteGeometrySupport.runs(points: candidates, distances: []).isEmpty, "mismatch fails closed")
+        assert(!RouteGeometrySupport.isFaithful(sparse, []), "empty geometry is not verified")
+        assert(RouteGeometrySupport.distances(from: query, to: []).allSatisfy { !$0.isFinite }, "empty target fails closed")
+        assert(RouteGeometrySupport.sampled(sparse, step: 0).isEmpty, "invalid step rejected")
+
+        // Exercise branches of the spatial index against analytic on-line distances.
+        let many = (0...1000).map { point(Double($0 * 10), 0, Double($0 * 10)) }
+        let manyQueries = [point(3, 17, 0), point(4999, -12, 0), point(10005, 0, 0)]
+        let indexed = RouteGeometrySupport.distances(from: manyQueries, to: many)
+        for (actual, expected) in zip(indexed, [17.0, 12.0, 5.0]) {
+            assert(abs(actual - expected) < 0.01, "indexed nearest segment")
+        }
+
+        typealias Branch = RouteGeometrySupport.BranchCandidate
+        let choices = [
+            Branch(alongM: 400, score: -100, radiusM: 45, requirements: [0]),
+            Branch(alongM: 480, score: -120, radiusM: 45, requirements: [0, 2]),
+            Branch(alongM: 8000, score: -900, radiusM: 200, requirements: [1]),
+            Branch(alongM: 510, score: -200, radiusM: 45, requirements: [3])
+        ]
+        assert(RouteGeometrySupport.selectBranchIndices(choices, orderedRequirements: [0, 1, 2, 3], cap: 1, early: true) == [1],
+               "earliest short branch gets limited pin before stronger late branch")
+        assert(RouteGeometrySupport.selectBranchIndices(choices, orderedRequirements: [0, 1, 2, 3], cap: 4, early: false) == [1, 2],
+               "shared requirements covered once; overlapping switch radii blocked")
+        assert(RouteGeometrySupport.selectBranchIndices(choices, orderedRequirements: [0, 1], cap: 0, early: false).isEmpty,
+               "no slots means no pins")
+
+        let radius = RouteGeometrySupport.branchSwitchRadius(separationM: 100)!
+        assert(radius == 45, "branch radius stays within exclusive corridor")
+        assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 70, accuracyM: 5, radiusM: radius), "premature transition blocked")
+        assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 30, accuracyM: 20, radiusM: radius), "uncertain position blocked")
+        assert(RouteGeometrySupport.branchSwitchReached(distanceM: 20, accuracyM: 5, radiusM: radius), "confirmed proximity allows transition")
+        assert(RouteGeometrySupport.branchSwitchRadius(separationM: 30) == nil, "too-close parallel lanes are not enforceable")
+        assert(RouteGeometrySupport.branchSwitchRadius(separationM: 300, maximumM: 3000, minimumM: 200) == nil,
+               "highway minimum ensures early highway branch pin is not used")
+        assert(RouteGeometrySupport.branchSwitchRadius(separationM: 1000, maximumM: 3000, minimumM: 200) == 450,
+               "well-separated highway branches can switch earlier")
+        assert(RouteGeometrySupport.branchSwitchRadius(separationM: 1000, maximumM: 150, minimumM: 200) == nil,
+               "invalid bound rejected")
+        assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 5, accuracyM: 26, radiusM: 450),
+               "poor accuracy is never allowed even for large branch radii")
+        assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 5, accuracyM: -1, radiusM: radius), "invalid accuracy blocked")
+        print("RouteGeometrySmoke passed")
+    }
+}
