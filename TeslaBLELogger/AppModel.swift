@@ -69,6 +69,23 @@ final class AppModel: ObservableObject {
             scheduleKeychainSave(kakaoKey, account: "kakao-rest-key")
         }
     }
+    @Published var naverClientID = "" {
+        didSet { if oldValue != naverClientID { scheduleKeychainSave(naverClientID, account: "naver-client-id") } }
+    }
+    @Published var naverClientSecret = "" {
+        didSet { if oldValue != naverClientSecret { scheduleKeychainSave(naverClientSecret, account: "naver-client-secret") } }
+    }
+    @Published var routeEngine: RouteEngine = .kakao {
+        didSet { UserDefaults.standard.set(routeEngine.rawValue, forKey: "routeEngine") }
+    }
+    var naverCredentials: NaverMapsCredentials { .init(id: naverClientID, secret: naverClientSecret) }
+    var hasRouteProvider: Bool { !kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || naverCredentials.ready }
+    func reversePlaceAddress(latitude: Double, longitude: Double) async -> String? {
+        if routeEngine == .naver, let address = try? await NaverMapsService.reverseAddress(lat: latitude, lon: longitude, credentials: naverCredentials) { return address }
+        if !kakaoKey.isEmpty, let address = try? await KakaoPlaceSearch.reverseAddress(latitude: latitude, longitude: longitude, apiKey: kakaoKey) { return address }
+        if routeEngine != .naver { return try? await NaverMapsService.reverseAddress(lat: latitude, lon: longitude, credentials: naverCredentials) }
+        return nil
+    }
     /// 카카오내비 KNSDK 초기화용 네이티브 앱 키 (REST 키와 다름, 같은 카카오 앱에서 발급)
     @Published var kakaoNativeKey: String = "" {
         didSet {
@@ -365,7 +382,7 @@ final class AppModel: ObservableObject {
     /// 자동 전환 경로의 최종 목적지 ETA를 필요할 때만 조회한다.
     /// 경로 시작·복원·routeIndex 변경 직후 1회, 그 뒤 5분(300초)마다 1회. autoSwitch가 꺼져 있으면 호출하지 않는다.
     private func refreshFinalDestinationETAIfNeeded() {
-        guard hasActiveRoute, routeAutoSwitch, !kakaoKey.isEmpty else {
+        guard hasActiveRoute, routeAutoSwitch, hasRouteProvider else {
             finalETATask?.cancel()
             finalETATask = nil
             finalETAKey = ""
@@ -375,7 +392,7 @@ final class AppModel: ObservableObject {
         }
         let priority = routePriority
         // 경로 조건이 바뀌면 같은 경로라도 ETA를 다시 받도록 key에 포함한다(0.7.190).
-        let key = "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(priority)"
+        let key = "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(priority)#\(routeEngine.rawValue)"
         let now = Date()
         if finalETAKey == key, now.timeIntervalSince(finalETALastAttemptAt) < Self.finalETARefreshSeconds {
             return
@@ -394,13 +411,15 @@ final class AppModel: ObservableObject {
         let originPlace = DestinationPlace(name: "현재 위치", roadAddress: "", lotAddress: "",
                                            latitude: origin.lat, longitude: origin.lon)
         let apiKey = kakaoKey
+        let preferred = routeEngine
+        let naver = naverCredentials
         let keyAtStart = key
         let priorityLabel = Self.finalETAPriorityLabel(priority)
         finalETATask?.cancel()
         finalETATask = Task { [weak self] in
             let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
                 origin: originPlace, waypoints: remainingWaypoints,
-                destination: final, apiKey: apiKey, priority: priority)
+                destination: final, apiKey: apiKey, priority: priority, preferred: preferred, naver: naver)
             guard !Task.isCancelled, let self else { return }
             guard self.hasActiveRoute, self.routeAutoSwitch, self.finalETAKey == keyAtStart else { return }
             switch outcome {
@@ -413,9 +432,9 @@ final class AppModel: ObservableObject {
                                               distanceMeters: route.distanceMeters,
                                               etaDate: fetchedAt.addingTimeInterval(route.durationSeconds))
                 self.finalDestinationETA = eta
-                self.appendLog("진단: 최종 목적지 ETA · 카카오 길찾기(\(priorityLabel)) · \(Self.kmText(route.distanceMeters)) · \(Int((route.durationSeconds / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
+                self.appendLog("진단: 최종 목적지 ETA · \(route.provider.label) 길찾기(\(priorityLabel)) · \(Self.kmText(route.distanceMeters)) · \(Int((route.durationSeconds / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
             case .failed(let reason):
-                self.appendLog("진단: 최종 목적지 ETA 조회 실패 · 카카오 길찾기(\(priorityLabel)) · \(reason) · 5분 뒤 다시 시도")
+                self.appendLog("진단: 최종 목적지 ETA 조회 실패 · 경로 검색(\(priorityLabel)) · \(reason) · 5분 뒤 다시 시도")
             }
         }
     }
@@ -853,6 +872,9 @@ final class AppModel: ObservableObject {
         if let data = KeychainStore.load(account: "kakao-native-key") {
             kakaoNativeKey = String(data: data, encoding: .utf8) ?? ""
         }
+        naverClientID = KeychainStore.load(account: "naver-client-id").flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        naverClientSecret = KeychainStore.load(account: "naver-client-secret").flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        routeEngine = RouteEngine(rawValue: UserDefaults.standard.string(forKey: "routeEngine") ?? "") ?? .kakao
         legs = recorder.legs
         recorder.vehicleName = vehicleName
 
@@ -1337,12 +1359,11 @@ final class AppModel: ObservableObject {
     func geocodeAddress(_ address: String) async -> DestinationPlace? {
         let query = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
-        do {
-            return try await KakaoPlaceSearch.geocode(address: query, apiKey: kakaoKey)
-        } catch {
-            destinationStatus = error.localizedDescription
-            return nil
-        }
+        if routeEngine == .naver, let place = try? await NaverMapsService.geocode(query, credentials: naverCredentials) { return place }
+        if let place = try? await KakaoPlaceSearch.geocode(address: query, apiKey: kakaoKey) { return place }
+        if routeEngine != .naver, let place = try? await NaverMapsService.geocode(query, credentials: naverCredentials) { return place }
+        destinationStatus = "주소 검색 실패 · API 키 및 주소 확인"
+        return nil
     }
 
     var homePlace: DestinationPlace? {

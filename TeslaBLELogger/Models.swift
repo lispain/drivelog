@@ -73,5 +73,6 @@ struct TripLeg: Identifiable, Codable {
     var rapidDecelCount: Int
     var speedingCount: Int
     var fsdStats: FSDTripStats? = nil
+    var fsdAnalysis: FSDTripAnalysis? = nil
 }
 

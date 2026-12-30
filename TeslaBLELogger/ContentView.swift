@@ -306,6 +306,19 @@ struct SettingsView: View {
                     Text("위와 같은 앱의 네이티브 앱 키를 넣으세요. 발급: 내 애플리케이션 → 앱 설정 → 플랫폼 → iOS 플랫폼 등록에 번들 ID com.lispain.teslablelogger 입력 → 앱 키에서 네이티브 앱 키 복사. 등록해야 단속카메라·구간단속 안내가 켜져요.")
                         .font(.system(size: 12))
                         .foregroundStyle(DriveTheme.textSecondary)
+                    DriveHairline()
+                    Picker("경로 탐색 엔진", selection: $model.routeEngine) {
+                        Text("카카오").tag(RouteEngine.kakao)
+                        Text("네이버").tag(RouteEngine.naver)
+                    }.pickerStyle(.segmented)
+                    SecureField("네이버 Client ID", text: $model.naverClientID)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().driveField()
+                    SecureField("네이버 Client Secret", text: $model.naverClientSecret)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().driveField()
+                    Text("네이버 경로·ETA · 실패 시 카카오 전환. 단속·실시간 안내는 기존 카카오 SDK 유지. 키는 Keychain에 저장됩니다.")
+                        .font(.system(size: 12)).foregroundStyle(DriveTheme.textSecondary)
+                    Link("네이버 클라우드 Maps 인증 정보", destination: URL(string: "https://console.ncloud.com/")!)
+                        .font(.system(size: 12, weight: .semibold))
                     Group {
                     DriveHairline()
                     DriveInfoRow(title: "공공데이터포털 인증키",
@@ -816,6 +829,32 @@ struct SettingsView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(DriveTheme.textSecondary)
                     }
+                    DriveHairline()
+                }
+                if bleExtendedProbe {
+                    let canMark = model.lastSample.map { $0.driveStateFresh && $0.gear == .park && ($0.speedKmh ?? 999) <= 1 && abs(Date().timeIntervalSince($0.date)) < 3 } ?? false
+                    Menu("주행 프로필 관측 라벨") {
+                        ForEach(["신속", "스탠다드", "컴포트", "나무늘보"], id: \.self) { profile in
+                            Button(profile) {
+                                guard let sample = model.lastSample, sample.driveStateFresh, sample.gear == .park,
+                                      (sample.speedKmh ?? 999) <= 1, abs(Date().timeIntervalSince(sample.date)) < 3 else { return }
+                                model.service.markProfileObservation(profile)
+                            }
+                        }
+                    }.disabled(!canMark)
+                    Text("P단에서 변경 후 응답을 기다리고 각 프로필을 2회 이상 기록하면 후보 필드만 비교합니다.")
+                        .font(.caption).foregroundStyle(DriveTheme.textSecondary)
+                    DriveHairline()
+                }
+                DisclosureGroup("FSD 주행 분석") {
+                    FSDTripAnalysisView(legs: model.legs)
+                }
+                DriveHairline()
+                if let sample = model.lastSample, let source = sample.locationSource,
+                   let accuracy = sample.locationAccuracyM, let date = sample.locationDate {
+                    Text("GPS · " + source + " · ±" + String(format: "%.1f m", accuracy) + " · " +
+                         String(format: "%.1f초 전", max(0, Date().timeIntervalSince(date))))
+                        .font(.caption).foregroundStyle(DriveTheme.textSecondary)
                     DriveHairline()
                 }
                 DriveTextButton(title: "진단 로그 공유",

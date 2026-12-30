@@ -14,15 +14,51 @@ struct BLEFieldProbe {
     }
     private var last: [String: Snapshot] = [:]
     private var failureLoggedAt: [String: Date] = [:]
+    private var latest: [String: (date: Date, fingerprints: [String: Data])] = [:]
+    private var profileMarks: [String: [[String: Data]]] = [:]
+
+    /// 두 번 이상 반복된 각 라벨의 안정 필드만 비교한다. 라벨은 사용자 입력이며 판정값이 아니다.
+    mutating func markProfile(_ label: String, now: Date = Date()) -> String {
+        var fields: [String: Data] = [:]
+        for (category, snapshot) in latest where now.timeIntervalSince(snapshot.date) >= 0 && now.timeIntervalSince(snapshot.date) <= 8 {
+            guard ["DriveState", "GuiSettings", "VehicleConfig"].contains(category) else { continue }
+            for (key, digest) in snapshot.fingerprints {
+                if key.hasPrefix("drive."), let n = Int(key.dropFirst(6)), (16...25).contains(n) { continue }
+                guard key.hasPrefix("drive.") || key.hasPrefix("extra") else { continue }
+                fields[category + "/" + key] = digest
+            }
+        }
+        guard !fields.isEmpty else { return Self.prefix + "프로필 라벨 저장 실패: 최신 후보 필드 없음" }
+        profileMarks[label, default: []].append(fields)
+        if profileMarks[label, default: []].count > 6 { profileMarks[label]?.removeFirst() }
+        let repeated = profileMarks.filter { $0.value.count >= 2 }
+        var candidates = Set<String>()
+        if repeated.count >= 2 {
+            let snapshots = repeated.values.flatMap { $0 }
+            if let first = snapshots.first {
+                for key in first.keys {
+                    let values = repeated.values.compactMap { group -> Data? in
+                        guard let value = group.first?[key], group.allSatisfy({ $0[key] == value }) else { return nil }
+                        return value
+                    }
+                    if values.count == repeated.count, Set(values).count >= 2 { candidates.insert(key) }
+                }
+            }
+        }
+        return Self.prefix + "프로필 관측 " + label + " · " + String(profileMarks[label]?.count ?? 0) + "회 · 반복 비교 " + String(repeated.count) + "종 · 후보 " + (candidates.isEmpty ? "없음/미확인" : candidates.sorted().prefix(24).joined(separator: ","))
+    }
 
     mutating func reset() {
         last.removeAll()
         failureLoggedAt.removeAll()
+        latest.removeAll()
+        profileMarks.removeAll()
     }
 
     /// 공백도 남겨 "값 변화 없음"과 "응답을 받지 못함"을 구별한다.
     mutating func failed(category: String, now: Date = Date()) -> String? {
         last.removeValue(forKey: category)
+        latest.removeValue(forKey: category)
         guard failureLoggedAt[category].map({ now.timeIntervalSince($0) >= 10 }) ?? true else { return nil }
         failureLoggedAt[category] = now
         return "\(Self.prefix)\(category) 응답 없음/실패 (미정의 필드 비교 불가)"
@@ -54,6 +90,7 @@ struct BLEFieldProbe {
             }
         }
         let fingerprints = grouped.mapValues { Data(SHA256.hash(data: $0)) }
+        latest[category] = (now, fingerprints)
         let cameraState: String
         if let camera {
             let kind = camera.isSection ? "구간진행" : (camera.isBackward ? "후면" : "접근")

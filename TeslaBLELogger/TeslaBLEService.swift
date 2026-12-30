@@ -611,6 +611,9 @@ final class TeslaBLEService {
     }
 
     private var fieldProbe = BLEFieldProbe()
+    func markProfileObservation(_ label: String) {
+        log(fieldProbe.markProfile(label))
+    }
     private var isDrivingPoll = false
     private var cachedChargeState = CarServer_ChargeState()
     private var hasCachedChargeState = false
@@ -781,6 +784,7 @@ final class TeslaBLEService {
             if Task.isCancelled { throw CancellationError() }
             if Self.isSessionLossError(error) { throw error }
             extraProbeFailures += 1
+            _ = fieldProbe.failed(category: category)
             log("진단: BLE 추가 탐색 " + category + " 응답 미확인 · 실패 " + String(extraProbeFailures) + "/3")
         }
     }

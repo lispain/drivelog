@@ -72,6 +72,26 @@ struct FSDBLESmoke {
         precondition(abs(result.assistedKm - 0.0804672) < 0.001)
         let decoded = try JSONDecoder().decode(FSDTripStats.self, from: JSONEncoder().encode(result))
         precondition(decoded == result)
-        print("FSD parser, freshness, counter gaps and Codable OK")
+        func analysisSample(_ offset: Double, _ state: FSDBLEState?, fresh: Bool = true) -> VehicleSample {
+            VehicleSample(date: t.addingTimeInterval(offset), gear: .drive, speedKmh: 36, odometerKm: nil,
+                          batteryPercent: nil, rangeKm: nil, powerKw: 10, routeDestination: nil,
+                          routeMinutesToArrival: nil, routeKmToArrival: nil, routeEnergyAtArrival: nil,
+                          latitude: nil, longitude: nil, driveStateFresh: fresh, fsd: state)
+        }
+        var analysis = FSDAnalysisAccumulator()
+        analysis.observe(analysisSample(0, on))
+        analysis.observe(analysisSample(1, on))
+        analysis.observe(analysisSample(2, off))
+        analysis.observe(analysisSample(3, off))
+        analysis.observe(analysisSample(4, on, fresh: false))
+        analysis.observe(analysisSample(20, on))
+        analysis.observe(analysisSample(21, on))
+        let detail = analysis.result!
+        precondition(abs(detail.assisted.km - 0.02) < 0.000001)
+        precondition(abs(detail.inactive.km - 0.01) < 0.000001)
+        precondition(abs(detail.longestKm - 0.01) < 0.000001)
+        precondition(detail.transitions.count == 1)
+        _ = try JSONDecoder().decode(FSDTripAnalysis.self, from: JSONEncoder().encode(detail))
+        print("FSD parser, freshness, counter gaps, mode analysis and Codable OK")
     }
 }

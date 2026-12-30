@@ -1446,7 +1446,7 @@ struct DestinationView: View {
 
     /// 접힌 경로 옵션 한 줄 요약. 사용자가 정한 문구 그대로.
     private var routeOptionsSummary: String {
-        let onOff = autoRouteWaypoints ? "카카오 추천경로 ON" : "카카오 추천경로 OFF"
+        let onOff = autoRouteWaypoints ? "추천경로 ON" : "추천경로 OFF"
         guard autoSwitch else { return "\(onOff) · 자동 전환 OFF" }
         return "\(onOff) · 전환 \(Int(clampedAutoSwitchKm))km / 고속 \(Int(clampedHighwayAutoSwitchKm))km"
     }
@@ -1480,7 +1480,7 @@ struct DestinationView: View {
 
             if routeOptionsExpanded {
                 DriveHairline()
-                DriveToggleRow(title: "카카오 추천경로로 경유지 자동 등록",
+                DriveToggleRow(title: "추천경로로 경유지 자동 등록",
                                subtitle: "테슬라가 알아서 잡은 길 말고, 카카오내비가 추천한 길로 가게 만드는 기능입니다.",
                                isOn: $autoRouteWaypoints)
                 Text("경유지를 넣었을 때 도착 시간이 원래 추천경로보다 3분 또는 5% 이상 늦어지면, 그 지점은 버리고 다른 위치로 다시 시도합니다. 추천경로가 좋은지 판단하는 게 아닙니다. 경유지가 반대편 차선이나 옆길에 잘못 찍혀 차가 돌아가는 걸 막기 위한 확인입니다.")
@@ -1553,13 +1553,13 @@ struct DestinationView: View {
                             autoSwitchKm: autoSwitchKm)
             return
         }
-        guard !model.kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard model.hasRouteProvider else {
             guard vehicleConnected else { showRouteToast(Self.vehicleNotConnectedMessage); return }
             model.sendRoute(waypoints: manualWaypoints, final: finalStop,
                             purpose: routePurpose, autoSwitch: autoSwitch,
                             autoSwitchKm: autoSwitchKm)
             model.appendLog("진단: 추천경로 건너뜀 · REST API 키 없음 · 자동 경유지 없이 전송")
-            showRouteToast("카카오 키가 없어 자동 경유지 없이 보냈어요")
+            showRouteToast("경로 API 키가 없어 자동 경유지 없이 보냈어요")
             return
         }
         guard let origin = model.lastPhoneLocation else {
@@ -1585,6 +1585,8 @@ struct DestinationView: View {
         planningAutoRoute = true
         // 카카오 길찾기 응답 파싱·거리 계산은 메인 스레드를 막지 않도록 백그라운드에서 돌린다.
         let routeApiKey = model.kakaoKey
+        let routeEngine = model.routeEngine
+        let naverCredentials = model.naverCredentials
         let generalSwitchKm = clampedAutoSwitchKm
         let highwaySwitchKm = clampedHighwayAutoSwitchKm
         Task { @MainActor in
@@ -1593,7 +1595,7 @@ struct DestinationView: View {
                     originLat: origin.coordinate.latitude, originLon: origin.coordinate.longitude,
                     manualWaypoints: manualWaypoints, final: finalStop, apiKey: routeApiKey,
                     autoSwitchKm: generalSwitchKm,
-                    highwayAutoSwitchKm: highwaySwitchKm)
+                    highwayAutoSwitchKm: highwaySwitchKm, preferred: routeEngine, naver: naverCredentials)
             }.value
             planningAutoRoute = false
             model.appendLog("진단: 추천경로 \(result.diagnostic)")
@@ -2039,10 +2041,10 @@ struct PlaceFieldsView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || model.kakaoKey.isEmpty || converting)
-            .opacity(address.trimmingCharacters(in: .whitespaces).isEmpty || model.kakaoKey.isEmpty || converting ? 0.5 : 1)
-            if model.kakaoKey.isEmpty {
-                Text("카카오 키를 넣으면 주소만으로 좌표를 찾을 수 있어요")
+            .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || !model.hasRouteProvider || converting)
+            .opacity(address.trimmingCharacters(in: .whitespaces).isEmpty || !model.hasRouteProvider || converting ? 0.5 : 1)
+            if !model.hasRouteProvider {
+                Text("경로 API 키를 넣으면 주소만으로 좌표를 찾을 수 있어요")
                     .font(.system(size: 12))
                     .foregroundStyle(DriveTheme.textTertiary)
             } else if !message.isEmpty {
@@ -2393,7 +2395,7 @@ struct CommuteRouteSheet: View {
         } else {
             originKey = "none"
         }
-        return "\(direction.rawValue)|\(finalKey)|\(stopKeys)|\(originKey)|\(model.kakaoKey.isEmpty ? "nokey" : "key")"
+        return "\(direction.rawValue)|\(finalKey)|\(stopKeys)|\(originKey)|\(model.hasRouteProvider ? "key" : "nokey")|\(model.routeEngine.rawValue)"
     }
 
     private func loadRoutePreview() async {
@@ -2405,11 +2407,11 @@ struct CommuteRouteSheet: View {
             previewLoading = false
             return
         }
-        guard !model.kakaoKey.isEmpty else {
+        guard model.hasRouteProvider else {
             previewPolyline = []
             previewWaypointPoints = []
             previewSummary = nil
-            previewMessage = "카카오 REST API 키를 넣으면 여기서 경로를 확인할 수 있어요"
+            previewMessage = "경로 API 키를 넣으면 여기서 경로를 확인할 수 있어요"
             previewLoading = false
             return
         }
@@ -2426,7 +2428,7 @@ struct CommuteRouteSheet: View {
         let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
             origin: origin.place,
             waypoints: origin.remaining.map(\.place),
-            destination: final, apiKey: model.kakaoKey)
+            destination: final, apiKey: model.kakaoKey, preferred: model.routeEngine, naver: model.naverCredentials)
         guard !Task.isCancelled else { return }
         previewLoading = false
         switch outcome {
@@ -2437,7 +2439,7 @@ struct CommuteRouteSheet: View {
             }
             let km = route.distanceMeters / 1000
             let minutes = Int((route.durationSeconds / 60).rounded())
-            previewSummary = String(format: "%.1f km · %d분", km, minutes)
+            previewSummary = route.provider.label + " · " + String(format: "%.1f km · %d분", km, minutes)
         case .failed(let reason):
             previewPolyline = []
             previewWaypointPoints = []
@@ -2606,6 +2608,13 @@ struct CommuteRouteSheet: View {
 /// 검증까지 실패하면 nil로 버리지 않고 자동 경유지 없는 후보로 지도 확인 팝업을 띄운다.
 /// 길찾기 자체가 실패하면 이유를 담은 .failed를 돌려주고, 호출 쪽은 차로 자동 전송하지 않는다.
 enum KakaoRecommendedRoutePlanner {
+    @TaskLocal private static var naverContext: NaverMapsCredentials? = nil
+    private static func engines(preferred: RouteEngine, apiKey: String, naver: NaverMapsCredentials?) -> [RouteEngine] {
+        [preferred, preferred == .naver ? .kakao : .naver].filter {
+            $0 == .naver ? naver?.ready == true : !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     /// 팝업에서 비교·선택할 경로 후보 1개.
     struct RouteOption: Identifiable {
         /// "RECOMMEND" / "TIME" / "FREE"
@@ -2867,12 +2876,35 @@ enum KakaoRecommendedRoutePlanner {
     /// 길찾기 실패·부적합하면 이유를 담은 .failed를 돌려주고, 호출 쪽은 차로 자동 전송하지 않고
     /// 이유만 알려 준다. 자동 경유지 추출·검증만 실패하면 경유지 없는 후보로 지도 확인 팝업을 띄운다.
     static func plan(originLat: Double, originLon: Double,
+                     manualWaypoints: [StopDraft], final: StopDraft, apiKey: String,
+                     autoSwitchKm: Double = 2, highwayAutoSwitchKm: Double = 5,
+                     preferred: RouteEngine = .kakao, naver: NaverMapsCredentials? = nil) async -> PlanResult {
+        var failure: PlanResult = .failed(reason: "경로 API 키 없음", detail: "경로 API 키 없음")
+        for engine in engines(preferred: preferred, apiKey: apiKey, naver: naver) {
+            guard !Task.isCancelled else { break }
+            let result = await $naverContext.withValue(engine == .naver ? naver : nil) {
+                await planOnProvider(originLat: originLat, originLon: originLon, manualWaypoints: manualWaypoints,
+                                     final: final, apiKey: apiKey, autoSwitchKm: autoSwitchKm,
+                                     highwayAutoSwitchKm: highwayAutoSwitchKm)
+            }
+            if case .planned(var plan) = result {
+                plan.diagnostic = engine.label + " · " + plan.diagnostic
+                plan.note = engine.label + " · " + plan.note
+                for i in plan.options.indices { plan.options[i].label += " · " + engine.label }
+                return .planned(plan)
+            }
+            failure = result
+        }
+        return failure
+    }
+
+    private static func planOnProvider(originLat: Double, originLon: Double,
                      manualWaypoints: [StopDraft], final: StopDraft,
                      apiKey: String,
                      autoSwitchKm: Double = 2.0,
                      highwayAutoSwitchKm: Double = 5.0) async -> PlanResult {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
+        guard !key.isEmpty || naverContext?.ready == true else {
             return .failed(reason: "REST API 키 없음", detail: "REST API 키 없음")
         }
         let manualPlaces = manualWaypoints.map(\.place)
@@ -2950,7 +2982,7 @@ enum KakaoRecommendedRoutePlanner {
                 + (grouped.notice.map { " · \($0)" } ?? "")
             return .planned(Plan(options: shortOptions,
                                  defaultOptionID: defaultID,
-                                 note: "카카오 경로 후보 \(shortOptions.count)개 · 10km 미만 자동 경유지 없음",
+                                 note: "경로 후보 \(shortOptions.count)개 · 10km 미만 자동 경유지 없음",
                                  diagnostic: diagnostic,
                                  identicalNotice: grouped.notice))
         }
@@ -3034,8 +3066,8 @@ enum KakaoRecommendedRoutePlanner {
         }.id
         let maxAuto = options.map { $0.autoWaypoints.count }.max() ?? 0
         let planNote = maxAuto > 0
-            ? "카카오 경로 후보 \(options.count)개 · 자동 경유지 \(maxAuto)곳 자동 등록"
-            : "카카오 경로 후보 \(options.count)개 · 자동 경유지 없음"
+            ? "경로 후보 \(options.count)개 · 자동 경유지 \(maxAuto)곳 자동 등록"
+            : "경로 후보 \(options.count)개 · 자동 경유지 없음"
         let diagnostic = "후보 \(options.count)개 · " + notes.joined(separator: " · ")
             + (grouped.notice.map { " · \($0)" } ?? "")
         return .planned(Plan(options: options,
@@ -3922,6 +3954,7 @@ enum KakaoRecommendedRoutePlanner {
         var polyline: [CLLocationCoordinate2D]
         var distanceMeters: Double
         var durationSeconds: Double
+        var provider: RouteEngine = .kakao
     }
 
     /// 경로 확인 미리보기 결과. 실패 사유를 짧게 돌려주어 안내 문구에 쓴다.
@@ -3936,9 +3969,24 @@ enum KakaoRecommendedRoutePlanner {
     /// 그 밖에는 추천(큰길 우선)으로 요청한다.
     static func previewRoute(origin: DestinationPlace, waypoints: [DestinationPlace],
                              destination: DestinationPlace, apiKey: String,
-                             priority: String = "RECOMMEND") async -> PreviewOutcome {
+                             priority: String = "RECOMMEND", preferred: RouteEngine = .kakao,
+                             naver: NaverMapsCredentials? = nil) async -> PreviewOutcome {
+        var failure: PreviewOutcome = .failed(reason: "경로 API 키 없음")
+        for engine in engines(preferred: preferred, apiKey: apiKey, naver: naver) {
+            guard !Task.isCancelled else { break }
+            let result = await $naverContext.withValue(engine == .naver ? naver : nil) {
+                await previewOnProvider(origin: origin, waypoints: waypoints, destination: destination, apiKey: apiKey, priority: priority)
+            }
+            if case .success(var route) = result { route.provider = engine; return .success(route) }
+            failure = result
+        }
+        return failure
+    }
+
+    private static func previewOnProvider(origin: DestinationPlace, waypoints: [DestinationPlace],
+                             destination: DestinationPlace, apiKey: String, priority: String) async -> PreviewOutcome {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return .failed(reason: "카카오 REST API 키 없음") }
+        guard !key.isEmpty || naverContext?.ready == true else { return .failed(reason: "경로 API 키 없음") }
         let fetchPriority: String
         let avoid: String?
         if priority == "FREE" {
@@ -4030,6 +4078,43 @@ enum KakaoRecommendedRoutePlanner {
                               waypoints: [DestinationPlace], final: DestinationPlace,
                               apiKey: String, priority: String = "RECOMMEND",
                               avoid: String? = nil) async -> FetchOutcome {
+        if let credentials = naverContext {
+            do {
+                let route = try await NaverMapsService.direction(originLat: originLat, originLon: originLon, waypoints: waypoints, final: final, credentials: credentials, priority: priority, avoid: avoid)
+                if avoid == "toll", route.summary.tollFare != 0 { return .fail("네이버 무료 경로 미확인") }
+                var points: [(lat: Double, lon: Double, alongM: Double)] = []
+                var running = 0.0
+                for pair in route.path {
+                    let lat = pair[1], lon = pair[0]
+                    if let last = points.last {
+                        running += CLLocation(latitude: last.lat, longitude: last.lon).distance(from: CLLocation(latitude: lat, longitude: lon))
+                    }
+                    points.append((lat, lon, running))
+                }
+                let roads: [(name: String, startM: Double, endM: Double)] = (route.section ?? []).compactMap { section in
+                    guard points.indices.contains(section.pointIndex), section.pointCount > 0,
+                          section.pointCount <= points.count - section.pointIndex else { return nil }
+                    return (section.name, points[section.pointIndex].alongM, points[section.pointIndex + section.pointCount - 1].alongM)
+                }
+                let guides = (route.guide ?? []).compactMap { points.indices.contains($0.pointIndex) ? points[$0.pointIndex].alongM : nil }
+                // Ordered nearest route positions; reject a waypoint that cannot be matched.
+                var boundaries: [Double] = []
+                var startIndex = 0
+                for stop in waypoints {
+                    guard let nearest = points.indices.dropFirst(startIndex).min(by: {
+                        pow(points[$0].lat - stop.latitude, 2) + pow(points[$0].lon - stop.longitude, 2) <
+                        pow(points[$1].lat - stop.latitude, 2) + pow(points[$1].lon - stop.longitude, 2)
+                    }), CLLocation(latitude: points[nearest].lat, longitude: points[nearest].lon)
+                        .distance(from: CLLocation(latitude: stop.latitude, longitude: stop.longitude)) < 250
+                    else { return .fail("네이버 경유지 경로 대조 실패") }
+                    boundaries.append(points[nearest].alongM)
+                    startIndex = nearest
+                }
+                return .ok(RouteData(distanceM: route.summary.distance, durationSec: route.summary.duration / 1000,
+                                     points: points, roads: roads, guideAlongM: guides, sectionBoundsM: boundaries,
+                                     tollFare: route.summary.tollFare))
+            } catch { return .fail((error as? NaverMapsService.Failure)?.message ?? "네이버 경로 요청 실패") }
+        }
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             return FetchOutcome.fail("REST API 키 없음")

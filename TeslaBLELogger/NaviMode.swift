@@ -379,12 +379,7 @@ struct NaviModeView: View {
         Task {
             var place = DestinationPlace(name: "지도에서 고른 위치", roadAddress: "", lotAddress: "",
                                          latitude: latitude, longitude: longitude)
-            let key = model.kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !key.isEmpty,
-               let address = try? await KakaoPlaceSearch.reverseAddress(latitude: latitude,
-                                                                        longitude: longitude,
-                                                                        apiKey: key),
-               !address.isEmpty {
+            if let address = await model.reversePlaceAddress(latitude: latitude, longitude: longitude), !address.isEmpty {
                 place.name = address
                 place.roadAddress = address
             }

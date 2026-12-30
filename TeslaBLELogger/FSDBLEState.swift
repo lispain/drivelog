@@ -178,3 +178,107 @@ struct FSDTripAccumulator {
         }
     }
 }
+
+
+/// 별도 분석 데이터. 업무용 차계부 거리·전비 계산에는 사용하지 않는다.
+struct FSDTripAnalysis: Codable {
+    struct Bucket: Codable {
+        var km = 0.0
+        var seconds = 0.0
+        var energyWh = 0.0
+        var energyKm = 0.0
+        var efficiency: Double? { energyKm >= 0.1 ? energyWh / energyKm : nil }
+    }
+    struct Point: Codable {
+        let lat: Double
+        let lon: Double
+        let date: Date
+        let mode: String
+        let connected: Bool
+    }
+    struct Transition: Codable {
+        let date: Date
+        let active: Bool
+    }
+    var assisted = Bucket()
+    var inactive = Bucket()
+    var longestKm = 0.0
+    var transitions: [Transition] = []
+    var points: [Point] = []
+    var traceTruncated = false
+}
+
+struct FSDAnalysisAccumulator {
+    private var previous: VehicleSample?
+    private var continuousKm = 0.0
+    private(set) var data = FSDTripAnalysis()
+    var result: FSDTripAnalysis? {
+        data.assisted.seconds + data.inactive.seconds > 0 || !data.points.isEmpty ? data : nil
+    }
+    mutating func breakContinuity() { previous = nil; continuousKm = 0 }
+    private func mode(_ sample: VehicleSample) -> Bool? {
+        sample.driveStateFresh && sample.gear == .drive ? sample.fsd?.active : nil
+    }
+    mutating func observe(_ sample: VehicleSample) {
+        let state = mode(sample)
+        if let before = previous {
+            let dt = sample.date.timeIntervalSince(before.date)
+            if dt > 0, dt <= 3, let a = mode(before), let b = state {
+                if a != b {
+                    if data.transitions.count < 1000 { data.transitions.append(.init(date: sample.date, active: b)) }
+                    continuousKm = 0
+                } else if let v1 = before.speedKmh, let v2 = sample.speedKmh,
+                          v1.isFinite, v2.isFinite, (0...300).contains(v1), (0...300).contains(v2) {
+                    let km = (v1 + v2) * 0.5 * dt / 3600
+                    var bucket = b ? data.assisted : data.inactive
+                    bucket.km += km
+                    bucket.seconds += dt
+                    if let p1 = before.powerKw, let p2 = sample.powerKw,
+                       abs(Double(p1)) <= 1000, abs(Double(p2)) <= 1000 {
+                        bucket.energyWh += (Double(p1) + Double(p2)) * 0.5 * dt / 3.6
+                        bucket.energyKm += km
+                    }
+                    if b {
+                        data.assisted = bucket
+                        continuousKm += km
+                        data.longestKm = max(data.longestKm, continuousKm)
+                    } else { data.inactive = bucket; continuousKm = 0 }
+                } else { continuousKm = 0 }
+            } else { continuousKm = 0 }
+        }
+        if let lat = sample.latitude, let lon = sample.longitude, let fixDate = sample.locationDate,
+           let accuracy = sample.locationAccuracyM, accuracy >= 0, accuracy <= 30,
+           abs(sample.date.timeIntervalSince(fixDate)) <= 2 {
+            let confirmed = state.flatMap { value in
+                previous.flatMap { old in
+                    mode(old) == value && sample.date.timeIntervalSince(old.date) > 0 &&
+                    sample.date.timeIntervalSince(old.date) <= 3 ? value : nil
+                }
+            }
+            appendPoint(lat: lat, lon: lon, date: fixDate, mode: confirmed.map { $0 ? "assisted" : "inactive" } ?? "unknown")
+        }
+        previous = sample
+    }
+    mutating func phoneFix(lat: Double, lon: Double, date: Date, accuracy: Double) {
+        guard accuracy >= 0, accuracy <= 30,
+              previous.map({ date.timeIntervalSince($0.date) > 3 }) ?? true else { return }
+        breakContinuity()
+        appendPoint(lat: lat, lon: lon, date: date, mode: "unknown")
+    }
+    private mutating func appendPoint(lat: Double, lon: Double, date: Date, mode: String) {
+        guard lat.isFinite, lon.isFinite, abs(lat) <= 90, abs(lon) <= 180 else { return }
+        guard data.points.count < 3000 else { data.traceTruncated = true; return }
+        var connected = false
+        if let last = data.points.last {
+            let dt = date.timeIntervalSince(last.date)
+            guard dt >= 0.5 else { return }
+            let dy = (lat - last.lat) * 111_000
+            let dx = (lon - last.lon) * 111_000 * cos(lat * .pi / 180)
+            let meters = hypot(dx, dy)
+            if dt < 5, meters < 3, last.mode == mode { return }
+            // A change of mode must never color the preceding line as confirmed.
+            connected = dt <= 10 && meters <= dt * 85 + 30 && last.mode == mode
+        }
+        data.points.append(.init(lat: lat, lon: lon, date: date, mode: mode, connected: connected))
+    }
+}
