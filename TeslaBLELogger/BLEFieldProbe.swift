@@ -32,7 +32,7 @@ struct BLEFieldProbe {
                           camera: CameraAlert?, now: Date = Date()) -> String? {
         failureLoggedAt.removeValue(forKey: category)
         let fields = blocks.map { name, bytes in
-            "\(name){\(Self.describe(bytes))}"
+            "\(name){\(Self.describe(bytes, redactNumeric: name != "drive"))}"
         }.joined(separator: " ")
         let cameraState: String
         if let camera {
@@ -61,7 +61,7 @@ struct BLEFieldProbe {
 
     /// protobuf wire 형식의 필드 번호·숫자 값·바이트 길이/해시를 출력한다.
     /// 고정 길이 수치는 해석을 단정하지 않고 원시 비트 값으로 표시한다.
-    static func describe(_ data: Data) -> String {
+    static func describe(_ data: Data, redactNumeric: Bool = false) -> String {
         guard !data.isEmpty else { return "-" }
         let bytes = [UInt8](data)
         var cursor = 0
@@ -91,10 +91,10 @@ struct BLEFieldProbe {
             switch tag & 7 {
             case 0:
                 guard let value = readVarint() else { return fallback() }
-                fields.append("\(field):v=\(value)")
+                fields.append(redactNumeric ? "\(field):v" : "\(field):v=\(value)")
             case 1:
                 guard let value = readFixed(8) else { return fallback() }
-                fields.append("\(field):f64=0x\(value)")
+                fields.append(redactNumeric ? "\(field):f64" : "\(field):f64=0x\(value)")
             case 2:
                 guard let length = readVarint(), length <= UInt64(bytes.count - cursor) else { return fallback() }
                 let end = cursor + Int(length)
@@ -103,7 +103,7 @@ struct BLEFieldProbe {
                 fields.append("\(field):bytes=\(length)/\(digest(payload))")
             case 5:
                 guard let value = readFixed(4) else { return fallback() }
-                fields.append("\(field):f32=0x\(value)")
+                fields.append(redactNumeric ? "\(field):f32" : "\(field):f32=0x\(value)")
             default: return fallback()
             }
         }
@@ -114,3 +114,4 @@ struct BLEFieldProbe {
         SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }
+

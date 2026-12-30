@@ -1671,7 +1671,8 @@ struct DashboardView: View {
             // 0.7.141: 편집기 배경과 같은 공용 속도 블록(기어·속도·km/h)을 쓴다.
             DashboardSpeedCluster(highlightedGear: gearLabel(sample),
                                   speedText: showsSpeed ? "\(Int(speed))" : "-",
-                                  speedColor: over ? DriveTheme.red : Color.white)
+                                  speedColor: over ? DriveTheme.red : Color.white,
+                                  assistedDriving: model.isAssistedDriving)
             // 단속 카메라가 잡혀 있으면 카메라 제한속도 표지판과 남은 거리 배지를
             // 우측 하단에 띄운다. 카메라가 없으면 표지판을 비운다.
             if let camera = activeCamera {
@@ -2558,3 +2559,4 @@ struct DashboardView: View {
         return Self.arrivalTimeFormatter.string(from: date)
     }
 }
+

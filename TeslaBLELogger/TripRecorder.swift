@@ -28,6 +28,7 @@ final class TripRecorder {
     private var rapidAccel = 0
     private var rapidDecel = 0
     private var speeding = 0
+    private var fsdAccumulator = FSDTripAccumulator()
     private var lastAccelEventAt: Date?
     private var lastSpeedingEventAt: Date?
 
@@ -61,7 +62,11 @@ final class TripRecorder {
         if sample.gear == .park {
             stationaryAnchor = sample
             if isRecording {
-                if parkedSince == nil { parkedSince = sample.date }
+                if parkedSince == nil {
+                    parkedSince = sample.date
+                    fsdAccumulator.observe(sample.driveStateFresh ? sample.fsd : nil, at: sample.date)
+                    saveInProgressTrip(sample: sample, force: true)
+                }
                 if let parkedSince, sample.date.timeIntervalSince(parkedSince) >= 60 {
                     return finishTrip(endSample: sample, endDate: parkedSince)
                 }
@@ -236,6 +241,7 @@ final class TripRecorder {
         rapidAccel = 0
         rapidDecel = 0
         speeding = 0
+        fsdAccumulator = FSDTripAccumulator()
         lastAccelEventAt = nil
         lastSpeedingEventAt = nil
         lastLocation = location(from: sample)
@@ -249,6 +255,7 @@ final class TripRecorder {
     }
 
     private func accumulate(_ sample: VehicleSample) {
+        fsdAccumulator.observe(sample.driveStateFresh ? sample.fsd : nil, at: sample.date)
         if let location = location(from: sample) {
             if let lastLocation {
                 let delta = location.distance(from: lastLocation) / 1000.0
@@ -345,7 +352,8 @@ final class TripRecorder {
             energyKwh: energy,
             rapidAccelCount: rapidAccel,
             rapidDecelCount: rapidDecel,
-            speedingCount: speeding
+            speedingCount: speeding,
+            fsdStats: fsdAccumulator.result
         )
         legs.append(leg)
         saveLegs()
@@ -371,6 +379,7 @@ final class TripRecorder {
         var lastOdometerKm: Double?
         var lastBattery: Int?
         var gpsDistanceKm: Double
+        var fsdStats: FSDTripStats? = nil
     }
 
     private func saveInProgressTrip(sample: VehicleSample, force: Bool = false) {
@@ -384,7 +393,7 @@ final class TripRecorder {
             startBattery: start.batteryPercent, lastAt: sample.date,
             lastLatitude: sample.latitude, lastLongitude: sample.longitude,
             lastOdometerKm: sample.odometerKm, lastBattery: sample.batteryPercent,
-            gpsDistanceKm: gpsDistanceKm)
+            gpsDistanceKm: gpsDistanceKm, fsdStats: fsdAccumulator.result)
         if let data = try? JSONEncoder().encode(state) {
             let url = inProgressFileURL
             persistQueue.async {
@@ -413,7 +422,7 @@ final class TripRecorder {
             endLatitude: state.lastLatitude, endLongitude: state.lastLongitude,
             distanceKm: distanceKm, startBattery: state.startBattery,
             endBattery: state.lastBattery, energyKwh: nil,
-            rapidAccelCount: 0, rapidDecelCount: 0, speedingCount: 0))
+            rapidAccelCount: 0, rapidDecelCount: 0, speedingCount: 0, fsdStats: state.fsdStats))
         saveLegs()
     }
 
@@ -428,3 +437,4 @@ final class TripRecorder {
         try? data.write(to: legsFileURL, options: .atomic)
     }
 }
+

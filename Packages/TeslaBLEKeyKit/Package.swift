@@ -31,6 +31,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.28.2"),
     ],
     targets: [
+        .systemLibrary(name: "CZlib"),
         .target(
             name: "TeslaBLEKeyKitCore",
             dependencies: [
@@ -57,6 +58,7 @@ let package = Package(
                 "TeslaBLEKeyKitCore",
                 "TeslaBLEKeyKitCrypto",
                 "TeslaBLEKeyKitBLE",
+                "CZlib",
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
             ],
             resources: [
@@ -68,3 +70,4 @@ let package = Package(
         ),
     ]
 )
+

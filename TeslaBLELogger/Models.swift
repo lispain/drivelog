@@ -49,6 +49,8 @@ struct VehicleSample {
     /// 실내·실외 온도 (°C). climateState에서 저빈도로 읽는다.
     var insideTempC: Double? = nil
     var outsideTempC: Double? = nil
+    /// Never restored from cached samples; nil means not reported.
+    var fsd: FSDBLEState? = nil
 }
 
 struct TripLeg: Identifiable, Codable {
@@ -67,4 +69,6 @@ struct TripLeg: Identifiable, Codable {
     var rapidAccelCount: Int
     var rapidDecelCount: Int
     var speedingCount: Int
+    var fsdStats: FSDTripStats? = nil
 }
+

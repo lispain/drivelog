@@ -7,26 +7,28 @@ final class ResponseReceiver {
     let key: ReceiverKey
     let requestID: Data
     let sentAt: Date
+    let requiresAuthenticatedPayload: Bool
     var antiReplay = SlidingWindow()
 
     private let lock = NSLock()
-    private var continuation: AsyncStream<UniversalMessage_RoutableMessage>.Continuation?
-    private let stream: AsyncStream<UniversalMessage_RoutableMessage>
+    private var continuation: AsyncThrowingStream<UniversalMessage_RoutableMessage, Error>.Continuation?
+    private let stream: AsyncThrowingStream<UniversalMessage_RoutableMessage, Error>
     private weak var dispatcher: TeslaDispatcher?
 
-    init(key: ReceiverKey, requestID: Data, dispatcher: TeslaDispatcher) {
+    init(key: ReceiverKey, requestID: Data, dispatcher: TeslaDispatcher, requiresAuthenticatedPayload: Bool = false) {
+        self.requiresAuthenticatedPayload = requiresAuthenticatedPayload
         self.key = key
         self.requestID = requestID
         self.sentAt = Date()
         self.dispatcher = dispatcher
-        var localContinuation: AsyncStream<UniversalMessage_RoutableMessage>.Continuation?
-        self.stream = AsyncStream { continuation in
+        var localContinuation: AsyncThrowingStream<UniversalMessage_RoutableMessage, Error>.Continuation?
+        self.stream = AsyncThrowingStream { continuation in
             localContinuation = continuation
         }
         self.continuation = localContinuation
     }
 
-    func messages() -> AsyncStream<UniversalMessage_RoutableMessage> {
+    func messages() -> AsyncThrowingStream<UniversalMessage_RoutableMessage, Error> {
         stream
     }
 
@@ -34,6 +36,10 @@ final class ResponseReceiver {
         lock.withLock {
             continuation?.yield(message)
         }
+    }
+
+    func fail(_ error: Error) {
+        lock.withLock { continuation?.finish(throwing: error); continuation = nil }
     }
 
     func close() {
@@ -55,14 +61,15 @@ struct ReceiverKey: Hashable, Sendable {
     var domain: TeslaDomain
 }
 
-extension AsyncStream {
+extension AsyncThrowingStream {
     func firstValue(timeout: TimeInterval) async throws -> Element {
         try await withTimeout(seconds: timeout) {
             var iterator = self.makeAsyncIterator()
-            guard let value = await iterator.next() else {
+            guard let value = try await iterator.next() else {
                 throw TeslaError.notConnected
             }
             return value
         }
     }
 }
+

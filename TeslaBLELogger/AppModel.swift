@@ -25,6 +25,14 @@ final class AppModel: ObservableObject {
     /// 진행 중인 구간의 실시간 평균 전비(Wh/km). 거리가 짧거나 power가 없으면 nil.
     @Published var activeTripAverageWhPerKm: Double?
     @Published var lastSample: VehicleSample?
+    @Published private(set) var isAssistedDriving = false
+
+    private func refreshAssistedDriving(now: Date = Date()) {
+        let active = isLogging && lastSample.map { sample in
+            sample.driveStateFresh && (sample.fsd?.isActive(gear: sample.gear, sampleDate: sample.date, now: now) ?? false)
+        } == true
+        if isAssistedDriving != active { isAssistedDriving = active }
+    }
     /// BLE 샘플이 최근(12초 이내)에 들어왔는지. 상단 '연결됨' 배지와 PiP 주행 판단에 쓴다.
     /// 샘플 수신 때와 1초 타이머에서 갱신한다.
     @Published private(set) var isBLESampleFresh = false
@@ -632,6 +640,7 @@ final class AppModel: ObservableObject {
     /// 1초 타이머와 샘플 수신 때마다 불리므로, 공백 중 폰 GPS 속도가 바뀌면
     /// 다음 틱에 바로 하차/주행 연속 상태가 전환된다(0.7.125).
     private func refreshSampleFreshness(now: Date = Date()) {
+        refreshAssistedDriving(now: now)
         let fresh = lastSampleAt.map { now.timeIntervalSince($0) < Self.sampleFreshSeconds } ?? false
         let continuity = isDrivingContinuityNow(fresh: fresh, now: now)
         setBLESampleFresh(fresh, continuity: continuity)
@@ -935,6 +944,7 @@ final class AppModel: ObservableObject {
             }
             let wasDrivingGear = self.lastSample?.gear.isDriving ?? false
             self.lastSample = sample
+            self.refreshAssistedDriving()
             // 새 BLE 샘플이 왔으니 복원 상태는 비우고 마지막 정상 상태를 갱신한다(0.7.182).
             if self.restoredDisplaySnapshot != nil { self.restoredDisplaySnapshot = nil }
             self.saveDisplaySnapshot(from: sample)
@@ -1172,6 +1182,7 @@ final class AppModel: ObservableObject {
         LiveActivityManager.shared.end(reason: "기록 중지")
         #endif
         if isLogging { isLogging = false }
+        refreshAssistedDriving()
         setBLESampleFresh(false, continuity: false)
         refreshVehicleInfoVisibility(continuity: false)
         if hasActiveRoute || (!routeStops.isEmpty && !routeCurrentSent) { startLiveTicker() }
@@ -2521,3 +2532,4 @@ final class AppModel: ObservableObject {
     }
 
 }
+

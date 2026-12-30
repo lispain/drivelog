@@ -101,7 +101,8 @@ final class TeslaDispatcher {
     func send(
         _ message: UniversalMessage_RoutableMessage,
         auth: AuthMethod,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        requiresAuthenticatedPayload: Bool = false
     ) async throws -> ResponseReceiver {
         guard lock.withLock({ listenTask != nil }) else {
             throw TeslaError.notConnected
@@ -140,7 +141,7 @@ final class TeslaDispatcher {
 
         let requestID = lock.withLock { sessions[domain]?.requestID(for: command) } ?? Data()
         let key = ReceiverKey(address: routingAddress, uuid: receiverUUID, domain: domain)
-        let receiver = ResponseReceiver(key: key, requestID: requestID, dispatcher: self)
+        let receiver = ResponseReceiver(key: key, requestID: requestID, dispatcher: self, requiresAuthenticatedPayload: requiresAuthenticatedPayload)
         lock.withLock {
             handlers[key] = receiver
         }
@@ -186,13 +187,17 @@ final class TeslaDispatcher {
         var message = inbound
         Log.info("Inbound domain=\(message.fromDestination.domain) fault=\(message.signedMessageStatus.signedMessageFault.rawValue) flags=\(message.flags) payload=\(message.protobufMessageAsBytes.count)B encrypted=\(message.signatureData.sigType != nil)")
         var key = receiverKey(for: message)
-        if key == nil || lock.withLock({ handlers[key!] }) == nil {
-            // request_uuid가 비어 있거나 어긋난 응답도 주소+도메인으로 대기 중인 핸들러에 붙인다.
+        // A non-empty mismatched UUID is a late/unrelated response, never a candidate
+        // for the next request. Only legacy replies without UUID may use exact address
+        // + domain, and only when there is a unique pending request.
+        if key == nil, message.requestUuid.isEmpty {
             let address = message.toDestination.routingAddress
             let domain = message.fromDestination.domain
-            key = lock.withLock {
-                handlers.keys.first { $0.address == address && $0.domain == domain }
-                    ?? handlers.keys.first { $0.domain == domain }
+            if address.count == Self.addressLength {
+                key = lock.withLock {
+                    let matches = handlers.keys.filter { $0.address == address && $0.domain == domain }
+                    return matches.count == 1 ? matches.first : nil
+                }
             }
         }
         guard let key, let handler = lock.withLock({ handlers[key] }) else {
@@ -203,26 +208,41 @@ final class TeslaDispatcher {
         checkForSessionUpdate(message: message, handler: handler)
 
         do {
+            var authenticated = false
             if case .aesGcmResponseData? = message.signatureData.sigType {
                 let session = lock.withLock { sessions[key.domain] }
-                guard let session else {
-                    throw TeslaError.noSession(key.domain)
-                }
+                guard let session else { throw TeslaError.noSession(key.domain) }
                 let counter = try session.decrypt(message: &message, requestID: handler.requestID)
-                if !handler.antiReplay.update(counter) {
-                    Log.fault("Replayed response detected, counter=\(counter), domain \(key.domain)")
-                    throw TeslaError.replayedResponse
+                guard handler.antiReplay.update(counter) else { throw TeslaError.replayedResponse }
+                authenticated = true
+            }
+            if handler.requiresAuthenticatedPayload, message.signedMessageStatus.signedMessageFault.rawValue == 0,
+               case .protobufMessageAsBytes? = message.payload, !authenticated {
+                throw TeslaError.crypto("telemetry reply not authenticated")
+            }
+            if message.signedMessageStatus.signedMessageFault.rawValue == 0,
+               message.flags & ZlibResponse.compressedFlag != 0 {
+                guard authenticated else { throw TeslaError.crypto("compressed reply not authenticated") }
+                let compressed = message.protobufMessageAsBytes
+                do {
+                    message.protobufMessageAsBytes = try ZlibResponse.inflate(compressed)
+                    Log.info("Telemetry zlib RX \(compressed.count)B -> \(message.protobufMessageAsBytes.count)B")
+                } catch {
+                    throw TeslaError.malformedResponse("zlib decode failed or size limit exceeded")
                 }
             }
+            else if handler.requiresAuthenticatedPayload, authenticated, message.signedMessageStatus.signedMessageFault.rawValue == 0 {
+                Log.info("Telemetry plain RX")
+            }
+            // Plain protocol fault replies must remain visible, but never decode raw
+            // ciphertext as a successful telemetry payload after crypto/replay failure.
             handler.yield(message)
         } catch {
-            // 복호화에 실패해도 버리지 않는다. 원본을 전달해야 fault 코드(예: 28)가
-            // 타임아웃으로 숨지 않고 호출자에게 그대로 드러난다.
-            Log.error("Process response failed for domain \(key.domain), yielding raw fault=\(inbound.signedMessageStatus.signedMessageFault.rawValue):", Log.errorSummary(error))
-            handler.yield(inbound)
+            Log.error("Process response failed for domain \(key.domain):", Log.errorSummary(error))
+            handler.fail(error)
         }
     }
-    
+
     private func receiverKey(for message: UniversalMessage_RoutableMessage) -> ReceiverKey? {
         let domain = message.fromDestination.domain
         var uuid = Data()
@@ -287,3 +307,4 @@ final class TeslaDispatcher {
         }
     }
 }
+

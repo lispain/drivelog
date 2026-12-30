@@ -130,6 +130,7 @@ struct SettingsView: View {
     @State private var showGuideLayoutEditor = false
 
     @State private var logFile: IdentifiableURL?
+    @AppStorage("bleTelemetryCompression") private var bleTelemetryCompression = true
     @State private var showPairing = false
     @State private var showApiKeys = false
     @State private var showVoiceGuideItems = false
@@ -785,6 +786,10 @@ struct SettingsView: View {
                         .foregroundStyle(DriveTheme.textSecondary)
                 }
                 DriveHairline()
+                DriveToggleRow(title: "BLE 압축 응답 (실험)",
+                               subtitle: "주행 데이터 zlib 압축 요청 · 다음 조회부터 적용",
+                               isOn: $bleTelemetryCompression)
+                DriveHairline()
                 DriveTextButton(title: "진단 로그 공유",
                                 enabled: model.hasLogs) {
                     logFile = model.makeLogFile().map(IdentifiableURL.init)
@@ -870,3 +875,4 @@ struct IdentifiableURL: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
 }
+

@@ -60,6 +60,7 @@ struct LogbookLeg: Identifiable, Codable, Equatable {
     var mergedGroupId: UUID?
     /// "app" = 자체 기록, "import" = 기존 CSV 가져오기
     var source: String = "app"
+    var fsdStats: FSDTripStats? = nil
 
     var dateKey: String { LogbookStore.dateKey(for: startAt) }
     var isHomeOrCompanyArrival: Bool {
@@ -410,7 +411,7 @@ final class LogbookStore: ObservableObject {
                 fromName: fromName, toName: toName,
                 fromLatitude: appLeg.startLatitude, fromLongitude: appLeg.startLongitude,
                 toLatitude: appLeg.endLatitude, toLongitude: appLeg.endLongitude,
-                distanceKm: appLeg.distanceKm, included: false, source: "app"))
+                distanceKm: appLeg.distanceKm, included: false, source: "app", fsdStats: appLeg.fsdStats))
             added += 1
         }
         legs.sort { $0.startAt < $1.startAt }
@@ -763,6 +764,7 @@ final class LogbookStore: ObservableObject {
             merged.toLatitude = last.toLatitude
             merged.toLongitude = last.toLongitude
             merged.distanceKm = group.reduce(0) { $0 + $1.distanceKm }
+            merged.fsdStats = FSDTripStats.sum(group.compactMap(\.fsdStats))
             // 구분·포함 여부는 실제 도착지(뒤 구간)를 따른다.
             merged.purpose = last.purpose
             merged.included = last.included
@@ -1370,8 +1372,27 @@ struct LogbookView: View {
                     DriveStatTile(value: String(format: "%.1f km", totalKm), label: "총 주행거리")
                     DriveStatTile(value: "\(driveDays)일", label: "운행 일수")
                 }
+                if let stats = FSDTripStats.sum(effectiveLegs.compactMap(\.fsdStats)) {
+                    fsdSummary(stats)
+                }
                 legList
             }
+        }
+    }
+
+    private func fsdSummary(_ stats: FSDTripStats) -> some View {
+        DriveCard(spacing: 8) {
+            Text("Assisted Driving")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(DriveTheme.green)
+            HStack(spacing: 8) {
+                DriveStatTile(value: stats.counterIntervals > 0 ? String(format: "%.1f km", stats.assistedKm) : "-", label: "FSD 거리")
+                DriveStatTile(value: stats.usagePercent.map { String(format: "%.0f%%", $0) } ?? "-", label: "확인 구간 비율")
+                DriveStatTile(value: stats.activeIntervals > 0 ? String(format: "%.0f분", stats.confirmedActiveSeconds / 60) : "-", label: "확인 시간")
+            }
+            Text("BLE 확인 거리 " + (stats.counterIntervals > 0 ? String(format: "%.1f km", stats.observedKm) : "-") + " · 관측 시작 " + (stats.activeIntervals > 0 ? "\(stats.observedActivations)회" : "-") + " · 미수집 구간 제외")
+                .font(.system(size: 11))
+                .foregroundStyle(DriveTheme.textSecondary)
         }
     }
 
@@ -1549,6 +1570,7 @@ struct LogbookView: View {
                 coordinateHelp(leg)
             }
             if expanded {
+                if let stats = leg.fsdStats { fsdSummary(stats) }
                 legControls(leg)
             }
         }
@@ -2380,3 +2402,4 @@ private struct LogbookPreviewView: View {
             .padding(.vertical, 10)
     }
 }
+

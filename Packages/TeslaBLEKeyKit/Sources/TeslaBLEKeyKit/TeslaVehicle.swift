@@ -38,6 +38,8 @@ public final class TeslaVehicle {
     // 0이나 1로 보내면 차가 fault 28(REQUIRES_RESPONSE_ENCRYPTION)로 거부한다.
     public static let defaultFlags = UInt32(1 << UniversalMessage_Flags.flagEncryptResponse.rawValue)
     
+    public static let compressedTelemetryFlags = defaultFlags | ZlibResponse.supportsFlag
+
     public var flags: UInt32
     public let vin: String
     
@@ -83,13 +85,16 @@ public final class TeslaVehicle {
     }
 
     @discardableResult
-    public func sendVehicleAction(_ action: CarServer_VehicleAction) async throws -> CarServer_Response {
+    public func sendVehicleAction(_ action: CarServer_VehicleAction,
+                                  responseFlags: UInt32? = nil, timeout: TimeInterval? = nil,
+                                  retry: Bool = true) async throws -> CarServer_Response {
         var carAction = CarServer_Action()
         carAction.vehicleAction = action
         let bytes = try carAction.serializedData()
         // 인포테인먼트는 AES-GCM 암호화 세션이 필요하다. HMAC으로 보내면
         // 데이터 요청이 fault 28(REQUIRES_RESPONSE_ENCRYPTION)로 거부될 수 있다.
-        return try await getInfotainmentResult(payload: bytes, auth: .gcm)
+        return try await getInfotainmentResult(payload: bytes, auth: .gcm,
+                                               responseFlags: responseFlags, timeout: timeout, retry: retry)
     }
 
     /// vendored proto에 없는 VehicleAction 필드(예: 내비게이션 106/53)를
@@ -101,19 +106,21 @@ public final class TeslaVehicle {
 
     private func getInfotainmentResult(
         payload: Data,
-        auth: AuthMethod
+        auth: AuthMethod,
+        responseFlags: UInt32? = nil, timeout: TimeInterval? = nil, retry: Bool = true
     ) async throws -> CarServer_Response {
+        let requestTimeout = timeout ?? configuration.commandTimeout
         while true {
             do {
                 let receiver = try await getReceiver(
                     domain: .infotainment,
                     payload: payload,
-                    auth: auth
+                    auth: auth, responseFlags: responseFlags, timeout: requestTimeout
                 )
                 defer { receiver.close() }
-                return try await readInfotainmentResponse(receiver: receiver)
+                return try await readInfotainmentResponse(receiver: receiver, timeout: requestTimeout)
             } catch {
-                guard shouldRetry(error) else {
+                guard retry, shouldRetry(error) else {
                     throw error
                 }
                 Log.debug("Infotainment command retrying:", Log.errorSummary(error))
@@ -123,10 +130,10 @@ public final class TeslaVehicle {
     }
 
     private func readInfotainmentResponse(
-        receiver: ResponseReceiver
+        receiver: ResponseReceiver, timeout: TimeInterval
     ) async throws -> CarServer_Response {
-        try await withTimeout(seconds: configuration.commandTimeout) {
-            for await message in receiver.messages() {
+        try await withTimeout(seconds: timeout) {
+            for try await message in receiver.messages() {
                 return try carServerResponse(from: message)
             }
             throw TeslaError.notConnected
@@ -321,7 +328,7 @@ public final class TeslaVehicle {
         done: @escaping (VCSEC_FromVCSECMessage) -> (Bool, Error?)
     ) async throws -> VCSEC_FromVCSECMessage {
         try await withTimeout(seconds: configuration.commandTimeout) {
-            for await message in receiver.messages() {
+            for try await message in receiver.messages() {
                 let response = try vcsecResponse(from: message)
                 let result = done(response)
                 if result.0 {
@@ -338,16 +345,18 @@ public final class TeslaVehicle {
     private func getReceiver(
         domain: TeslaDomain,
         payload: Data,
-        auth: AuthMethod
+        auth: AuthMethod, responseFlags: UInt32? = nil, timeout: TimeInterval? = nil
     ) async throws -> ResponseReceiver {
         var message = UniversalMessage_RoutableMessage()
         message.toDestination.domain = domain
         message.protobufMessageAsBytes = payload
-        message.flags = flags
+        message.flags = responseFlags ?? flags
         return try await dispatcher.send(
             message,
             auth: auth,
-            timeout: configuration.commandTimeout
+            timeout: timeout ?? configuration.commandTimeout,
+            requiresAuthenticatedPayload: responseFlags != nil && domain == .infotainment
         )
     }
 }
+

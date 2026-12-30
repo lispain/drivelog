@@ -323,6 +323,7 @@ struct DashboardSpeedCluster: View {
     let highlightedGear: String?
     let speedText: String
     let speedColor: Color
+    var assistedDriving: Bool = false
     /// 설정에서 고른 스타일을 모든 호출부(실사용·편집기 배경·설정 미리보기)가 그대로 본다.
     @AppStorage(DriveSettingsKey.speedClusterStyle) private var styleRaw = SpeedClusterStyle.defaultStyle.rawValue
 
@@ -359,12 +360,20 @@ struct DashboardSpeedCluster: View {
         }
         .frame(width: Metrics.width, height: Metrics.totalHeight, alignment: .center)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(highlightedGear ?? "-") 기어, 시속 \(speedText) 킬로미터")
+        .accessibilityLabel(assistedDriving ? "Assisted Driving, 시속 \(speedText) 킬로미터" : "\(highlightedGear ?? "-") 기어, 시속 \(speedText) 킬로미터")
     }
 
     // MARK: 기어 행
 
+    @ViewBuilder
     private var gearRow: some View {
+        if assistedDriving {
+            Text("Assisted Driving")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(DriveTheme.green)
+                .lineLimit(1)
+                .frame(width: Metrics.width, height: Metrics.gearRowHeight)
+        } else {
         HStack(spacing: Metrics.gearSpacing) {
             ForEach(["P", "R", "N", "D"], id: \.self) { gear in
                 gearCell(gear)
@@ -372,6 +381,7 @@ struct DashboardSpeedCluster: View {
             }
         }
         .frame(height: Metrics.gearRowHeight)
+        }
     }
 
     @ViewBuilder
@@ -781,3 +791,4 @@ struct DashboardTripSummaryCardView: View {
         .frame(maxWidth: .infinity)
     }
 }
+

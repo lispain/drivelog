@@ -32,6 +32,16 @@ jobs:
           swiftc TeslaBLELogger/PlaceSearchRanking.swift Tests/PlaceSearchRankingSmoke.swift -o "$RUNNER_TEMP/place-search-smoke"
           "$RUNNER_TEMP/place-search-smoke"
 
+      - name: Verify FSD telemetry and trip accounting
+        run: |
+          swiftc TeslaBLELogger/FSDBLEState.swift TeslaBLELogger/Models.swift Tests/FSDBLESmoke.swift -o "$RUNNER_TEMP/fsd-smoke"
+          "$RUNNER_TEMP/fsd-smoke"
+
+      - name: Verify bounded zlib response decoding
+        run: |
+          swiftc -I Packages/TeslaBLEKeyKit/Sources/CZlib Packages/TeslaBLEKeyKit/Sources/TeslaBLEKeyKit/ZlibResponse.swift Tests/ZlibResponseSmoke.swift -lz -o "$RUNNER_TEMP/zlib-smoke"
+          "$RUNNER_TEMP/zlib-smoke"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
@@ -65,3 +75,4 @@ jobs:
         with:
           name: DriveLog-unsigned-ipa
           path: DriveLog-unsigned.ipa
+
