@@ -1,5 +1,10 @@
 # Drive Log progress
 
+## 2026-12-31 KST — Assisted Driving badge green restore + top status row removed, TBT pulled up
+- Base: test 849ef4ecb1e65d5a5b3f2575f1ecfca31983e2b4 (0.8.24 (251)); expected 0.8.25 (252), version bump left to the user in `build-ipa.yml`.
+- Implemented: `AssistedDrivingBadge` back to the 0.8.23 green style (`DriveTheme.green` text, `DriveTheme.green.opacity(0.12)` capsule) while keeping the 0.8.24 offset overlay + layout-editor item; removed the dashboard status row + `기록 중지` button and its now-unused views; added `DashboardStatusLineSpacer` (24pt) below the TBT card so the speed cluster and everything under it keep the exact previous Y; layout-editor backdrop mirrors the same layout (gauge frame unchanged).
+- `main` untouched; no Swift compiler in this workspace; CI build and Publish app sources pending.
+
 ## 2026-12-31 KST — Assisted Driving badge colour + layout editor item
 - Base: test 9142640752659ad72ba0d30237448714d254c816 (0.8.23 (250)); planned 0.8.24 (251).
 - Implemented: Tesla-blue badge (text #3B82FF, capsule #0E2246), badge extracted from the speed cluster gear row into an offset overlay driven by UserDefaults keys, new `assistedDriving` target in the dashboard layout editor (sample, tap-confirm, drag, save, reset to default), hint text updates.

@@ -952,7 +952,7 @@ private struct GuideEditorSegmented: View {
 
 // MARK: - 배경: 실제 계기판과 같은 레이아웃의 정적 목업
 
-/// DashboardView의 계기판 구성(상단 상태·TBT 배너·속도 표시·배터리·구간 카드)을
+/// DashboardView의 계기판 구성(TBT 배너·속도 표시·배터리·구간 카드)을
 /// 샘플 값으로 그대로 재현한 배경. 터치는 받지 않는다.
 private struct GuideEditorDashboardBackdrop: View {
     var body: some View {
@@ -960,8 +960,11 @@ private struct GuideEditorDashboardBackdrop: View {
         // 같은 간격으로 그린다. 두 화면이 따로 놀지 않도록 여기서는 새로 그리지 않고 공용
         // 컴포넌트(DashboardChrome.swift)만 조합한다.
         VStack(spacing: DashboardMetrics.sectionSpacing) {
-            statusLine
+            // 0.8.25: 실사용과 같이 맨 윗줄 상태줄을 없애고 TBT 카드를 맨 위로 올린다.
+            // 없앤 상태줄 높이(24pt)만큼을 카드 아래에 그대로 둬서, 게이지와 그 게이지 기준으로
+            // 잡는 단속 아이콘·Assisted Driving 배치의 편집기 좌표가 실사용과 1pt도 어긋나지 않는다.
             destinationCard
+            DashboardStatusLineSpacer()
             VStack(spacing: DashboardMetrics.sectionSpacing) {
                 gauge
                 batteryRow
@@ -975,13 +978,6 @@ private struct GuideEditorDashboardBackdrop: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DriveTheme.background)
         .allowsHitTesting(false)
-    }
-
-    private var statusLine: some View {
-        // 0.7.144: 주행 화면 상단 상태줄에서 내비 모드 알약이 빠져 기록 알약만 남는다.
-        DashboardStatusLineView(dotColor: DriveTheme.green, text: "연결됨 · 기록 중") {
-            DashboardRecordingPill(isLogging: true).fixedSize()
-        }
     }
 
     private var destinationCard: some View {

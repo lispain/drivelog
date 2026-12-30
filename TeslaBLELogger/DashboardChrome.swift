@@ -39,58 +39,19 @@ enum DashboardMetrics {
     static let destinationBarPadding: CGFloat = 11
 }
 
-// MARK: - 상단 상태 줄
+// MARK: - 상단 상태줄 자리 (0.8.25)
 
-/// 상단 상태줄 오른쪽 끝의 기록 시작/중지 알약(모양만). 실사용은 Button으로 감싼다.
-struct DashboardRecordingPill: View {
-    let isLogging: Bool
-
+/// 0.8.25: 주행 화면 맨 윗줄의 상태줄(`● 연결됨 · 기록 중 · 카카오 단속 안내 중`)과
+/// 기록 중지 버튼을 없앴다. 대신 TBT 카드(+상세 바)를 맨 위로 올리고,
+/// 없앤 상태줄 높이(24pt)만큼의 빈 자리를 카드 아래에 그대로 둬
+/// 속도계·배터리·구간 카드·차선/단속/배지 오버레이의 화면 Y가 예전과 1pt도 달라지지 않게 한다.
+/// (예전: topPadding 4 + 상태줄 24 + 간격 10 + 카드 + 간격 10 → 지금: 4 + 카드 + 간격 10 + 이 자리 24 + 간격 10)
+struct DashboardStatusLineSpacer: View {
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: isLogging ? "stop.fill" : "record.circle")
-                .font(.system(size: 10, weight: .bold))
-            Text(isLogging ? "기록 중지" : "기록 시작")
-                .font(.system(size: 11, weight: .bold))
-                .lineLimit(1)
-        }
-        .foregroundStyle(isLogging ? DriveTheme.red : DriveTheme.textSecondary)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(DriveTheme.cardRaised)
-        .clipShape(Capsule())
-    }
-}
-
-/// 상단 상태 줄 한 줄(점 + 상태 문구 + 오른쪽 알약들). 높이는 항상 24pt로 고정한다.
-struct DashboardStatusLineView<Accessory: View>: View {
-    let dotColor: Color
-    let text: String
-    let accessory: () -> Accessory
-
-    init(dotColor: Color, text: String, @ViewBuilder accessory: @escaping () -> Accessory) {
-        self.dotColor = dotColor
-        self.text = text
-        self.accessory = accessory
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-            Text(text)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(DriveTheme.textSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .layoutPriority(1)
-            Spacer(minLength: 8)
-            accessory()
-        }
-        .frame(maxWidth: .infinity,
-               minHeight: DashboardMetrics.statusLineHeight,
-               maxHeight: DashboardMetrics.statusLineHeight,
-               alignment: .leading)
+        Color.clear
+            .frame(height: DashboardMetrics.statusLineHeight)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -313,26 +274,22 @@ enum SpeedClusterStyle: String, CaseIterable {
     }
 }
 
-// MARK: - Assisted Driving 배지 (테슬라 블루, 0.8.24)
+// MARK: - Assisted Driving 배지 (0.8.25: 0.8.23 초록 스타일로 원복)
 
-/// FSD(Assisted Driving)가 켜져 있을 때 기어 자리에 띄우는 배지.
-/// 사용자가 고른 3번 테슬라 블루: 글자 `#3B82FF`, 캡슐 배경 `#0E2246`.
-/// 설정의 "계기판 보면서 직접 조절" 편집기에서 위치를 옮길 수 있어 실사용·편집기가 같은 뷰를 쓴다.
+/// FSD(Assisted Driving)가 켜져 있을 때 띄우는 배지.
+/// 0.8.25: 0.8.24에서 테슬라 블루(글자 `#3B82FF`, 캡슐 `#0E2246`)로 바꿨던 색을
+/// 0.8.23의 초록 스타일 그대로 되돌렸다 — 글자 `DriveTheme.green`, 캡슐 `DriveTheme.green.opacity(0.12)`.
+/// 설정의 "계기판 보면서 직접 조절" 편집기에서 위치를 옮길 수 있어 실사용·편집기가 같은 뷰를 쓴다(0.8.24).
 struct AssistedDrivingBadge: View {
-    /// 테슬라 블루 글자색 `#3B82FF` = rgb(59, 130, 255).
-    static let textBlue = Color(red: 59 / 255.0, green: 130 / 255.0, blue: 255 / 255.0)
-    /// 짙은 남색 캡슐 배경 `#0E2246` = rgb(14, 34, 70).
-    static let capsuleBlue = Color(red: 14 / 255.0, green: 34 / 255.0, blue: 70 / 255.0)
-
     var body: some View {
         Text("Assisted Driving")
             .font(.system(size: 19, weight: .semibold))
-            .foregroundStyle(Self.textBlue)
+            .foregroundStyle(DriveTheme.green)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .background(Self.capsuleBlue, in: Capsule())
+            .background(DriveTheme.green.opacity(0.12), in: Capsule())
             .accessibilityLabel("Assisted Driving")
     }
 }

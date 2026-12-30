@@ -730,10 +730,16 @@ struct DashboardView: View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
                 VStack(spacing: DashboardMetrics.sectionSpacing) {
-                    statusLine
+                    // 0.8.25: 맨 윗줄 상태줄(`● 연결됨 · 기록 중 · 카카오 단속 안내 중`)과
+                    // 오른쪽 [■ 기록 중지] 버튼을 없애고, TBT 카드(+까만 상세 바)를
+                    // 다이나믹 아일랜드 바로 아래(topPadding 4pt)로 올렸다.
                     // 상단 단속 카메라 배너는 없앴다. 카메라 안내는 속도계 오른쪽 아래
                     // 제한속도 표지판 밑의 거리 배지로만 보여 준다.
                     destinationCard
+                    // 없앤 상태줄 높이(24pt)만큼을 카드 아래에 그대로 비워 둔다(0.8.25).
+                    // 간격 10 + 자리 24 + 간격 10 = 예전 10 + 상태줄 24 + 10 이라
+                    // 속도계·배터리·구간 카드·차선/단속/Assisted Driving 배지의 화면 Y는 예전 그대로다.
+                    DashboardStatusLineSpacer()
                     // 경로 상세는 아래 [속도계·배터리·하단 카드]를 밀어내지 않고
                     // 그 위로 겹쳐 펼친다. 아래 UI는 제자리에 고정된다.
                     ZStack(alignment: .top) {
@@ -790,45 +796,8 @@ struct DashboardView: View {
 
     // MARK: 상단 상태
 
-    private var statusLine: some View {
-        // 0.7.141: 편집기 배경과 같은 공용 뷰를 쓴다(높이 24pt 고정·같은 글꼴·같은 알약).
-        // 0.7.144: 상단 내비 모드/계기판 알약을 빼고, 기록 시작/중지 버튼만 둔다.
-        // (내비는 하단 탭바의 '내비' 탭으로 들어가고, 내비 화면에서 3번째 탭이 '계기판'으로 바뀐다)
-        DashboardStatusLineView(dotColor: statusLineDotColor, text: statusLineText) {
-            // 기록 중지는 맨 윗줄 오른쪽 끝의 작은 버튼으로만 둔다(화면에 카드가 다 들어오게).
-            recordingButton
-        }
-    }
-
-    /// 상단 상태 점 색(공용 계산: AppModel.statusLineDotColor).
-    private var statusLineDotColor: Color { model.statusLineDotColor }
-
-    /// `● 연결됨 · 기록 중 · 카카오 단속 안내 중`처럼 한 줄로 이어 붙이는 상태 문구.
-    /// statusText가 "연결됨, 기록 중"이면 '기록 중'이 두 번 겹치지 않도록
-    /// 기록 상태 문구는 맨 뒤에 한 번만 붙인다.
-    private var statusLineText: String {
-        let core = statusCoreText
-        // BLE 미연결('연결 대기 중')이면 카카오 단속 안내가 돌고 있어도 맨 윗줄에는 '연결 대기 중'만 보여 준다(0.7.120).
-        guard kakaoSafety.isGuiding, model.isBLESampleFresh else { return core }
-        return core.isEmpty ? "카카오 단속 안내 중" : "\(core) · 카카오 단속 안내 중"
-    }
-
-    /// 기록 상태까지 붙인 기본 상태 문구(`연결됨 · 기록 중`, 공용 계산).
-    private var statusCoreText: String { model.statusCoreText }
-
-    /// 상태 줄 오른쪽 끝의 작은 기록 시작/중지 버튼.
-    private var recordingButton: some View {
-        let disabled = model.vin.isEmpty && !model.isLogging
-        return Button {
-            model.toggleLogging()
-        } label: {
-            DashboardRecordingPill(isLogging: model.isLogging)
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
-        .fixedSize()
-    }
+    // 0.8.25: 맨 윗줄 상태줄과 기록 시작/중지 버튼은 화면에서 없앴다(기록 시작/중지는
+    // 내비 화면 상단 상태바와 설정의 상태 영역에서 그대로 할 수 있다).
 
     // MARK: 목적지 / 경로 안내 카드
 
@@ -1822,7 +1791,7 @@ struct DashboardView: View {
                                             odometerText: continuity ? odometerText(sample) : "-")
     }
 
-    // MARK: 기록 시작/중지 (맨 윗줄 오른쪽 끝 작은 버튼)
+    // MARK: 빈 카드 · 하단 안내
 
     private var emptyCard: some View {
         VStack(spacing: 6) {
@@ -1850,7 +1819,8 @@ struct DashboardView: View {
                 // 0.7.182: 마지막 정상 상태를 보여 주는 중임을 작게 알리고, 새 응답이 오면 바로 바뀐다.
                 Text("마지막 상태 표시 중 · BLE 재연결 중")
             } else if !kakaoSafety.statusText.isEmpty, !kakaoSafety.isGuiding {
-                // '카카오 단속 안내 중'은 맨 윗줄에 붙고, 연결/오류 안내만 여기에 남긴다.
+                // '카카오 단속 안내 중'은 0.8.25에서 없앤 맨 윗줄 상태줄에 붙던 문구이고,
+                // 여기에는 연결/오류 안내만 남긴다.
                 Text(kakaoSafety.statusText)
             } else if model.kakaoNativeKey.isEmpty {
                 Text("카카오 단속 안내는 설정에서 네이티브 앱 키를 넣으면 켜져요.")

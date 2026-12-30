@@ -2,7 +2,14 @@
 
 Copy/update the task-specific section for every meaningful task. Use **PENDING**, **PASS**, **FAIL**, **BLOCKED**, or **N/A** (with reason). A claim of PASS requires evidence. Do not mark an unavailable real-device test as PASS.
 
-## Current task: Assisted Driving badge Tesla blue + layout editor item (2026-12-31 KST)
+## Current task: Assisted Driving badge green restore + top bar removal with TBT pulled up (2026-12-31 KST)
+- Outcome: `Assisted Driving` badge colour is restored to the 0.8.23 green style (text `DriveTheme.green`, capsule `DriveTheme.green.opacity(0.12)`); the 0.8.24 badge layout-editor item/overlay stays. The dashboard top status row (`● 연결됨 · 기록 중 · 카카오 단속 안내 중` + `■ 기록 중지`) is removed and the TBT card + black detail bar move up to directly below the Dynamic Island (topPadding 4pt). Everything from the speed cluster down (gauge, battery row, trip summary, lane arrows, speed-limit sign, Assisted Driving badge) keeps its previous screen Y: a 24pt `DashboardStatusLineSpacer` fills the removed status row's height below the card (old 4 + 24 + 10 + card + 10 = new 4 + card + 10 + 24 + 10).
+- Scope: `Dashboard.swift` (remove status row/stop button + spacer), `DashboardChrome.swift` (badge back to green, drop unused status-line views, add `DashboardStatusLineSpacer`), `GuideLayoutEditor.swift` (backdrop mirrors the new layout with the same spacer; gauge frame unchanged). `main` untouched; `.github/workflows/build-ipa.yml` not edited (user bumps test to 0.8.25 (252)).
+- Starting SHA: test `849ef4ecb1e65d5a5b3f2575f1ecfca31983e2b4`; test version 0.8.24 (251), expected 0.8.25 (252).
+- Acceptance: badge green matches 0.8.23; badge editor item still works; top status row/stop button gone; TBT card at top; lower elements' Y unchanged; CI build and Publish app sources (`source-test`) succeed.
+- Roles: lead integration and builder; CI evidence pending until observed. No real-device/vehicle observation requested for this UI change.
+
+## Previous task: Assisted Driving badge Tesla blue + layout editor item (2026-12-31 KST)
 - Outcome: FSD `Assisted Driving` badge uses the chosen Tesla blue (text `#3B82FF`, capsule `#0E2246`); the dashboard layout editor can select the actual badge, drag/save/reset its position, and the live dashboard renders it at the saved position (default = speed cluster gear-row slot).
 - Scope: `DashboardChrome.swift` (badge view + overlay), `DriveUI.swift` (offset keys/metrics/reset), `GuideLayoutEditor.swift` (editor target + sample + drag/save/reset), `Dashboard.swift` (live overlay), `ContentView.swift` (editor hint), `.github/workflows/build-ipa.yml` (test version 0.8.24 (251)). `main` has no Assisted Driving feature and is not changed.
 - Starting SHA: test `9142640752659ad72ba0d30237448714d254c816`; test version 0.8.24 (251).
