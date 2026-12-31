@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// Screen-space check and correction for a map SDK's fit result. Coordinates are
 /// local map points, not geographic data; no provider or vehicle requests.
