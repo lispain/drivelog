@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5c8caacbcd5f2b644e8ef4c043e2c04f3373da37/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c4711c36c9f92bcd6d4ecc868cb03f598d534b1d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5c8caacbcd5f2b644e8ef4c043e2c04f3373da37/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c4711c36c9f92bcd6d4ecc868cb03f598d534b1d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
           "version": "0.8.26",
-          "date": "2026-12-31T02:22:38Z",
-          "size": 38352444,
+          "date": "2026-12-31T03:11:51Z",
+          "size": 38346201,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 253 · 5c8caac\n• 자동 경유지: 갈라지는 구간 우선 배치, 안전 조건을 충족한 분기 핀 유지 및 미검증 안내\n• 최종 목적지 ETA: 선택한 네이버·카카오 제공자와 경로 조건 유지\n• FSD 표시: 실제 해제와 BLE 수신 공백 구분\n• BLE 통신: 타임아웃, 재연결 및 압축 응답 오류 대응 개선\n• 주행 프로필·카메라 관련 BLE 신호 진단 보강 (프로필 값은 미확정)\n• 카카오 내비: 이전 경로의 비동기 응답이 새 경로를 초기화하는 문제 개선",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52884671412/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 253 · c4711c3\n• Detect short close branches, center pins on unique segments, relocate pins on repeated deviation\n• Branch-driven automatic waypoint selection with detour-pin re-verification (0.8.27 test)",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52891173950/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
