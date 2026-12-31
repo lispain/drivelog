@@ -1,21 +1,21 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c4711c36c9f92bcd6d4ecc868cb03f598d534b1d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c3a39556260c2627cd9c8dff694f3821a72a0007/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c4711c36c9f92bcd6d4ecc868cb03f598d534b1d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c3a39556260c2627cd9c8dff694f3821a72a0007/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
         {
           "version": "0.8.26",
-          "date": "2026-12-31T03:11:51Z",
-          "size": 38346201,
+          "date": "2026-12-31T03:44:41Z",
+          "size": 38345166,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 253 · c4711c3\n• Detect short close branches, center pins on unique segments, relocate pins on repeated deviation\n• Branch-driven automatic waypoint selection with detour-pin re-verification (0.8.27 test)",
-          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52891173950/DriveLog-unsigned.ipa"
+          "localizedDescription": "테스트 · 빌드 253 · c3a3955\n• Avoid duplicated 카카오 in candidate label\n• Rename Kakao candidate label to 카카오 추천경로, drop 큰길 우선 wording\n• Three route candidates: Kakao recommend, Naver optimal, Naver free road\n• Label Naver traoptimal candidate as 최적경로 instead of 큰길 우선\n• Synthetic regression for short close branch detection and 10-pin cap",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52895371827/DriveLog-unsigned.ipa"
         }
       ],
       "appPermissions": {
