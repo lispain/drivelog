@@ -28,6 +28,8 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - name: Verify release notes and feed preservation
+        run: python3 scripts/store_source_test.py
       - run: bash scripts/store.sh "${{ matrix.channel }}"
         env:
           GH_TOKEN: ${{ github.token }}

@@ -22,7 +22,20 @@ if jq -e --arg tag "/$tag/" '.apps[0].versions[0].downloadURL // "" | contains($
   cp old.json source.json
 else
   gh run download "$id" -n DriveLog-unsigned-ipa
-  python3 scripts/store_source.py "$channel" "$sha" "$tag" "$ipa" > source.json
+  # Read notes from the immutable source commit that produced this IPA.
+  # A failed metadata request must not prevent publishing a verified IPA.
+  if ! gh api "$repo/commits/$sha" > build-commit.json; then
+    echo '{}' > build-commit.json
+  fi
+  echo '{}' > compare.json
+  previous_sha=$(jq -r '.apps[0].iconURL // "" | split("/") | .[5] // ""' old.json)
+  if [[ $previous_sha =~ ^[0-9a-f]{40}$ && $previous_sha != "$sha" ]]; then
+    if ! gh api "$repo/compare/$previous_sha...$sha" > compare.json; then
+      echo '{}' > compare.json
+    fi
+  fi
+  python3 scripts/store_source.py "$channel" "$sha" "$tag" "$ipa" \
+    --commit-json build-commit.json --compare-json compare.json --previous-source old.json > source.json
   flags=(--latest=false)
   if [[ $channel == test ]]; then flags+=(--prerelease); fi
   if ! gh release view "$tag" >/dev/null 2>&1; then
