@@ -1,5 +1,10 @@
 # Drive Log progress
 
+## 2026-12-31 KST — full route detail cache and ETA sharing (0.8.35/262)
+- Base 8d7c64f. Active auto-switch journey prefetches a single in-memory full-route snapshot; ETA and maneuver list share the response and provider. Dashboard visibility no longer invalidates the cache or cancels valid requests. Hidden refresh 5min or bounded deviation; visible refresh on movement/time/deviation. Same-plan refresh failure retains marked last result; new journey/remaining stop index cancels previous task and resets.
+- Use Kakao multi-waypoint POST for 6–30 vias and NAVER Directions15 for 6–15; split only beyond provider limits. Rest/charger enrichment deferred until panel visible. Live SDK/TBT, navigation commands, BLE, main untouched.
+- Synthetic request/refresh policy checks extended; native CI and actual iPhone/road verification pending. Sequential self-review, not independent QA.
+
 ## 2026-12-31 KST — BLE read recovery (0.8.34/261)
 - Base 47c9140. Compared real driving windows: known compressed replies were more reliable in this sample, but route/conditions differ. Implemented 0.65/0.85s driving cadence, 0.12s minimum quiet gap, bounded rolling RTT-based deadlines (2–4s) and faster first missed-read retry; retain 3 consecutive failures before session recovery.
 - Defer auxiliary categories during instability with overdue override. Explicit compression faults/decode errors still permit fallback; generic timeouts alone no longer disable previously verified compression. Add aggregated response latency and timeout counts, no raw identifiers. FSD freshness/accounting, destination sending, main untouched.

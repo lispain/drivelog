@@ -1,5 +1,11 @@
 # Drive Log acceptance criteria
 
+## Current task: prefetch and reuse full route detail (2026-12-31 KST)
+- Base test 8d7c64f (0.8.34/261); target 0.8.35/262. On an active auto-switch journey, prepare the full remaining route at start/restore/step change, retain same-plan in-memory detail across panel close/tab/background, and reuse the exact provider response for final ETA. Never display a different step/group/provider as current.
+- Keep one in-flight request per plan; cancel obsolete task and guard results by identity/generation. Hidden refresh at 5min or bounded off-route detection; visible refresh bounded by time/movement. Failure retains matching prior detail with explicit status, no false empty/complete or silent selected-provider fallback. Preserve legacy fallback and current live SDK/vehicle transitions.
+- Use native multi-waypoint provider limits (Kakao POST up to 30, NAVER Directions15 up to 15); chunk only beyond limits. No raw locations/keys in diagnostics. Rest/charger lookup off the critical path, deferred until panel opens.
+- Synthetic policy/ordering/fallback tests and native CI; actual iPhone latency and road behavior separately pending. Sequential review only, no main/Waypoint changes.
+
 ## Current task: bounded BLE read recovery (2026-12-31 KST)
 - Base test 47c9140 (0.8.33/260); target 0.8.34/261. Real logs: compression OFF 3.6% primary failure, 14.3s max gap with a reconnect, ON 2.3%, 7.4s max; differing drives are not a controlled proof.
 - Keep serial authenticated telemetry, prioritize fresh DriveState; pace normal driving reads and retry a missed response promptly with bounded adaptive deadlines based on actual successful RTTs, avoiding tight retry/reconnect loops. Preserve three-failure recovery, stationary behavior and destination priority.

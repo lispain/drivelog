@@ -435,7 +435,7 @@ struct DashboardView: View {
     /// PiP도 같은 경로 안내를 읽어야 해서 공유 인스턴스를 본다(Guidance.swift).
     @ObservedObject private var routeGuide = RouteGuideService.shared
     // 자동 전환 중 경로 상세만 독립적인 최종 목적지 경로를 사용한다.
-    @StateObject private var finalDetailGuide = RouteGuideService(detailOnly: true)
+    @ObservedObject private var finalDetailGuide = RouteGuideService.finalDetail
     /// 0.7.139: 생성 비용이 큰 포매터를 갱신마다 새로 만들지 않고 한 번만 만들어 쓴다.
     private static let odometerFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
@@ -546,10 +546,6 @@ struct DashboardView: View {
             ScreenAwakeController.shared.setDashboardVisible(true)
             // 내비 모드(KNNaviView)에서 SDK 경로 안내가 끝나면 계기판·잠금화면·PiP에도 알린다(0.7.123).
             kakaoSafety.onSdkGuideEnded = { self.sdkGuideEndedExternally() }
-            finalDetailGuide.onLog = { [weak model = model] line in
-                model?.appendLog(line)
-            }
-            refreshFinalRouteDetail()
             // 앱을 새로 켰을 때 밤사이 남은 안내부터 정리한다. 차량 연결을
             // 기다리지 않으므로 어제 목적지가 상단에 다시 뜨지 않는다.
             // BLE 미연결이면 마지막 샘플의 기어는 믿을 수 없으므로 nil로 넘긴다(0.7.124).
@@ -557,6 +553,7 @@ struct DashboardView: View {
             // guidanceHeldGroupId가 설정되어 폰 GPS 콜백에서 guidedDestination이 nil을 돌려준다.
             expireStaleGuidanceIfNeeded(now: Date(),
                                         gear: model.isBLESampleFresh ? model.lastSample?.gear : nil)
+            refreshFinalRouteDetail()
             // 0.7.153: 앱을 켠 순간 이미 목적지(도착 예상 잔량)가 있으면 가로 게이지 상태로 시작한다.
             let arrival = visibleArrivalBatteryPercent
             lastVisibleArrivalPercent = arrival
@@ -568,7 +565,8 @@ struct DashboardView: View {
         .onDisappear {
             // 다른 탭·화면으로 옮겨 가면 배터리를 아끼도록 바로 되돌린다.
             ScreenAwakeController.shared.setDashboardVisible(false)
-            finalDetailGuide.clear()
+            finalDetailGuide.setDetailVisible(false, apiKey: model.kakaoKey,
+                dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
         }
         .onChange(of: scenePhase) { phase in
             // 백그라운드로 내려가면 끄고, 다시 앞으로 나오면 다시 켠다.
@@ -579,12 +577,12 @@ struct DashboardView: View {
                                             gear: model.isBLESampleFresh ? model.lastSample?.gear : nil)
                 refreshFinalRouteDetail()
             } else {
-                finalDetailGuide.clear()
+                finalDetailGuide.setDetailVisible(false, apiKey: model.kakaoKey,
+                    dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
             }
         }
-        .onChange(of: routePanelExpanded) { expanded in
-            if expanded { refreshFinalRouteDetail() }
-            else { finalDetailGuide.clear() }
+        .onChange(of: routePanelExpanded) { _ in
+            refreshFinalRouteDetail()
         }
         .onChange(of: model.autoSwitchDetailPlan) { _ in
             // 자동 전환하면 남은 경유지로 즉시 다시 조회한다. 예전 경로는 표시하지 않는다.
@@ -637,7 +635,6 @@ struct DashboardView: View {
             // 목적지 판정(차 목적지 대조·접힘)은 마지막 샘플 기준 그대로 쓴다.
             guard let location = model.lastPhoneLocation,
                   location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 else { return }
-            refreshFinalRouteDetail()
             if let destination = guidedDestination(sample: model.lastSample),
                guidanceHeldGroupId != destination.groupId.uuidString {
                 routeGuide.update(lat: location.coordinate.latitude,
@@ -659,11 +656,8 @@ struct DashboardView: View {
         .onChange(of: model.lastSample?.date) { _ in
             guard let sample = model.lastSample else { return }
             updateGuidanceExpiry(sample: sample)
-            // 폰 GPS가 없는 경우에만 새 BLE 위치로 상세를 갱신한다.
-            if model.lastPhoneLocation.map({ Date().timeIntervalSince($0.timestamp) < 30
-                && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }) != true {
-                refreshFinalRouteDetail()
-            }
+            // Full detail is updated by AppModel's 1s active-journey ticker,
+            // not by every BLE sample / GPS event.
             if let lat = sample.latitude, let lon = sample.longitude {
                 // 카카오 단속 안내는 AppModel.onSample이 구동한다.
                 // 차가 다른 목적지를 들고 있으면 guidedDestination이 nil을 돌려준다(정리).
@@ -959,35 +953,13 @@ struct DashboardView: View {
             ? destination.placeName : nil
     }
 
-    // 전체 경로 상세는 화면을 펼쳤을 때만 읽기 전용 REST 조회를 한다.
+    // Opening/closing is only a presentation hint; the active journey owns the
+    // shared in-memory detail and ETA. Reopening never clears the cached route.
     private func refreshFinalRouteDetail() {
-        guard routePanelExpanded, scenePhase == .active,
-              let plan = model.autoSwitchDetailPlan else {
-            if finalDetailGuide.detailPlanID != nil || finalDetailGuide.guide != nil {
-                finalDetailGuide.clear()
-            }
-            return
-        }
-        let recent = model.lastPhoneLocation.flatMap { location -> CLLocation? in
-            guard Date().timeIntervalSince(location.timestamp) < 30,
-                  location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 else { return nil }
-            return location
-        }
-        let position: (lat: Double, lon: Double)
-        if let recent {
-            position = (recent.coordinate.latitude, recent.coordinate.longitude)
-        } else if model.isBLESampleFresh, let sample = model.lastSample,
-                  let lat = sample.latitude, let lon = sample.longitude {
-            position = (lat, lon)
-        } else {
-            return
-        }
-        finalDetailGuide.update(lat: position.lat, lon: position.lon,
-            destinationName: plan.destination.name,
-            destLat: plan.destination.latitude, destLon: plan.destination.longitude,
-            apiKey: model.kakaoKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey,
-            course: recent?.course ?? recentPhoneCourse, detailPlan: plan,
-            naver: model.naverCredentials)
+        let visible = routePanelExpanded && scenePhase == .active && model.autoSwitchDetailPlan != nil
+        finalDetailGuide.setDetailVisible(visible, apiKey: model.kakaoKey,
+            dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
+        if scenePhase == .active { model.refreshFinalDestinationETAIfNeeded() }
     }
 
     // MARK: 경로 상세 (분기 지점 · 휴게소 · 충전기)
@@ -1109,6 +1081,10 @@ struct DashboardView: View {
 
     /// 경로 상세가 비었을 때의 안내 문구(0.7.130: '휴게소만' 필터 문구 추가).
     private func detailEmptyMessage(_ guide: RouteGuide) -> String {
+        if guide.restInfoNote.contains("찾는 중") &&
+            (restOnlyActive || guide.upcomingSteps.isEmpty) {
+            return "휴게소 정보를 조회 중이에요"
+        }
         if restOnlyActive { return "남은 휴게소와 졸음쉼터가 없어요" }
         return guide.upcomingSteps.isEmpty && guide.restAreas.isEmpty
             ? "남은 분기점과 휴게소가 없어요"
@@ -1158,7 +1134,15 @@ struct DashboardView: View {
                     restOnlyFilterChip
                 }
                 Spacer(minLength: 8)
-                if let note = guide?.restInfoNote, !note.isEmpty {
+                if let plan = model.autoSwitchDetailPlan,
+                   finalDetailGuide.detailPlanID == plan.id,
+                   guide != nil, !finalDetailGuide.detailState.isEmpty {
+                    Text(finalDetailGuide.detailState)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } else if let note = guide?.restInfoNote, !note.isEmpty {
                     Text(note)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DriveTheme.textTertiary)
@@ -1215,7 +1199,9 @@ struct DashboardView: View {
 
             if items.isEmpty {
                 Text(guide.map { detailEmptyMessage($0) }
-                    ?? (finalDetailGuide.detailState.isEmpty ? "최종 목적지까지 경로 조회 중…" : finalDetailGuide.detailState))
+                    ?? (model.autoSwitchDetailPlan.map { finalDetailGuide.detailPlanID == $0.id } == true
+                        && !finalDetailGuide.detailState.isEmpty ? finalDetailGuide.detailState
+                        : "최종 목적지까지 경로 조회 중…"))
                     .font(.system(size: 17))
                     .foregroundStyle(DriveTheme.textSecondary)
                     .padding(.horizontal, 16)

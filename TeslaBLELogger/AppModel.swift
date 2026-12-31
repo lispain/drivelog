@@ -291,17 +291,18 @@ final class AppModel: ObservableObject {
         var priority: String
         /// 선택한 경로 제공자. 경로 상세도 ETA와 같은 제공자로 조회한다(0.8.30).
         var provider: RouteEngine
+        var allowProviderFallback: Bool
     }
 
     var autoSwitchDetailPlan: AutoSwitchDetailPlan? {
-        guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count - 1,
+        guard let requestKey = currentFinalETARequestKey, routeIndex < routeStops.count - 1,
               let final = routeStops.last else { return nil }
         let provider = routeProvider ?? routeEngine
         return AutoSwitchDetailPlan(
-            id: "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(routePriority)#\(provider.rawValue)",
+            id: requestKey,
             destination: final.place,
             waypoints: routeStops[routeIndex..<(routeStops.count - 1)].map(\.place),
-            priority: routePriority, provider: provider)
+            priority: routePriority, provider: provider, allowProviderFallback: routeProvider == nil)
     }
 
     // MARK: 자동 전환 경로 누적 거리·시간 (0.7.182)
@@ -374,7 +375,11 @@ final class AppModel: ObservableObject {
         if let eta = currentFinalDestinationETA() {
             let remaining = max(0, eta.etaDate.timeIntervalSinceNow)
             let ratio = eta.durationSeconds > 0 ? min(1.0, remaining / eta.durationSeconds) : 0
-            return (remaining, eta.distanceMeters * ratio)
+            let cached = RouteGuideService.finalDetail
+            // The distance and the maneuver list derive from the same provider response.
+            // While hidden, the service projects current position for this cheap summary.
+            let routeDistance = cached.detailPlanID == eta.requestKey ? cached.detailRemainingM : nil
+            return (remaining, routeDistance ?? eta.distanceMeters * ratio)
         }
         guard let afterM = autoSwitchAfterCurrentDistanceM else { return nil }
         let duration = max(0, guideDurationSec)
@@ -397,11 +402,7 @@ final class AppModel: ObservableObject {
         var etaDate: Date
     }
     @Published private(set) var finalDestinationETA: FinalDestinationETA?
-    private var finalETATask: Task<Void, Never>?
-    private var finalETALastAttemptAt = Date.distantPast
     private var finalETAKey: String?
-    /// 카카오내비 실시간 교통정보 갱신 주기(약 5분)에 맞춘 재조회 간격.
-    private static let finalETARefreshSeconds: TimeInterval = 300
     /// 조회 실패가 한 번 나도 바로 추정치로 떨어지지 않게 두는 유효 시간.
     private static let finalETAValidSeconds: TimeInterval = 600
     private static let etaClockFormatter: DateFormatter = {
@@ -433,72 +434,45 @@ final class AppModel: ObservableObject {
     var currentFinalETAIsEstimated: Bool { currentFinalDestinationETA() == nil }
 
     private func clearFinalDestinationETA() {
-        finalETATask?.cancel()
-        finalETATask = nil
         finalETAKey = nil
-        finalETALastAttemptAt = .distantPast
+        let detail = RouteGuideService.finalDetail
+        if detail.detailPlanID != nil || detail.guide != nil { detail.clear() }
         if finalDestinationETA != nil { finalDestinationETA = nil }
     }
 
-    /// 자동 전환 경로의 최종 목적지 ETA를 필요할 때만 조회한다.
-    /// 경로 시작·복원·routeIndex 변경 직후 1회, 그 뒤 5분(300초)마다 1회. autoSwitch가 꺼져 있으면 호출하지 않는다.
-    private func refreshFinalDestinationETAIfNeeded() {
-        guard let key = currentFinalETARequestKey, hasRouteProvider else {
+    /// One foreground/active-journey cache supplies both final ETA and detail.
+    /// The route service coalesces calls, retains same-plan data and owns timing.
+    func refreshFinalDestinationETAIfNeeded() {
+        guard let plan = autoSwitchDetailPlan else {
             clearFinalDestinationETA()
             return
         }
-        let priority = routePriority
-        if finalETAKey != key { clearFinalDestinationETA() }
-        let now = Date()
-        if finalETAKey == key, now.timeIntervalSince(finalETALastAttemptAt) < Self.finalETARefreshSeconds {
-            return
+        if finalETAKey != plan.id { clearFinalDestinationETA() }
+        guard let origin = finalETAOriginCoordinate() else { return }
+        finalETAKey = plan.id
+        let course = lastPhoneLocation.flatMap { location -> Double? in
+            guard Date().timeIntervalSince(location.timestamp) < 30, location.course >= 0 else { return nil }
+            return location.course
         }
-        guard let origin = finalETAOriginCoordinate(), let final = routeStops.last?.place else { return }
-        finalETAKey = key
-        finalETALastAttemptAt = now
-        // 지금 향하는 경유지부터 최종 목적지 직전까지 정확한 순서 그대로 보낸다.
-        let remainingWaypoints = routeStops[routeIndex..<(routeStops.count - 1)].map(\.place)
-        let originPlace = DestinationPlace(name: "현재 위치", roadAddress: "", lotAddress: "",
-                                           latitude: origin.lat, longitude: origin.lon)
-        let apiKey = kakaoKey
-        let selected = routeProvider
-        let preferred = selected ?? routeEngine
-        let naver = naverCredentials
-        let keyAtStart = key
-        let priorityLabel = Self.finalETAPriorityLabel(priority, provider: selected ?? preferred)
-        finalETATask?.cancel()
-        finalETATask = Task { [weak self] in
-            let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
-                origin: originPlace, waypoints: remainingWaypoints,
-                destination: final, apiKey: apiKey, priority: priority, preferred: preferred,
-                naver: naver, allowFallback: selected == nil)
-            guard !Task.isCancelled, let self else { return }
-            // Compare current identity too, not just the last scheduled request;
-            // a waypoint change can occur before the next timer refresh.
-            guard self.currentFinalETARequestKey == keyAtStart,
-                  self.finalETAKey == keyAtStart else { return }
-            switch outcome {
-            case .success(let route):
-                guard selected.map({ $0 == route.provider }) ?? true,
-                      route.durationSeconds.isFinite, route.durationSeconds >= 0,
-                      route.distanceMeters.isFinite, route.distanceMeters >= 0 else {
-                    self.appendLog("진단: 최종 목적지 ETA 응답 불일치/유효하지 않음 · 새 ETA 미반영")
-                    return
-                }
-                let fetchedAt = Date()
-                let eta = FinalDestinationETA(requestKey: keyAtStart,
-                                              provider: route.provider,
-                                              fetchedAt: fetchedAt,
-                                              durationSeconds: route.durationSeconds,
-                                              distanceMeters: route.distanceMeters,
-                                              etaDate: fetchedAt.addingTimeInterval(route.durationSeconds))
-                self.finalDestinationETA = eta
-                self.appendLog("진단: 최종 목적지 ETA · \(route.provider.label) 길찾기(\(priorityLabel)) · \(Self.kmText(route.distanceMeters)) · \(Int((route.durationSeconds / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
-            case .failed(let reason):
-                let providerLabel = selected?.label ?? "기본 제공자"
-                self.appendLog("진단: 최종 목적지 ETA 조회 실패 · \(providerLabel)(\(priorityLabel)) · \(reason) · 5분 뒤 다시 시도")
-            }
-        }
+        RouteGuideService.finalDetail.update(lat: origin.lat, lon: origin.lon,
+            destinationName: plan.destination.name, destLat: plan.destination.latitude,
+            destLon: plan.destination.longitude, apiKey: kakaoKey,
+            dataGoKrKey: UserDefaults.standard.string(forKey: DriveSettingsKey.dataGoKrKey) ?? "",
+            exDataKey: UserDefaults.standard.string(forKey: DriveSettingsKey.exDataKey) ?? "",
+            course: course, detailPlan: plan, naver: naverCredentials)
+    }
+
+    private func acceptFinalDetailETA(key: String, provider: RouteEngine, duration: Double, distance: Double) {
+        guard currentFinalETARequestKey == key, finalETAKey == key,
+              routeProvider.map({ $0 == provider }) ?? true,
+              duration.isFinite, duration >= 0, distance.isFinite, distance >= 0 else { return }
+        let fetchedAt = Date()
+        let eta = FinalDestinationETA(requestKey: key, provider: provider, fetchedAt: fetchedAt,
+                                      durationSeconds: duration, distanceMeters: distance,
+                                      etaDate: fetchedAt.addingTimeInterval(duration))
+        finalDestinationETA = eta
+        let priorityLabel = Self.finalETAPriorityLabel(routePriority, provider: provider)
+        appendLog("진단: 최종 목적지 ETA · \(provider.label) 길찾기(\(priorityLabel)) · \(Self.kmText(distance)) · \(Int((duration / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
     }
 
     /// 최종 목적지 ETA 조회의 출발지(현재 위치). 폰 GPS 최신 위치 우선, 없으면 차량 샘플 위치.
@@ -509,10 +483,12 @@ final class AppModel: ObservableObject {
             return (location.coordinate.latitude, location.coordinate.longitude)
         }
         if let location = locationManager.lastLocation,
-           Date().timeIntervalSince(location.timestamp) < 30 {
+           Date().timeIntervalSince(location.timestamp) < 30,
+           location.horizontalAccuracy >= 0, location.horizontalAccuracy <= 100 {
             return (location.coordinate.latitude, location.coordinate.longitude)
         }
-        if let sample = lastSample, let lat = sample.latitude, let lon = sample.longitude {
+        if let sample = lastSample, Date().timeIntervalSince(sample.locationDate ?? sample.date) < 30,
+           let lat = sample.latitude, let lon = sample.longitude {
             return (lat, lon)
         }
         return nil
@@ -946,6 +922,11 @@ final class AppModel: ObservableObject {
         routeEngine = RouteEngine(rawValue: UserDefaults.standard.string(forKey: "routeEngine") ?? "") ?? .kakao
         legs = recorder.legs
         recorder.vehicleName = vehicleName
+        let finalDetail = RouteGuideService.finalDetail
+        finalDetail.onLog = { [weak self] line in self?.appendLog(line) }
+        finalDetail.onDetailResult = { [weak self] key, provider, duration, distance in
+            self?.acceptFinalDetailETA(key: key, provider: provider, duration: duration, distance: distance)
+        }
 
         // 로그북·드라이브 상태가 바뀌면 이 모델을 보고 있는 화면도 다시 그린다.
         logbook.objectWillChange

@@ -478,11 +478,20 @@ struct ParsedRoute {
 final class RouteGuideService: ObservableObject {
     /// PiP 타이머처럼 대시보드 뷰 밖에서도 경로 안내(TBT·도착 정보)를 읽을 수 있게 공유한다.
     static let shared = RouteGuideService()
+    // AppModel owns refresh scheduling. The dashboard observes the same RAM cache
+    // even when its view is recreated, without affecting live SDK guidance.
+    static let finalDetail = RouteGuideService(detailOnly: true)
 
     // 최종 경로 상세는 읽기 전용. 실제 SDK 경로·카메라 필터·PiP/잠금화면에는 영향 없음.
     private let detailOnly: Bool
     private var detailFetchInFlight = false
     private var detailFetchTask: Task<Void, Never>?
+    private var detailVisible = false
+    private var detailRestSnapshot: ParsedRoute?
+    private var detailRestNeedsLoad = false
+    private var lastHiddenProjectionAt = Date.distantPast
+    private(set) var detailRemainingM: Double?
+    var onDetailResult: ((String, RouteEngine, Double, Double) -> Void)?
     @Published private(set) var detailState = "최종 목적지까지 경로 조회 중…"
     private(set) var detailPlanID: String?
 
@@ -558,7 +567,7 @@ final class RouteGuideService: ObservableObject {
             self.restSeeds = seeds
             self.restNote = note
             self.restVersion += 1
-            if let position = self.lastPosition {
+            if let position = self.lastPosition, !self.detailOnly || self.detailVisible || self.guide == nil {
                 self.publish(lat: position.lat, lon: position.lon)
             }
         }
@@ -617,10 +626,13 @@ final class RouteGuideService: ObservableObject {
         guard !detailOnly || detailPlan != nil else { return }
         // 경로 상세는 선택한 제공자 키만 있으면 된다(네이버 선택 시 카카오 키 불필요, 0.8.30).
         let detailProvider = detailPlan?.provider
-        let hasDetailKey = detailProvider == .naver ? (naver?.ready == true) : !apiKey.isEmpty
+        let hasKakao = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasNaver = naver?.ready == true
+        let hasPreferred = detailProvider == .naver ? hasNaver : hasKakao
+        let hasDetailKey = hasPreferred || (detailPlan?.allowProviderFallback == true && (hasKakao || hasNaver))
         guard detailOnly ? hasDetailKey : !apiKey.isEmpty else {
             if detailOnly {
-                if detailPlanID != detailPlan?.id || guide != nil { clear() }
+                if detailPlanID != detailPlan?.id || guide != nil || detailFetchInFlight { clear() }
                 detailPlanID = detailPlan?.id
                 let message = detailProvider == .naver ? "네이버 API 키가 필요해요" : "카카오 REST API 키가 필요해요"
                 if detailState != message { detailState = message }
@@ -672,6 +684,10 @@ final class RouteGuideService: ObservableObject {
             detailFetchTask = nil
             if detailOnly {
                 detailPlanID = detailPlan?.id
+                detailRemainingM = nil
+                lastHiddenProjectionAt = .distantPast
+                detailRestSnapshot = nil
+                detailRestNeedsLoad = false
                 detailState = "최종 목적지까지 경로 조회 중…"
             }
             guide = nil
@@ -695,15 +711,29 @@ final class RouteGuideService: ObservableObject {
         let sinceFetch = now.timeIntervalSince(lastFetch)
         var offRouteReroute = false
         var offRouteOffsetM = 0.0
-        if key == destinationKey, !polyline.isEmpty, !sdkActive, sinceFetch >= Self.offRouteCooldown {
-            let offset = polyline.project(lat: lat, lon: lon).offsetM
+        var detailOffset: Double?
+        var detailProjection: (alongM: Double, offsetM: Double)?
+        // Hidden distance/off-route projection runs at most every 5 seconds
+        // so a long path does not compete with the BLE/UI loop.
+        let detailProjectionDue = detailVisible || now.timeIntervalSince(lastHiddenProjectionAt) >= 5
+        let checkDeviation = detailOnly
+            ? (detailProjectionDue && RouteDetailSupport.shouldCheckDeviation(elapsed: sinceFetch, visible: detailVisible))
+            : sinceFetch >= Self.offRouteCooldown
+        if key == destinationKey, !polyline.isEmpty, !sdkActive, checkDeviation {
+            let projection = polyline.project(lat: lat, lon: lon)
+            let offset = projection.offsetM
+            if detailOnly { detailOffset = offset; detailProjection = projection }
             if offset >= Self.offRouteDistanceM {
                 offRouteReroute = true
                 offRouteOffsetM = offset
             }
         }
-        if key != destinationKey || ((!detailOnly || !detailFetchInFlight)
-            && (moved > 300 || sinceFetch > 30 || offRouteReroute)) {
+        let shouldFetch = detailOnly
+            ? RouteDetailSupport.shouldRefresh(keyChanged: key != destinationKey, inFlight: detailFetchInFlight,
+                hasRoute: !polyline.isEmpty, elapsed: sinceFetch, movedM: moved,
+                offsetM: detailOffset, visible: detailVisible)
+            : (key != destinationKey || moved > 300 || sinceFetch > 30 || offRouteReroute)
+        if shouldFetch {
             if offRouteReroute, moved <= 300, sinceFetch <= 30 {
                 onLog?("진단: 경로선 이탈 \(Int(offRouteOffsetM))m · \(String(format: "%.1f", sinceFetch))초 만에 재탐색")
             }
@@ -711,6 +741,9 @@ final class RouteGuideService: ObservableObject {
                 guard let at = lastCourseAt,
                       now.timeIntervalSince(at) <= Self.courseFreshSeconds else { return nil }
                 return min(360, max(0, Int(value.rounded())))
+            }
+            if detailOnly, guide != nil, detailOffset.map({ $0 >= (detailVisible ? 75 : 100) }) == true {
+                detailState = "경로 이탈 · 갱신 중"
             }
             destinationKey = key
             lastFetch = now
@@ -721,7 +754,37 @@ final class RouteGuideService: ObservableObject {
                        exDataKey: exDataKey, originAngle: angle, key: key, detailPlan: detailPlan,
                        naver: naver)
         }
-        publish(lat: lat, lon: lon, resync: positionResync)
+        if !detailOnly || detailVisible || guide == nil {
+            publish(lat: lat, lon: lon, resync: positionResync)
+        } else if detailProjectionDue, !polyline.isEmpty {
+            // No full timeline reconstruction while hidden. Keep only distance current.
+            let projected = detailProjection ?? polyline.project(lat: lat, lon: lon)
+            lastHiddenProjectionAt = now
+            detailRemainingM = max(0, baseRemainingM - max(0, projected.alongM - baseAlongM))
+        }
+    }
+
+    /// Visibility controls only rest/charger enrichment and painting, never the
+    /// route cache or its in-flight request. Closing/reopening has no API cost.
+    func setDetailVisible(_ visible: Bool, apiKey: String, dataGoKrKey: String, exDataKey: String) {
+        guard detailOnly else { return }
+        let changed = visible != detailVisible
+        detailVisible = visible
+        guard visible else { return }
+        if changed {
+            if let position = lastPosition { publish(lat: position.lat, lon: position.lon) }
+            loadDetailRestIfNeeded(apiKey: apiKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
+            restService.refreshStatusesIfNeeded(dataGoKrKey: dataGoKrKey)
+        }
+    }
+
+    private func loadDetailRestIfNeeded(apiKey: String, dataGoKrKey: String, exDataKey: String) {
+        guard detailOnly, detailVisible, detailRestNeedsLoad,
+              let parsed = detailRestSnapshot, let key = detailPlanID else { return }
+        detailRestNeedsLoad = false
+        restService.load(routeKey: key, polyline: parsed.polyline, roadSegments: parsed.roadSegments,
+                         guideRestPoints: parsed.restPoints, kakaoKey: apiKey,
+                         dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
     }
 
     /// 경로 상세를 펼칠 때 휴게소 충전 상태를 새로 받아 온다 (1분에 한 번).
@@ -735,6 +798,10 @@ final class RouteGuideService: ObservableObject {
         detailFetchTask?.cancel()
         detailFetchTask = nil
         detailPlanID = nil
+        detailRemainingM = nil
+        lastHiddenProjectionAt = .distantPast
+        detailRestSnapshot = nil
+        detailRestNeedsLoad = false
         if detailOnly { detailState = "최종 목적지까지 경로 조회 중…" }
         sdkActive = false
         guide = nil
@@ -770,20 +837,35 @@ final class RouteGuideService: ObservableObject {
         if detailOnly { detailFetchInFlight = true }
         let task = Task {
             let parsed: ParsedRoute?
+            var actualProvider: RouteEngine?
             if let detailPlan, detailOnly {
-                parsed = await Self.requestFullDetail(lat: lat, lon: lon,
-                    stops: detailPlan.waypoints + [detailPlan.destination],
-                    apiKey: apiKey, priority: detailPlan.priority, originAngle: originAngle,
-                    provider: detailPlan.provider, naver: naver)
+                var candidate: ParsedRoute?
+                let providers = RouteProviderPolicy.candidates(preferred: detailPlan.provider,
+                    alternate: detailPlan.provider == .naver ? .kakao : .naver,
+                    allowFallback: detailPlan.allowProviderFallback) {
+                        $0 == .naver ? (naver?.ready == true) : !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                for provider in providers {
+                    guard !Task.isCancelled else { return }
+                    candidate = await Self.requestFullDetail(lat: lat, lon: lon,
+                        stops: detailPlan.waypoints + [detailPlan.destination],
+                        apiKey: apiKey, priority: detailPlan.priority, originAngle: originAngle,
+                        provider: provider, naver: naver)
+                    if candidate != nil { actualProvider = provider; break }
+                }
+                parsed = candidate
             } else {
                 parsed = await Self.requestRoute(lat: lat, lon: lon, destLat: destLat,
                     destLon: destLon, apiKey: apiKey, originAngle: originAngle)
             }
-            guard self.requestedKey == key, self.fetchGeneration == generation else { return }
+            guard !Task.isCancelled, self.requestedKey == key, self.fetchGeneration == generation else { return }
             if detailOnly {
                 detailFetchInFlight = false
                 detailFetchTask = nil
-                detailState = parsed == nil ? "최종 목적지 경로를 불러오지 못했어요 · 다시 조회할게요" : ""
+                detailState = parsed == nil
+                    ? (guide == nil ? "최종 목적지 경로를 불러오지 못했어요 · 다시 조회할게요"
+                       : "경로 갱신 실패 · 마지막 조회 정보")
+                    : ""
                 if let detailPlan {
                     if let parsed {
                         onLog?("진단: 최종 경로 상세 · 남은 경유지 \(detailPlan.waypoints.count)개 · 안내 지점 \(parsed.steps.count)개 · \(Int(parsed.remainingM))m")
@@ -802,7 +884,12 @@ final class RouteGuideService: ObservableObject {
             // 주행 중 재탐색으로 경로선이 현위치 기준으로 바뀌면(0.7.130) 예전 경로선에서 계산한
             // 휴게소 alongM은 새 경로선 기준과 어긋나 거리가 뻥튀기된다. 남은 휴게소를 새 경로선에
             // 즉시 재투영하고(700m 넘게 벗어난 휴게소는 제외) alongM 순으로 다시 정렬한다.
-            if !self.restSeeds.isEmpty {
+            if self.detailOnly && !self.detailVisible {
+                self.restSeeds = []
+                self.restNote = ""
+                self.restService.clear()
+                self.restVersion += 1
+            } else if !self.restSeeds.isEmpty {
                 self.restSeeds = self.restSeeds.compactMap { seed in
                     let projection = parsed.polyline.project(lat: seed.latitude, lon: seed.longitude)
                     guard projection.offsetM < 700 else { return nil }
@@ -817,11 +904,21 @@ final class RouteGuideService: ObservableObject {
             } else {
                 self.publish(lat: lat, lon: lon)
             }
-            self.restService.load(routeKey: key, polyline: parsed.polyline,
-                                  roadSegments: parsed.roadSegments,
-                                  guideRestPoints: parsed.restPoints, kakaoKey: apiKey,
-                                  dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
+            if self.detailOnly {
+                self.detailRestSnapshot = parsed
+                self.detailRestNeedsLoad = true
+                if let actualProvider {
+                    self.onDetailResult?(key, actualProvider, parsed.durationSec, parsed.remainingM)
+                }
+                self.loadDetailRestIfNeeded(apiKey: apiKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
+            } else {
+                self.restService.load(routeKey: key, polyline: parsed.polyline,
+                                      roadSegments: parsed.roadSegments,
+                                      guideRestPoints: parsed.restPoints, kakaoKey: apiKey,
+                                      dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
+            }
         }
+        if detailOnly { detailFetchTask = task }
     }
 
     nonisolated private static func requestRoute(lat: Double, lon: Double, destLat: Double, destLon: Double,
@@ -834,35 +931,54 @@ final class RouteGuideService: ObservableObject {
             return await requestNaverRoute(lat: lat, lon: lon, destLat: destLat, destLon: destLon,
                                            waypoints: waypoints, priority: priority, naver: naver)
         }
-        var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
-        // origin 형식 3 `${x},${y},angle=${deg}` — 출발지 초기 진행 방향(0=북, 시계방향, 0~360).
-        // 각도가 없으면 기존 형식(`${x},${y}`) 그대로 보낸다.
-        var originValue = "\(lon),\(lat)"
-        if let originAngle { originValue += ",angle=\(originAngle)" }
         let options = RouteDetailSupport.requestOptions(priority: priority)
-        var items = [
-            URLQueryItem(name: "origin", value: originValue),
-            URLQueryItem(name: "destination", value: "\(destLon),\(destLat)"),
-            URLQueryItem(name: "priority", value: options.priority),
-            URLQueryItem(name: "summary", value: "false"),
-        ]
-        if !waypoints.isEmpty {
-            items.append(URLQueryItem(name: "waypoints",
-                value: waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: "|")))
+        var request: URLRequest
+        if waypoints.count > 5 {
+            guard waypoints.count <= 30,
+                  let url = URL(string: "https://apis-navi.kakaomobility.com/v1/waypoints/directions") else { return nil }
+            var body: [String: Any] = [
+                "origin": ["x": lon, "y": lat],
+                "destination": ["x": destLon, "y": destLat],
+                "waypoints": waypoints.map { ["name": $0.name, "x": $0.longitude, "y": $0.latitude] },
+                "priority": options.priority, "summary": false
+            ]
+            if let avoid = options.avoid { body["avoid"] = [avoid] }
+            guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+            request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = payload
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else {
+            var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
+            // GET origin supports vehicle heading.
+            var originValue = "\(lon),\(lat)"
+            if let originAngle { originValue += ",angle=\(originAngle)" }
+            var items = [
+                URLQueryItem(name: "origin", value: originValue),
+                URLQueryItem(name: "destination", value: "\(destLon),\(destLat)"),
+                URLQueryItem(name: "priority", value: options.priority),
+                URLQueryItem(name: "summary", value: "false")
+            ]
+            if !waypoints.isEmpty {
+                items.append(URLQueryItem(name: "waypoints",
+                    value: waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: "|")))
+            }
+            if let avoid = options.avoid { items.append(URLQueryItem(name: "avoid", value: avoid)) }
+            components.queryItems = items
+            guard let url = components.url else { return nil }
+            request = URLRequest(url: url)
         }
-        if let avoid = options.avoid { items.append(URLQueryItem(name: "avoid", value: avoid)) }
-        components.queryItems = items
-        guard let url = components.url else { return nil }
-        var request = URLRequest(url: url)
         request.setValue("KakaoAK \(apiKey)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 10
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let routes = json["routes"] as? [[String: Any]],
               let route = routes.first,
               (route["result_code"] as? Int) == 0,
               let summary = route["summary"] as? [String: Any],
-              let sections = route["sections"] as? [[String: Any]] else { return nil }
+              let sections = route["sections"] as? [[String: Any]],
+              sections.count >= waypoints.count + 1 else { return nil }
 
         var polyline = RoutePolyline()
         var steps: [RoutePlannedStep] = []
@@ -927,6 +1043,7 @@ final class RouteGuideService: ObservableObject {
         }
         let remaining = (summary["distance"] as? NSNumber)?.doubleValue ?? polyline.totalM
         let duration = (summary["duration"] as? NSNumber)?.doubleValue ?? 0
+        guard remaining.isFinite, remaining >= 0, duration.isFinite, duration >= 0 else { return nil }
         return ParsedRoute(polyline: polyline, steps: resolved, restPoints: restPoints,
                            roadSegments: roadSegments,
                            remainingM: remaining, durationSec: duration)
@@ -958,6 +1075,18 @@ final class RouteGuideService: ObservableObject {
         }
         polyline.rebuild()
         guard !polyline.isEmpty else { return nil }
+        var startIndex = 0
+        for stop in waypoints {
+            guard let nearest = polyline.points.indices.dropFirst(startIndex).min(by: {
+                let a = polyline.points[$0], b = polyline.points[$1]
+                return pow(a.lat - stop.latitude, 2) + pow(a.lon - stop.longitude, 2)
+                    < pow(b.lat - stop.latitude, 2) + pow(b.lon - stop.longitude, 2)
+            }) else { return nil }
+            let point = polyline.points[nearest]
+            guard GeoMath.distanceM(lat1: point.lat, lon1: point.lon,
+                                    lat2: stop.latitude, lon2: stop.longitude) < 250 else { return nil }
+            startIndex = nearest
+        }
         var steps: [RoutePlannedStep] = []
         for guide in route.guide ?? [] where alongByIndex.indices.contains(guide.pointIndex) {
             let pair = route.path[guide.pointIndex]
@@ -983,8 +1112,8 @@ final class RouteGuideService: ObservableObject {
                            durationSec: route.summary.duration / 1000)
     }
 
-    /// 남은 정차지를 순서대로 모두 포함한다. 5개를 초과하는 경유지는
-    /// 여러 요청으로 나누고 누적거리를 연결한다. 어느 구간이 실패해도 반쪽 경로를 표시하지 않는다.
+    /// Include all remaining stops in order, using the provider's multi-waypoint
+    /// endpoint first. Chunk only beyond that provider's native maximum.
     nonisolated private static func requestFullDetail(lat: Double, lon: Double,
         stops: [DestinationPlace], apiKey: String, priority: String,
         originAngle: Int?, provider: RouteEngine = .kakao,
@@ -998,7 +1127,8 @@ final class RouteGuideService: ObservableObject {
         var remaining = 0.0
         var duration = 0.0
         var offset = 0.0
-        for (index, chunk) in RouteDetailSupport.chunks(stops).enumerated() {
+        let maxWaypoints = provider == .naver ? 15 : 30
+        for (index, chunk) in RouteDetailSupport.chunks(stops, maxWaypoints: maxWaypoints).enumerated() {
             guard !Task.isCancelled, let end = chunk.last,
                   let leg = await requestRoute(lat: origin.lat, lon: origin.lon,
                     destLat: end.latitude, destLon: end.longitude, apiKey: apiKey,
@@ -1028,7 +1158,8 @@ final class RouteGuideService: ObservableObject {
             origin = (lat: end.latitude, lon: end.longitude)
         }
         combined.rebuild()
-        guard !combined.isEmpty else { return nil }
+        guard !combined.isEmpty, remaining.isFinite, remaining >= 0,
+              duration.isFinite, duration >= 0 else { return nil }
         return ParsedRoute(polyline: combined, steps: combinedSteps, restPoints: combinedRest,
             roadSegments: combinedRoads, remainingM: remaining, durationSec: duration)
     }
@@ -1055,6 +1186,7 @@ final class RouteGuideService: ObservableObject {
 
         let consumed = max(0, alongM - baseAlongM)
         let remaining = max(0, baseRemainingM - consumed)
+        if detailOnly { detailRemainingM = remaining }
         let duration = baseRemainingM > 1 ? baseDurationSec * (remaining / baseRemainingM) : 0
 
         var areas: [RouteRestArea] = []
