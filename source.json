@@ -14,7 +14,7 @@
           "date": "2026-12-31T14:43:29Z",
           "size": 38454522,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 263 · 4feef4c\n• 경유지 최소화 및 휴게소 순서 삽입·정보 정확도 개선 (0.8.36/263)",
+          "localizedDescription": "테스트 · 빌드 263 · 4feef4c\n• 15km 간격 강제 핀 제거, 필수 분기 위주 보강 및 불필요한 자동 경유지 제거 재검증\n• 휴게소 별칭·노선·방면 대조로 중복 제거, 충전기 정보 미확인·부분 상태 구분\n• 출발 전에도 휴게소만 보기 가능, 이름·거리 가독성 개선\n• 휴게소 추가 시 남은 경로 순서에 자동 삽입, 기존 차량 안내·경유지 유지 및 실제 정차 확인 후 다음 목적지 전환\n• 동일 경로 휴게소 캐시 재사용 및 중복 길찾기 요청 방지",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52982759987/DriveLog-unsigned.ipa"
         },
         {
