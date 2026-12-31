@@ -14,7 +14,7 @@
           "date": "2026-12-31T05:40:33Z",
           "size": 38353099,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 256 · 7d2fad4\n• Read test version from version.txt\n• Route popup candidate colors and full-route map fit (0.8.29, build 256)",
+          "localizedDescription": "테스트 · 빌드 256\n• 카카오 노란색·네이버 초록색 후보 색상, 전체 경로 보이게 지도 맞춤",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52908618401/DriveLog-unsigned.ipa"
         },
         {
