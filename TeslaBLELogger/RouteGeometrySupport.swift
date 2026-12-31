@@ -228,6 +228,16 @@ enum RouteGeometrySupport {
         return selected
     }
 
+    /// Try removing redundant automatic pins in reverse order, but never remove
+    /// the only pin covering a known alternative. Caller must revalidate geometry,
+    /// duration, remaining pin proximity and applicable tolls before accepting.
+    static func removableBranchIndices(_ candidates: [BranchCandidate]) -> [Int] {
+        let required = Set(candidates.flatMap(\.requirements))
+        return candidates.indices.reversed().filter { index in
+            Set(candidates.indices.filter { $0 != index }.flatMap { candidates[$0].requirements }) == required
+        }
+    }
+
     /// Interpolate on the selected polyline, not the nearest (possibly sparse) vertex.
     /// Caller may reuse this for turn checks and candidate/previous-anchor separation.
     static func point(at alongM: Double, in points: [Point]) -> Point? {

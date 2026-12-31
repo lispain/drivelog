@@ -1,5 +1,11 @@
 # Drive Log progress
 
+## 2026-12-31 KST — 최소 경유지·휴게소 경로 순서 개선 (0.8.36/263)
+- Base c40315f. 자동 분기 핀의 15km 강제 보강 제거, 실제 경로 이탈·필수 분기 위주 재검증 및 검증된 여분 핀 제거. 기존 수동 정차지는 그대로 유지.
+- 남은 경로의 순서가 검증된 휴게소만 현재 자동전환 그룹에 삽입. 이미 전송한 경유지·재시도·기존 기록과 차계부 양식 유지, 실제 휴게소 정차 후 다음 안내. 모호한 경로/중복/옛 팝업은 거부.
+- 경로 상세 휴게소 필터는 출발 전부터 사용 가능. 이름·거리 표시 개선, 동일 시설과 데이터 미확인 처리 개선, 겹친 경로 요청 및 중복 휴게소 조회 방지.
+- 합성 회귀 테스트 추가; iOS CI/IPA/SideStore 검증은 이후 확인. 실차 검증 필요. Main/Waypoint/차계부 양식/BLE 수집 변경 없음.
+
 ## 2026-12-31 KST — full route detail cache and ETA sharing (0.8.35/262)
 - Base 8d7c64f. Active auto-switch journey prefetches a single in-memory full-route snapshot; ETA and maneuver list share the response and provider. Dashboard visibility no longer invalidates the cache or cancels valid requests. Hidden refresh 5min or bounded deviation; visible refresh on movement/time/deviation. Same-plan refresh failure retains marked last result; new journey/remaining stop index cancels previous task and resets.
 - Use Kakao multi-waypoint POST for 6–30 vias and NAVER Directions15 for 6–15; split only beyond provider limits. Rest/charger enrichment deferred until panel visible. Live SDK/TBT, navigation commands, BLE, main untouched.

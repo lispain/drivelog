@@ -464,8 +464,10 @@ struct DashboardView: View {
     /// 경로 상세 목록은 안내 지점 구성이 바뀔 때만 다시 거르고, 평소 렌더에서는
     /// 캐시된 선택 id에 최신 거리·충전기 정보만 입혀 쓴다(0.7.185).
     @State private var detailTimelineCache = DetailTimelineCache()
-    /// 고속도로 진입 중일 때만 보이는 '휴게소만' 토글(0.7.130). 켜면 분기점을 빼고 휴게소·졸음쉼터만 보인다.
+    /// 경로 상세에서 언제든 휴게소·졸음쉼터만 표시한다.
     @State private var restOnlyFilter = false
+    @State private var restInsertionError = false
+    @State private var restInsertionErrorText = ""
     /// 단속 경고 깜빡임의 켜짐/꺼짐 토글(애니메이션 반복용).
     @State private var cameraPulseOn = false
     /// 계기판 배터리 칸의 표시 상태(0 현재 · 1 도착 예상 + 가로 게이지).
@@ -562,6 +564,9 @@ struct DashboardView: View {
                 batteryStopOffset = -1
             }
         }
+        .alert("휴게소 경유지 추가", isPresented: $restInsertionError) {
+            Button("확인", role: .cancel) { }
+        } message: { Text(restInsertionErrorText) }
         .onDisappear {
             // 다른 탭·화면으로 옮겨 가면 배터리를 아끼도록 바로 되돌린다.
             ScreenAwakeController.shared.setDashboardVisible(false)
@@ -625,10 +630,6 @@ struct DashboardView: View {
                 batteryStopOffset = -1
                 lastVisibleArrivalPercent = nil
             }
-        }
-        .onChange(of: kakaoSafety.isOnHighway) { onHighway in
-            // 고속도로에서 벗어나면 '휴게소만' 토글을 숨기고 필터도 풀어 둔다(0.7.130).
-            if !onHighway { restOnlyFilter = false }
         }
         .onChange(of: model.lastPhoneLocation?.timestamp) { _ in
             // BLE 샘플이 멈춰도 폰 GPS로 경로안내가 계속 전진하게 한다.
@@ -963,8 +964,8 @@ struct DashboardView: View {
     }
 
     // MARK: 경로 상세 (분기 지점 · 휴게소 · 충전기)
-    /// 고속도로 진입 중에 켠 '휴게소만' 필터가 실제로 적용되는지(0.7.130).
-    private var restOnlyActive: Bool { restOnlyFilter && kakaoSafety.isOnHighway }
+    /// 현재 휴게소만 필터 적용 여부.
+    private var restOnlyActive: Bool { restOnlyFilter }
 
     /// 이 휴게소 카드가 충전기 정보(브랜드 줄·자리표시 타일·상태 문구)를 그리는지.
     /// 졸음쉼터는 충전기가 매칭된 경우에만 충전기 정보를 보여 주고, 아니면 이름·거리·부제만 보여 준다(0.7.130).
@@ -1073,9 +1074,7 @@ struct DashboardView: View {
                   restAreaShowsChargers(area) else { return false }
             let chargers = area.chargers
             if !chargers.brands.isEmpty { return true }
-            if chargers.dataAvailable { return chargers.hasAnyConnector }
-            // 데이터를 못 받은 일반 휴게소는 NACS·DC콤보 자리표시 타일을 그린다.
-            return true
+            return chargers.dataAvailable && chargers.hasAnyConnector
         }
     }
 
@@ -1085,13 +1084,16 @@ struct DashboardView: View {
             (restOnlyActive || guide.upcomingSteps.isEmpty) {
             return "휴게소 정보를 조회 중이에요"
         }
-        if restOnlyActive { return "남은 휴게소와 졸음쉼터가 없어요" }
+        if restOnlyActive {
+            if guide.restInfoNote.contains("없어요") { return "정방향으로 확인된 남은 휴게소와 졸음쉼터가 없어요" }
+            return guide.restInfoNote.isEmpty ? "휴게소 정보를 조회 중이에요" : "휴게소 정보를 확인하지 못했어요"
+        }
         return guide.upcomingSteps.isEmpty && guide.restAreas.isEmpty
             ? "남은 분기점과 휴게소가 없어요"
             : "경로를 받아오면 분기점과 휴게소가 여기에 보여요"
     }
 
-    /// 고속도로 진입 중에만 헤더 옆에 보이는 '휴게소만' 토글 칩(0.7.130).
+    /// 경로 상세 헤더의 '휴게소만' 토글 칩.
     private var restOnlyFilterChip: some View {
         Button {
             withAnimation(.easeInOut(duration: 0.18)) { restOnlyFilter.toggle() }
@@ -1119,7 +1121,7 @@ struct DashboardView: View {
         let showChargerLegend = showsRestChargerLegend(items)
         return VStack(alignment: .leading, spacing: 0) {
             // 헤더의 제목·접기를 누르면 바로 접힌다(상단 목적지 카드의 '접기'와 같은 동작).
-            // 고속도로 진입 중에는 제목 옆에 '휴게소만' 토글 칩을 띄운다(0.7.130).
+            // 고속도로 진입 전에도 휴게소만 필터를 사용할 수 있다.
             HStack(spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.25)) { routePanelExpanded = false }
@@ -1130,25 +1132,8 @@ struct DashboardView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                if kakaoSafety.isOnHighway {
-                    restOnlyFilterChip
-                }
+                restOnlyFilterChip
                 Spacer(minLength: 8)
-                if let plan = model.autoSwitchDetailPlan,
-                   finalDetailGuide.detailPlanID == plan.id,
-                   guide != nil, !finalDetailGuide.detailState.isEmpty {
-                    Text(finalDetailGuide.detailState)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(DriveTheme.textTertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                } else if let note = guide?.restInfoNote, !note.isEmpty {
-                    Text(note)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(DriveTheme.textTertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
                 Button {
                     withAnimation(.easeInOut(duration: 0.25)) { routePanelExpanded = false }
                 } label: {
@@ -1165,7 +1150,26 @@ struct DashboardView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 10)
+            .padding(.bottom, 8)
+            Group {
+                if let plan = model.autoSwitchDetailPlan,
+                   finalDetailGuide.detailPlanID == plan.id,
+                   guide != nil, !finalDetailGuide.detailState.isEmpty {
+                    Text(finalDetailGuide.detailState)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } else if let note = guide?.restInfoNote, !note.isEmpty {
+                    Text(note)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textTertiary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
 
             if let finalName {
                 Text("최종 목적지 · \(finalName)")
@@ -1274,8 +1278,30 @@ struct DashboardView: View {
     /// 기본 선택은 '경유지로 추가'이고, 지금 최종 목적지가 있으면 그대로 두고 앞에 끼운다.
     /// 확정하면 앱 내비 목적지·경유지·주행기록과 내비 경로(KNTrip)에 업무용/개인용까지 포함해 반영한다.
     private func presentRestAreaWaypointPrompt(_ restArea: RouteRestArea) {
+        guard restArea.hasVerifiedEntry else {
+            restInsertionErrorText = "이 휴게소는 실제 진입 위치가 확인되지 않았어요. 목적지 검색에서 정확한 장소를 확인해 주세요."
+            restInsertionError = true
+            return
+        }
         let place = DestinationPlace(name: restArea.name, roadAddress: "", lotAddress: "",
                                      latitude: restArea.latitude, longitude: restArea.longitude)
+        if let plan = model.autoSwitchDetailPlan {
+            guard let insertion = finalDetailGuide.restInsertionIndex(restArea, plan: plan),
+                  let prompt = model.activeRestStopPrompt(place: place, facilityID: restArea.id,
+                        planID: plan.id, remainingInsertionIndex: insertion) else {
+                restInsertionErrorText = "현재 경로 또는 휴게소 진입 위치를 확인할 수 없어요. 경로를 갱신한 후 안전하게 정차한 상태에서 다시 시도해 주세요."
+                restInsertionError = true
+                return
+            }
+            kakaoSafety.naviRoutePrompt = prompt
+            return
+        }
+        // Already-sent vehicle batch is not a mutable local queue.
+        if model.activeRouteIsBatch {
+            restInsertionErrorText = "일괄 전송한 차량 경로는 여기서 변경하지 않아요. 정차 후 목적지 화면에서 경유지를 수정해 주세요."
+            restInsertionError = true
+            return
+        }
         kakaoSafety.naviRoutePrompt = NaviPlacePrompt(
             place: place, suggestedRole: .waypoint,
             currentGoal: latestDestination()?.place, kind: .place,
@@ -1303,15 +1329,18 @@ struct DashboardView: View {
             Text(item.title)
                 .font(.system(size: 23, weight: .heavy))
                 .foregroundStyle(DriveTheme.textPrimary)
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
+                .lineLimit(isRestArea ? 3 : 2)
+                .minimumScaleFactor(0.8)
+                .layoutPriority(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             Text(distanceText(item.distanceM))
                 .font(.system(size: 22, weight: .heavy))
                 .foregroundStyle(DriveTheme.textPrimary)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
 
             if isRestArea {
                 Image(systemName: "plus.circle.fill")
@@ -1345,6 +1374,13 @@ struct DashboardView: View {
             }
 
             if isRestArea {
+                if !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textSecondary)
+                        .lineLimit(2)
+                        .padding(.top, 6)
+                }
                 if let restArea, restAreaShowsChargers(restArea) {
                     Rectangle()
                         .fill(Color.white.opacity(0.12))
@@ -1359,17 +1395,6 @@ struct DashboardView: View {
                             .foregroundStyle(DriveTheme.textTertiary)
                             .padding(.top, 6)
                     }
-                } else if !item.subtitle.isEmpty {
-                    // 충전기가 매칭되지 않은 졸음쉼터(0.7.130): 자리표시 타일·상태 문구 없이
-                    // 방면 부제(노선 · 방면 또는 졸음쉼터)만 깔끔하게 보여 준다.
-                    HStack(spacing: 8) {
-                        Text(item.subtitle)
-                            .font(.system(size: 17))
-                            .foregroundStyle(DriveTheme.textSecondary)
-                            .lineLimit(2)
-                        Spacer(minLength: 8)
-                    }
-                    .padding(.top, 6)
                 }
             } else if !item.subtitle.isEmpty {
                 HStack(spacing: 8) {
@@ -1415,8 +1440,9 @@ struct DashboardView: View {
                             .foregroundStyle(DriveTheme.textTertiary)
                     }
                 } else {
-                    chargerTile(icon: .nacs, label: "NACS", count: nil, placeholder: true)
-                    chargerTile(icon: .dcCombo, label: "DC콤보", count: nil, placeholder: true)
+                    Text("충전기 정보 미확인")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(DriveTheme.textTertiary)
                 }
                 Spacer(minLength: 0)
             }
@@ -2105,7 +2131,7 @@ struct DashboardView: View {
               Date().timeIntervalSince(latest.sentAt) < 12 * 3600 else { return nil }
         return model.sendRecords
             .filter { $0.groupId == latest.groupId }
-            .max { $0.stopIndex < $1.stopIndex }
+            .max { a, b in a.stopIndex == b.stopIndex ? a.sentAt < b.sentAt : a.stopIndex < b.stopIndex }
     }
 
     /// 목적지를 보낸 직후에는 차의 routeDestination이 아직 이전 값일 수 있어

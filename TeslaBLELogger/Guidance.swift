@@ -114,7 +114,7 @@ struct RoutePolyline {
     var isEmpty: Bool { points.count < 2 }
 
     /// 점을 경로선에 투영해 (경로 시작부터의 거리, 경로선에서 떨어진 거리)를 구한다.
-    func project(lat: Double, lon: Double) -> (alongM: Double, offsetM: Double) {
+    func project(lat: Double, lon: Double, within range: ClosedRange<Double>? = nil) -> (alongM: Double, offsetM: Double) {
         guard !isEmpty, cumulative.count == points.count else {
             return (0, .greatestFiniteMagnitude)
         }
@@ -123,6 +123,8 @@ struct RoutePolyline {
         var bestAlong = 0.0
         var bestOffset = Double.greatestFiniteMagnitude
         for index in 1..<points.count {
+            let segmentStart = cumulative[index - 1], segmentEnd = cumulative[index]
+            if let range, segmentEnd < range.lowerBound || segmentStart > range.upperBound { continue }
             let a = points[index - 1]
             let b = points[index]
             let ax = (a.lon - lon) * metersPerDegLon, ay = (a.lat - lat) * metersPerDegLat
@@ -132,6 +134,11 @@ struct RoutePolyline {
             var t = 0.0
             if lengthSquared > 0 {
                 t = max(0, min(1, -(ax * dx + ay * dy) / lengthSquared))
+            }
+            if let range, segmentEnd > segmentStart {
+                let lower = max(0, (range.lowerBound - segmentStart) / (segmentEnd - segmentStart))
+                let upper = min(1, (range.upperBound - segmentStart) / (segmentEnd - segmentStart))
+                t = max(lower, min(upper, t))
             }
             let px = ax + dx * t, py = ay + dy * t
             let offset = (px * px + py * py).squareRoot()
@@ -470,6 +477,8 @@ struct ParsedRoute {
     var steps: [RoutePlannedStep]
     var restPoints: [RouteRestPoint]
     var roadSegments: [RouteRoadSegment] = []
+    // Provider-verified cumulative end positions of each ordered stop leg. Empty means ambiguous.
+    var legEndsM: [Double] = []
     var remainingM: Double
     var durationSec: Double
 }
@@ -485,6 +494,7 @@ final class RouteGuideService: ObservableObject {
     // 최종 경로 상세는 읽기 전용. 실제 SDK 경로·카메라 필터·PiP/잠금화면에는 영향 없음.
     private let detailOnly: Bool
     private var detailFetchInFlight = false
+    private var normalFetchInFlight = false
     private var detailFetchTask: Task<Void, Never>?
     private var detailVisible = false
     private var detailRestSnapshot: ParsedRoute?
@@ -530,7 +540,17 @@ final class RouteGuideService: ObservableObject {
     private var fetchGeneration = 0
 
     private var polyline = RoutePolyline()
+    private var projectedPosition: (lat: Double, lon: Double, alongM: Double, offsetM: Double)?
+    private func projectPosition(lat: Double, lon: Double) -> (alongM: Double, offsetM: Double) {
+        if let cached = projectedPosition, cached.lat == lat, cached.lon == lon {
+            return (cached.alongM, cached.offsetM)
+        }
+        let p = polyline.project(lat: lat, lon: lon)
+        projectedPosition = (lat, lon, p.alongM, p.offsetM)
+        return p
+    }
     private var steps: [RoutePlannedStep] = []
+    private var legEndsM: [Double] = []
     private var restSeeds: [RestAreaSeed] = []
     private var restNote = ""
     private var destinationName = ""
@@ -680,6 +700,7 @@ final class RouteGuideService: ObservableObject {
         if key != destinationKey {
             fetchGeneration += 1
             detailFetchInFlight = false
+            normalFetchInFlight = false
             detailFetchTask?.cancel()
             detailFetchTask = nil
             if detailOnly {
@@ -693,7 +714,9 @@ final class RouteGuideService: ObservableObject {
             guide = nil
             publishedKey = ""
             polyline = RoutePolyline()
+            projectedPosition = nil
             steps = []
+            legEndsM = []
             restSeeds = []
             restNote = ""
             self.destinationName = destinationName
@@ -720,7 +743,7 @@ final class RouteGuideService: ObservableObject {
             ? (detailProjectionDue && RouteDetailSupport.shouldCheckDeviation(elapsed: sinceFetch, visible: detailVisible))
             : sinceFetch >= Self.offRouteCooldown
         if key == destinationKey, !polyline.isEmpty, !sdkActive, checkDeviation {
-            let projection = polyline.project(lat: lat, lon: lon)
+            let projection = projectPosition(lat: lat, lon: lon)
             let offset = projection.offsetM
             if detailOnly { detailOffset = offset; detailProjection = projection }
             if offset >= Self.offRouteDistanceM {
@@ -732,7 +755,7 @@ final class RouteGuideService: ObservableObject {
             ? RouteDetailSupport.shouldRefresh(keyChanged: key != destinationKey, inFlight: detailFetchInFlight,
                 hasRoute: !polyline.isEmpty, elapsed: sinceFetch, movedM: moved,
                 offsetM: detailOffset, visible: detailVisible)
-            : (key != destinationKey || moved > 300 || sinceFetch > 30 || offRouteReroute)
+            : (key != destinationKey || (!normalFetchInFlight && (sinceFetch > 30 || (moved > 300 && sinceFetch >= 15) || offRouteReroute)))
         if shouldFetch {
             if offRouteReroute, moved <= 300, sinceFetch <= 30 {
                 onLog?("진단: 경로선 이탈 \(Int(offRouteOffsetM))m · \(String(format: "%.1f", sinceFetch))초 만에 재탐색")
@@ -758,10 +781,39 @@ final class RouteGuideService: ObservableObject {
             publish(lat: lat, lon: lon, resync: positionResync)
         } else if detailProjectionDue, !polyline.isEmpty {
             // No full timeline reconstruction while hidden. Keep only distance current.
-            let projected = detailProjection ?? polyline.project(lat: lat, lon: lon)
+            let projected = detailProjection ?? projectPosition(lat: lat, lon: lon)
             lastHiddenProjectionAt = now
             detailRemainingM = max(0, baseRemainingM - max(0, projected.alongM - baseAlongM))
         }
+    }
+
+    func revalidatedRestInsertionIndex(facilityID: String, plan: AppModel.AutoSwitchDetailPlan, place: DestinationPlace) -> Int? {
+        guard let rest = guide?.restAreas.first(where: { $0.id == facilityID }),
+              GeoMath.distanceM(lat1: rest.latitude, lon1: rest.longitude, lat2: place.latitude, lon2: place.longitude) <= 25 else { return nil }
+        return restInsertionIndex(rest, plan: plan)
+    }
+
+    /// A rest card is insertable only into its exact live full-route snapshot.
+    /// Measure by ordered provider legs, not latitude/longitude sorting. Reject
+    /// ambiguous crossings, parallel legs and stale cards rather than guessing.
+    func restInsertionIndex(_ rest: RouteRestArea, plan: AppModel.AutoSwitchDetailPlan) -> Int? {
+        guard detailOnly, detailPlanID == plan.id, detailState.isEmpty, rest.hasVerifiedEntry, !detailFetchInFlight,
+              !detailRestNeedsLoad, !restNote.contains("찾는 중"),
+              !polyline.isEmpty, legEndsM.count == plan.waypoints.count + 1,
+              let position = lastPosition, let card = guide?.restAreas.first(where: { $0.id == rest.id }),
+              card.latitude == rest.latitude, card.longitude == rest.longitude else { return nil }
+        let current = polyline.project(lat: position.lat, lon: position.lon)
+        guard current.offsetM < 100, let firstEnd = legEndsM.first,
+              current.alongM <= firstEnd + 30 else { return nil }
+        var offsets: [(leg: Int, offsetM: Double, alongM: Double)] = []
+        var start = 0.0
+        for (index, end) in legEndsM.enumerated() {
+            guard end.isFinite, end > start else { return nil }
+            let p = polyline.project(lat: rest.latitude, lon: rest.longitude, within: start...end)
+            offsets.append((leg: index, offsetM: p.offsetM, alongM: p.alongM))
+            start = end
+        }
+        return RouteDetailSupport.insertionLeg(candidateOffsets: offsets, currentAlongM: current.alongM, legEndsM: legEndsM)
     }
 
     /// Visibility controls only rest/charger enrichment and painting, never the
@@ -795,6 +847,7 @@ final class RouteGuideService: ObservableObject {
     func clear() {
         fetchGeneration += 1
         detailFetchInFlight = false
+        normalFetchInFlight = false
         detailFetchTask?.cancel()
         detailFetchTask = nil
         detailPlanID = nil
@@ -815,7 +868,9 @@ final class RouteGuideService: ObservableObject {
         destinationKey = ""
         requestedKey = ""
         polyline = RoutePolyline()
+        projectedPosition = nil
         steps = []
+        legEndsM = []
         restSeeds = []
         restNote = ""
         lastPosition = nil
@@ -834,7 +889,7 @@ final class RouteGuideService: ObservableObject {
         requestedKey = key
         fetchGeneration += 1
         let generation = fetchGeneration
-        if detailOnly { detailFetchInFlight = true }
+        if detailOnly { detailFetchInFlight = true } else { normalFetchInFlight = true }
         let task = Task {
             let parsed: ParsedRoute?
             var actualProvider: RouteEngine?
@@ -859,9 +914,10 @@ final class RouteGuideService: ObservableObject {
                     destLon: destLon, apiKey: apiKey, originAngle: originAngle)
             }
             guard !Task.isCancelled, self.requestedKey == key, self.fetchGeneration == generation else { return }
+            normalFetchInFlight = false
+            detailFetchTask = nil
             if detailOnly {
                 detailFetchInFlight = false
-                detailFetchTask = nil
                 detailState = parsed == nil
                     ? (guide == nil ? "최종 목적지 경로를 불러오지 못했어요 · 다시 조회할게요"
                        : "경로 갱신 실패 · 마지막 조회 정보")
@@ -876,7 +932,9 @@ final class RouteGuideService: ObservableObject {
             }
             guard let parsed else { return }
             self.polyline = parsed.polyline
+            self.projectedPosition = nil
             self.steps = parsed.steps
+            self.legEndsM = parsed.legEndsM
             self.destinationName = destinationName
             self.baseAlongM = parsed.polyline.project(lat: lat, lon: lon).alongM
             self.baseRemainingM = parsed.remainingM
@@ -884,12 +942,7 @@ final class RouteGuideService: ObservableObject {
             // 주행 중 재탐색으로 경로선이 현위치 기준으로 바뀌면(0.7.130) 예전 경로선에서 계산한
             // 휴게소 alongM은 새 경로선 기준과 어긋나 거리가 뻥튀기된다. 남은 휴게소를 새 경로선에
             // 즉시 재투영하고(700m 넘게 벗어난 휴게소는 제외) alongM 순으로 다시 정렬한다.
-            if self.detailOnly && !self.detailVisible {
-                self.restSeeds = []
-                self.restNote = ""
-                self.restService.clear()
-                self.restVersion += 1
-            } else if !self.restSeeds.isEmpty {
+            if !self.restSeeds.isEmpty {
                 self.restSeeds = self.restSeeds.compactMap { seed in
                     let projection = parsed.polyline.project(lat: seed.latitude, lon: seed.longitude)
                     guard projection.offsetM < 700 else { return nil }
@@ -911,14 +964,16 @@ final class RouteGuideService: ObservableObject {
                     self.onDetailResult?(key, actualProvider, parsed.durationSec, parsed.remainingM)
                 }
                 self.loadDetailRestIfNeeded(apiKey: apiKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
-            } else {
+            } else if RouteGuideService.finalDetail.detailPlanID == nil {
+                // The full-route service owns rest enrichment during an automatic journey.
+                // Keep current-leg TBT and safety geometry independent, without duplicate station queries.
                 self.restService.load(routeKey: key, polyline: parsed.polyline,
                                       roadSegments: parsed.roadSegments,
                                       guideRestPoints: parsed.restPoints, kakaoKey: apiKey,
                                       dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
             }
         }
-        if detailOnly { detailFetchTask = task }
+        detailFetchTask = task
     }
 
     nonisolated private static func requestRoute(lat: Double, lon: Double, destLat: Double, destLon: Double,
@@ -985,6 +1040,7 @@ final class RouteGuideService: ObservableObject {
         var restPoints: [RouteRestPoint] = []
         var roadSegments: [RouteRoadSegment] = []
         var runningAlongM = 0.0
+        var sectionEnds: [Double] = []
         var lastPoint: RoutePoint?
 
         for section in sections {
@@ -1016,15 +1072,16 @@ final class RouteGuideService: ObservableObject {
                         startAlongM: segmentStart, endAlongM: runningAlongM))
                 }
             }
+            sectionEnds.append(runningAlongM)
             guard let guides = section["guides"] as? [[String: Any]] else { continue }
             for guide in guides {
                 let guidance = guide["guidance"] as? String ?? ""
                 let name = guide["name"] as? String ?? ""
                 guard let gx = (guide["x"] as? NSNumber)?.doubleValue,
                       let gy = (guide["y"] as? NSNumber)?.doubleValue else { continue }
-                if name.contains("휴게소") || guidance.contains("휴게소")
-                    || name.contains("졸음쉼터") || guidance.contains("졸음쉼터") {
-                    restPoints.append(RouteRestPoint(name: name.isEmpty ? guidance : name,
+                if (name.contains("휴게소") || name.contains("졸음쉼터"))
+                    && !["방면", "출구", "진출", "지나서", "교차로"].contains(where: { name.contains($0) }) {
+                    restPoints.append(RouteRestPoint(name: name,
                                                      latitude: gy, longitude: gx))
                 }
                 let guideType = (guide["type"] as? NSNumber)?.intValue
@@ -1046,6 +1103,7 @@ final class RouteGuideService: ObservableObject {
         guard remaining.isFinite, remaining >= 0, duration.isFinite, duration >= 0 else { return nil }
         return ParsedRoute(polyline: polyline, steps: resolved, restPoints: restPoints,
                            roadSegments: roadSegments,
+                           legEndsM: sectionEnds.count == waypoints.count + 1 ? sectionEnds : [],
                            remainingM: remaining, durationSec: duration)
     }
 
@@ -1059,7 +1117,8 @@ final class RouteGuideService: ObservableObject {
                                      latitude: destLat, longitude: destLon)
         guard let route = try? await NaverMapsService.direction(
             originLat: lat, originLon: lon, waypoints: waypoints, final: final,
-            credentials: naver, priority: options.priority, avoid: options.avoid) else { return nil }
+            credentials: naver, priority: options.priority, avoid: options.avoid),
+              route.path.allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isFinite) }) else { return nil }
         var polyline = RoutePolyline()
         var alongByIndex: [Double] = []
         var running = 0.0
@@ -1076,6 +1135,8 @@ final class RouteGuideService: ObservableObject {
         polyline.rebuild()
         guard !polyline.isEmpty else { return nil }
         var startIndex = 0
+        var orderedEnds: [Double] = []
+        var ambiguousBoundary = false
         for stop in waypoints {
             guard let nearest = polyline.points.indices.dropFirst(startIndex).min(by: {
                 let a = polyline.points[$0], b = polyline.points[$1]
@@ -1085,13 +1146,30 @@ final class RouteGuideService: ObservableObject {
             let point = polyline.points[nearest]
             guard GeoMath.distanceM(lat1: point.lat, lon1: point.lon,
                                     lat2: stop.latitude, lon2: stop.longitude) < 250 else { return nil }
+            let nearestM = polyline.cumulative[nearest]
+            let nearestOffset = GeoMath.distanceM(lat1: point.lat, lon1: point.lon, lat2: stop.latitude, lon2: stop.longitude)
+            if polyline.points.indices.dropFirst(startIndex).contains(where: { index in
+                guard abs(polyline.cumulative[index] - nearestM) > 250 else { return false }
+                let p = polyline.points[index]
+                return GeoMath.distanceM(lat1: p.lat, lon1: p.lon, lat2: stop.latitude, lon2: stop.longitude) <= nearestOffset + 40
+            }) { ambiguousBoundary = true }
+            orderedEnds.append(nearestM)
             startIndex = nearest
         }
+        orderedEnds.append(polyline.totalM)
         var steps: [RoutePlannedStep] = []
-        for guide in route.guide ?? [] where alongByIndex.indices.contains(guide.pointIndex) {
+        var restPoints: [RouteRestPoint] = []
+        for guide in route.guide ?? [] where alongByIndex.indices.contains(guide.pointIndex) && route.path.indices.contains(guide.pointIndex) && route.path[guide.pointIndex].count == 2 {
             let pair = route.path[guide.pointIndex]
             let maneuver = NaverGuideManeuver.resolve(guide.type)
             let instructions = guide.instructions?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // NAVER instructions are not authoritative entrance coordinates. Only exact
+            // facility-name-like labels can supplement the directory; they remain unverified.
+            if instructions.count <= 40,
+               (instructions.hasSuffix("휴게소") || instructions.hasSuffix("졸음쉼터")),
+               !["방면", "출구", "진출", "지나서", "진입", "교차로", "회전"].contains(where: { instructions.contains($0) }) {
+                restPoints.append(RouteRestPoint(name: instructions, latitude: pair[1], longitude: pair[0]))
+            }
             var step = RoutePlannedStep(name: "",
                                         guidance: instructions.isEmpty ? maneuver.fallbackText : instructions,
                                         guideType: nil, latitude: pair[1], longitude: pair[0])
@@ -1106,8 +1184,9 @@ final class RouteGuideService: ObservableObject {
             roadSegments.append(RouteRoadSegment(name: section.name,
                 startAlongM: alongByIndex[section.pointIndex], endAlongM: alongByIndex[endIndex]))
         }
-        return ParsedRoute(polyline: polyline, steps: steps, restPoints: [],
+        return ParsedRoute(polyline: polyline, steps: steps, restPoints: restPoints,
                            roadSegments: roadSegments,
+                           legEndsM: ambiguousBoundary ? [] : orderedEnds,
                            remainingM: route.summary.distance,
                            durationSec: route.summary.duration / 1000)
     }
@@ -1124,6 +1203,8 @@ final class RouteGuideService: ObservableObject {
         var combinedSteps: [RoutePlannedStep] = []
         var combinedRest: [RouteRestPoint] = []
         var combinedRoads: [RouteRoadSegment] = []
+        var combinedEnds: [Double] = []
+        var validLegs = true
         var remaining = 0.0
         var duration = 0.0
         var offset = 0.0
@@ -1140,6 +1221,7 @@ final class RouteGuideService: ObservableObject {
                 let gap = GeoMath.distanceM(lat1: previous.lat, lon1: previous.lon,
                                             lat2: first.lat, lon2: first.lon)
                 if gap >= 1 { offset += gap }
+                if gap > 100 { validLegs = false }
             }
             for point in leg.polyline.points { combined.append(point) }
             for var step in leg.steps {
@@ -1152,6 +1234,9 @@ final class RouteGuideService: ObservableObject {
                 road.endAlongM += offset
                 combinedRoads.append(road)
             }
+            if leg.legEndsM.count == chunk.count {
+                combinedEnds.append(contentsOf: leg.legEndsM.map { $0 + offset })
+            } else { validLegs = false }
             offset += leg.polyline.totalM
             remaining += leg.remainingM
             duration += leg.durationSec
@@ -1161,14 +1246,14 @@ final class RouteGuideService: ObservableObject {
         guard !combined.isEmpty, remaining.isFinite, remaining >= 0,
               duration.isFinite, duration >= 0 else { return nil }
         return ParsedRoute(polyline: combined, steps: combinedSteps, restPoints: combinedRest,
-            roadSegments: combinedRoads, remainingM: remaining, durationSec: duration)
+            roadSegments: combinedRoads, legEndsM: validLegs ? combinedEnds : [], remainingM: remaining, durationSec: duration)
     }
 
     // MARK: 화면용 값 만들기
 
     private func publish(lat: Double, lon: Double, resync: Bool = true) {
         guard !polyline.isEmpty else { return }
-        let alongM = polyline.project(lat: lat, lon: lon).alongM
+        let alongM = projectPosition(lat: lat, lon: lon).alongM
 
         var upcoming: [RouteStep] = []
         var index = 0
@@ -1198,7 +1283,7 @@ final class RouteGuideService: ObservableObject {
             areas.append(RouteRestArea(id: seed.id, name: seed.name, latitude: seed.latitude,
                                        longitude: seed.longitude, distanceM: max(0, distance),
                                        subtitle: seed.subtitle,
-                                       chargers: seed.chargers))
+                                       chargers: seed.chargers, hasVerifiedEntry: seed.hasVerifiedEntry))
         }
         areas.sort { $0.distanceM < $1.distanceM }
 

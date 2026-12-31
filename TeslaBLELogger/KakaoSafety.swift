@@ -284,6 +284,8 @@ struct NaviPlacePrompt {
     var source: Source
     /// SDK가 잡은 여정의 목표·경유지 서명(같은 변경으로 팝업을 되풀이하지 않기 위함).
     var tripSignature: String?
+    /// Only set for a verified route-detail facility on an active automatic queue.
+    var activeRestInsertion: ActiveRestStopInsertion? = nil
 }
 
 /// 카카오내비 SDK(KNGuidance) 경로 안내가 알려 주는 실시간 TBT·남은 거리·도착 시간(0.7.117).

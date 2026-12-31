@@ -1,5 +1,12 @@
 # Drive Log acceptance criteria
 
+## Current task: 경유지 최소화·휴게소 정규화 및 실제 방문 (2026-12-31 KST)
+- Base c40315f (0.8.35/262), test only. Target 0.8.36/263; Korean commit/release notes, no main/Waypoint, no work-logbook or BLE read changes.
+- Minimize generated pins using bounded provider revalidation; never delete manual/real stops, retain last verified route and explicit uncertainty. No Tesla exact-route guarantee.
+- Deduplicate facility aliases with direction/identity evidence, distinct opposing facilities, no false zero when data unmatched/partial; rest-only filter available even before highway.
+- Active auto route A passed, B sent, C, D: H between C/D inserts B,C,H,D preserving B acknowledgement, index/retry, group and settings; stale/ambiguous/double tap safe; no mainline proximity skip. Preserve batch/manual/logbook behavior.
+- Reuse provider leg boundaries (Kakao sections, ordered Naver projection); bounded single in-flight requests and cache reuse. Pure synthetic tests, native build/IPA/SideStore checks, real device still pending.
+
 ## Current task: prefetch and reuse full route detail (2026-12-31 KST)
 - Base test 8d7c64f (0.8.34/261); target 0.8.35/262. On an active auto-switch journey, prepare the full remaining route at start/restore/step change, retain same-plan in-memory detail across panel close/tab/background, and reuse the exact provider response for final ETA. Never display a different step/group/provider as current.
 - Keep one in-flight request per plan; cancel obsolete task and guard results by identity/generation. Hidden refresh at 5min or bounded off-route detection; visible refresh bounded by time/movement. Failure retains matching prior detail with explicit status, no false empty/complete or silent selected-provider fallback. Preserve legacy fallback and current live SDK/vehicle transitions.

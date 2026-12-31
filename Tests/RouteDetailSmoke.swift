@@ -57,6 +57,92 @@ struct RouteDetailSmoke {
             elapsed: 10, movedM: 500, offsetM: nil, visible: true))
         precondition(RouteDetailSupport.shouldRefresh(keyChanged: false, inFlight: false, hasRoute: false,
             elapsed: 30, movedM: 0, offsetM: nil, visible: false))
+        // Remaining B→C→D: H is projected onto C–D, after A has already passed.
+        let ends = [1000.0, 3000.0, 5000.0]
+        precondition(RouteDetailSupport.insertionLeg(candidateOffsets: [(0, 900, 800), (1, 800, 2100), (2, 90, 3900)],
+            currentAlongM: 150, legEndsM: ends) == 2)
+        precondition(RouteDetailSupport.insertionLeg(candidateOffsets: [(1, 75, 2200), (2, 80, 3900)],
+            currentAlongM: 150, legEndsM: ends) == nil, "Overlapping/parallel legs are ambiguous")
+        precondition(RouteDetailSupport.insertionLeg(candidateOffsets: [(1, 20, 2960)],
+            currentAlongM: 150, legEndsM: ends) == nil, "Facility at shared boundary")
+        precondition(RouteDetailSupport.insertionLeg(candidateOffsets: [(0, 4, 120), (2, 30, 3900)],
+            currentAlongM: 150, legEndsM: ends) == nil, "Already passed facility must not be reinserted on a loop")
+        precondition(RouteDetailSupport.insertionLeg(candidateOffsets: [(2, 20, 3900)],
+            currentAlongM: 150, legEndsM: [1000, 1000, 5000]) == nil)
+        precondition(RouteDetailSupport.insertionLeg(candidateOffsets: [(0, 30, 300)],
+            currentAlongM: 50, legEndsM: ends) == 0)
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID(), h = UUID()
+        let proposal = ActiveRestStopInsertion(facilityID: "fixture-H", planID: "plan-1", currentStopID: b,
+            previousStopID: c, nextStopID: d, remainingInsertionIndex: 2, previousName: "C", nextName: "D")
+        let stops = [a,b,c,d]
+        let index = RouteDetailSupport.insertionIndex(proposal, currentPlanID: "plan-1",
+            stopIDs: stops, currentIndex: 1, registeredFacilities: [:])
+        precondition(index == 3)
+        var updated = stops
+        updated.insert(h, at: index!)
+        precondition(updated == [a,b,c,h,d] && updated[1] == b, "Preserve completed and current stop IDs")
+        precondition(RouteDetailSupport.insertionIndex(proposal, currentPlanID: "plan-1",
+            stopIDs: stops, currentIndex: 2, registeredFacilities: [:]) == nil, "Reject advanced route")
+        precondition(RouteDetailSupport.insertionIndex(proposal, currentPlanID: "plan-2",
+            stopIDs: updated, currentIndex: 1, registeredFacilities: [h: "fixture-H"]) == nil)
+        precondition(RouteDetailSupport.insertionIndex(proposal, currentPlanID: "plan-1",
+            stopIDs: stops, currentIndex: 1, registeredFacilities: [h: "fixture-H"]) == nil, "Reject duplicate even with matching plan")
+        precondition(RouteDetailSupport.insertingSwitchDistance(in: [2000, 3000, 4000], stopCount: 4,
+            at: 3, defaultM: 1000) == [2000, 3000, 4000, 1000, 1000])
+        precondition(RouteDetailSupport.insertingSwitchDistance(in: nil, stopCount: 4,
+            at: 3, defaultM: 1000) == nil)
+        precondition(!RouteDetailSupport.restVisitEvidence(distanceM: 10, accuracyM: 5,
+            parked: false, speedKmh: 90, sampleAge: 0), "Mainline must not advance")
+        precondition(!RouteDetailSupport.restVisitEvidence(distanceM: 5, accuracyM: 30,
+            parked: true, speedKmh: 0, sampleAge: 0), "Uncertain GPS must not advance")
+        precondition(!RouteDetailSupport.restVisitEvidence(distanceM: 10, accuracyM: 5,
+            parked: true, speedKmh: 0, sampleAge: 8), "Stale park must not advance")
+        precondition(RouteDetailSupport.restVisitEvidence(distanceM: 40, accuracyM: 10,
+            parked: true, speedKmh: 0, sampleAge: 1))
+        RestAreaSmoke.run()
         print("Route detail smoke tests passed")
+    }
+}
+
+struct RestAreaSmoke {
+    static func run() {
+        typealias Site = RestAreaSupport.Site
+        let a = Site(name: "서울만남의광장휴게소", route: "경부고속도로", direction: "부산방향")
+        let b = Site(name: "서울만남(부산)휴게소", route: "경부선", direction: "부산", officialCode: "fixture-one")
+        precondition(RestAreaSupport.equivalent(a, b, spatialM: 100, alongM: 100))
+        let opposite = Site(name: "서울만남(서울)휴게소", route: "경부선", direction: "서울")
+        precondition(!RestAreaSupport.equivalent(a, opposite, spatialM: 20, alongM: 20))
+        let otherRoad = Site(name: b.name, route: "다른노선", direction: b.direction)
+        precondition(!RestAreaSupport.equivalent(a, otherRoad, spatialM: 20, alongM: 20))
+        let otherName = Site(name: "서울휴게소", route: b.route, direction: b.direction)
+        precondition(!RestAreaSupport.equivalent(a, otherName, spatialM: 20, alongM: 20))
+        precondition(!RestAreaSupport.equivalent(a, b, spatialM: 900, alongM: 100))
+        let unnamedDirection = Site(name: "서울만남의광장휴게소")
+        precondition(RestAreaSupport.equivalent(unnamedDirection, b, spatialM: 100, alongM: 100))
+        precondition(!RestAreaSupport.equivalent(unnamedDirection, b, spatialM: 200, alongM: 200))
+        precondition(RestAreaSupport.liveAvailability([2,3,4,5]) == 1)
+        precondition(RestAreaSupport.liveAvailability([3,3,4]) == 0)
+        precondition(RestAreaSupport.liveAvailability([2,9]) == nil)
+        precondition(RestAreaSupport.liveAvailability([1,3]) == nil)
+        precondition(RestAreaSupport.liveAvailability([2,3], stale: true) == nil)
+        precondition(RestAreaSupport.coalescedStatus(lhs: 2, lhsDate: "20260101000000", rhs: 3, rhsDate: "20260101000100") == 3)
+        precondition(RestAreaSupport.coalescedStatus(lhs: 2, lhsDate: nil, rhs: 3, rhsDate: nil) == 9)
+        let forward: [(alongM: Double, offsetM: Double)] = [(1000, 5), (3000, 8), (5000, 1)]
+        let backward: [(alongM: Double, offsetM: Double)] = [(0, 5), (2000, 8), (4000, 1)]
+        precondition(RestAreaSupport.isOrderedSuffix(oldLength: 5000, newLength: 4000, forward: forward, backward: backward))
+        precondition(!RestAreaSupport.isOrderedSuffix(oldLength: 5000, newLength: 4000, forward: [(1000, 5), (3000, 90), (5000, 1)], backward: backward))
+        precondition(!RestAreaSupport.isOrderedSuffix(oldLength: 5000, newLength: 4000, forward: [(1000, 5), (3000, 8), (2000, 1), (5000, 1)], backward: backward))
+        precondition(!RestAreaSupport.isOrderedSuffix(oldLength: 5000, newLength: 3000, forward: forward, backward: backward))
+        struct Row { let station: String; let charger: String; let status: Int }
+        let rows = [Row(station: "A", charger: "1", status: 2), Row(station: "A", charger: "1", status: 3),
+                    Row(station: "B", charger: "1", status: 2)]
+        let unique = RestAreaSupport.uniqueRows(rows, key: { "\($0.station)|\($0.charger)" }) { a, b in
+            Row(station: a.station, charger: a.charger,
+                status: RestAreaSupport.coalescedStatus(lhs: a.status, lhsDate: nil, rhs: b.status, rhsDate: nil))
+        }
+        precondition(unique.count == 2 && unique["A|1"]?.status == 9 && unique["B|1"]?.status == 2)
+        precondition(RestAreaSupport.mayRetry(attempts: 2))
+        precondition(!RestAreaSupport.mayRetry(attempts: 3))
+        print("Rest-area identity, route suffix and charger status policy passed")
     }
 }

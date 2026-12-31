@@ -75,6 +75,28 @@ struct RouteGeometrySmoke {
         assert(RouteGeometrySupport.selectBranchIndices(choices, orderedRequirements: [0, 1], cap: 0, early: false).isEmpty,
                "no slots means no pins")
 
+        let redundant = [
+            Branch(alongM: 1000, score: 0, radiusM: 45, requirements: [0]),
+            Branch(alongM: 2000, score: 0, radiusM: 45, requirements: [0, 1]),
+            Branch(alongM: 3000, score: 0, radiusM: 45, requirements: [])
+        ]
+        assert(RouteGeometrySupport.removableBranchIndices(redundant) == [2, 0],
+               "only remove auto pins that preserve known branch coverage")
+        assert(RouteGeometrySupport.removableBranchIndices([redundant[1]]).isEmpty,
+               "retain sole pin differentiating a known branch")
+        assert(RouteGeometrySupport.removableBranchIndices([redundant[2]]) == [0],
+               "detour-only pin may be removed if a fresh route check passes")
+        assert(RouteGeometrySupport.removableBranchIndices([]).isEmpty, "zero-pin baseline")
+        let longBranch = (1...8).map {
+            Branch(alongM: Double($0 * 15000), score: Double($0), radiusM: 45, requirements: [0])
+        }
+        assert(RouteGeometrySupport.selectBranchIndices(longBranch, orderedRequirements: [0],
+                                                        cap: 10, early: false).count == 1,
+               "a long single divergence starts with one pin, not distance-based fill")
+        let closeRadius = RouteGeometrySupport.branchSwitchRadius(separationM: 90)
+        assert(closeRadius != nil && closeRadius! < 45,
+               "a 90m deviation can use the same safe radius rule below former 120m gate")
+
         let interpolatedPoint = RouteGeometrySupport.point(at: 425, in: sparse)!
         assert(abs(interpolatedPoint.lon * metersPerLon - 425) < 0.01,
                "turn/anchor lookup interpolates rather than snapping to a sparse vertex")

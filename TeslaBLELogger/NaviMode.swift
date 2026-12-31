@@ -460,7 +460,9 @@ struct NaviTabView: View {
               Date().timeIntervalSince(latest.sentAt) < 12 * 3600 else { return nil }
         return model.sendRecords
             .filter { $0.groupId == latest.groupId }
-            .max { $0.stopIndex < $1.stopIndex }
+            .max { lhs, rhs in
+                lhs.stopIndex == rhs.stopIndex ? lhs.sentAt < rhs.sentAt : lhs.stopIndex < rhs.stopIndex
+            }
     }
 }
 
@@ -482,6 +484,7 @@ struct NaviPromptOverlayHost: View {
     @AppStorage("guidanceEndedGroupId") private var guidanceEndedGroupId = ""
     @AppStorage("guidanceArrivedGroupId") private var guidanceArrivedGroupId = ""
     @AppStorage("guidanceParkedAt") private var guidanceParkedAt = 0.0
+    @State private var activeRestError: String?
 
     var body: some View {
         Group {
@@ -501,6 +504,13 @@ struct NaviPromptOverlayHost: View {
                     })
                 .id(prompt.id)
                 .transition(.opacity)
+                .alert("휴게소 추가 실패", isPresented: Binding(
+                    get: { activeRestError != nil },
+                    set: { if !$0 { activeRestError = nil } })) {
+                    Button("확인", role: .cancel) { activeRestError = nil }
+                } message: {
+                    Text(activeRestError ?? "")
+                }
             }
         }
         .animation(.easeInOut(duration: 0.18), value: kakaoSafety.naviRoutePrompt?.id)
@@ -516,6 +526,16 @@ struct NaviPromptOverlayHost: View {
 
     /// 내비 모드 팝업에서 고른 경유지 여부·업무용/개인용을 앱 목적지·주행기록·KNTrip에 반영한다(0.7.118).
     private func confirmNaviPrompt(_ prompt: NaviPlacePrompt, role: NaviPlaceRole, purpose: TripPurpose) {
+        // Active-route rest insertion must never use the generic picker: it
+        // creates a new group and cancels the existing BLE route/logbook state.
+        if let proposal = prompt.activeRestInsertion {
+            if model.applyActiveRestStop(prompt.place, proposal: proposal) {
+                kakaoSafety.finishNaviPrompt()
+            } else {
+                activeRestError = model.destinationStatus
+            }
+            return
+        }
         // 지금 최종 목적지가 없으면 경유지로 추가할 수 없으므로 새 목적지로 처리한다.
         let effectiveRole: NaviPlaceRole = (role == .waypoint && prompt.currentGoal == nil)
             ? .destination : role
@@ -589,6 +609,12 @@ struct NaviPlacePromptOverlay: View {
 
     /// 경유지 선택지가 실제로 고를 수 있을 때(canAddWaypoint)만 안내 문구에 경유지를 넣는다(0.7.143).
     private var subtitleText: String {
+        if let insertion = prompt.activeRestInsertion {
+            if let previous = insertion.previousName {
+                return "\(previous) 다음, \(insertion.nextName) 이전에 추가해요."
+            }
+            return "\(insertion.nextName)보다 먼저 들러요. 안전하게 정차(P)한 상태에서 확인해 주세요."
+        }
         if canAddWaypoint {
             return prompt.source == .sdkRouteChange
                 ? "경유지로 추가할지, 새 목적지로 변경할지 골라 주세요"
@@ -650,17 +676,22 @@ struct NaviPlacePromptOverlay: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 // 경유지 여부 — 기존 목적지가 없으면 선택지가 1개뿐이라 세그먼트를 숨긴다(0.7.143).
                 // 그대로 두면 아래 확인 버튼과 글자가 같아 "새 목적지로 설정"이 두 줄로 겹쳐 보였다.
-                if canAddWaypoint {
-                    DriveSegmented(options: roleOptions, tint: DriveTheme.blue, selection: $role)
+                if prompt.activeRestInsertion == nil {
+                    if canAddWaypoint {
+                        DriveSegmented(options: roleOptions, tint: DriveTheme.blue, selection: $role)
+                    }
+                    // 업무용 토글 하나만 둔다. 기존 일반 검색 동작은 그대로 유지.
+                    DriveToggleRow(title: "업무용",
+                                   subtitle: isBusiness
+                                       ? "차계부에 업체명 포함"
+                                       : (role == .waypoint ? "끄면 개인 경유 · 거리만 포함"
+                                                            : "끄면 개인용 · 차계부 제외"),
+                                   isOn: $isBusiness)
+                } else {
+                    Text("휴게소는 개인 경유지로 추가하고 기존 차계부 설정은 유지해요.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DriveTheme.textSecondary)
                 }
-                // 업무용 토글 하나만 둔다. 끄면 개인용이고, 경유지는
-                // 업체명 표기 없이 업무 경로면 거리만 포함된다.
-                DriveToggleRow(title: "업무용",
-                               subtitle: isBusiness
-                                   ? "차계부에 업체명 포함"
-                                   : (role == .waypoint ? "끄면 개인 경유 · 거리만 포함"
-                                                        : "끄면 개인용 · 차계부 제외"),
-                               isOn: $isBusiness)
                 // 취소를 왼쪽에 나란히 둬 한 손으로 바로 누를 수 있게 한다(0.7.121).
                 HStack(spacing: 10) {
                     DriveSecondaryButton(title: "취소") {

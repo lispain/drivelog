@@ -210,6 +210,11 @@ final class AppModel: ObservableObject {
     /// 경유지별 자동 전환 거리(m). 경유지(정차지) 순서와 같고, 없거나 넘치면 routeAutoSwitchMeters를 쓴다.
     private var routeAutoSwitchMetersPerStop: [Double]?
     private var routeGroupId = UUID()
+    /// Queue edits do not invalidate the already-sent current destination or its retry.
+    /// The independent revision invalidates only full-detail/ETA snapshots and prompts.
+    private var routePlanRevision = 0
+    private var routeRestFacilities: [UUID: String] = [:]
+    private var restParkingCandidate: (stopID: UUID, since: Date)?
     /// 현재 정차지 전송이 성공했는지. 실패하면 자동 재시도하고,
     /// 성공 전에는 다음 목적지로 넘어가지 않는다.
     private var routeCurrentSent = false
@@ -419,7 +424,7 @@ final class AppModel: ObservableObject {
         guard hasActiveRoute, routeAutoSwitch else { return nil }
         let preferred = routeProvider ?? routeEngine
         let selection = routeProvider == nil ? "legacy" : "selected"
-        return "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(routePriority)#\(preferred.rawValue)#\(selection)"
+        return "\(routeGroupId.uuidString)#\(routePlanRevision)#\(routeIndex)#\(routeStops.count)#\(routePriority)#\(preferred.rawValue)#\(selection)"
     }
 
     private func currentFinalDestinationETA(now: Date = Date()) -> FinalDestinationETA? {
@@ -783,6 +788,9 @@ final class AppModel: ObservableObject {
         var providerRaw: String?
         var groupId: UUID
         var currentSent: Bool
+        /// optional for routes persisted before this feature
+        var planRevision: Int?
+        var restFacilities: [UUID: String]?
         var savedAt: Date
         /// 경유지 자동 전환 경로의 출발 시각·시작 누적거리(0.7.182). 구버전 저장값에는 없다.
         var startedAt: Date?
@@ -791,7 +799,12 @@ final class AppModel: ObservableObject {
     private static let routeStateKey = "activeRouteState"
 
     private func saveRouteState() {
-        if routeStops.isEmpty { routeProvider = nil }
+        if routeStops.isEmpty {
+            routeProvider = nil
+            routePlanRevision = 0
+            routeRestFacilities = [:]
+            restParkingCandidate = nil
+        }
         // Includes cancellation, replacement, final stop, and every index advance.
         if finalETAKey != currentFinalETARequestKey { clearFinalDestinationETA() }
         guard !routeStops.isEmpty else {
@@ -809,6 +822,7 @@ final class AppModel: ObservableObject {
                                    priority: routePriority,
                                    providerRaw: routeProvider?.rawValue,
                                    groupId: routeGroupId, currentSent: routeCurrentSent,
+                                   planRevision: routePlanRevision, restFacilities: routeRestFacilities,
                                    savedAt: Date(),
                                    startedAt: routeStartedAt,
                                    startOdometerKm: routeStartOdometerKm)
@@ -844,6 +858,10 @@ final class AppModel: ObservableObject {
         routeAutoSwitchMeters = (state.autoSwitchKm ?? 2) * 1000
         routeAutoSwitchMetersPerStop = state.autoSwitchKmPerStop?.map { $0 * 1000 }
         routeGroupId = state.groupId
+        routePlanRevision = state.planRevision ?? 0
+        let savedStopIDs = Set(state.stops.map(\.id))
+        routeRestFacilities = (state.restFacilities ?? [:]).filter { savedStopIDs.contains($0.key) }
+        restParkingCandidate = nil
         routeCurrentSent = state.currentSent
         // 0.7.182: 경로 시작 시각·시작 누적거리도 복원해 재시작 후에도 이번 구간·주행 시간이 이어진다.
         routeStartedAt = state.startedAt ?? state.savedAt
@@ -1622,6 +1640,9 @@ final class AppModel: ObservableObject {
             routeAutoSwitchMetersPerStop = nil
         }
         routeGroupId = UUID()
+        routePlanRevision = 0
+        routeRestFacilities = [:]
+        restParkingCandidate = nil
         clearFinalDestinationETA()
         routeCurrentSent = false
         // 자동 전환 경로의 주행 거리·시간은 정차지 전환과 무관하게 경로 시작부터 이어진다(0.7.182).
@@ -1676,11 +1697,102 @@ final class AppModel: ObservableObject {
     /// 현재 향하는 정차지에 적용되는 자동 전환 거리(m).
     private var currentSwitchMeters: Double { switchMeters(at: routeIndex) }
 
+    /// Build a confirmation from the current remaining-legs snapshot. A facility
+    /// between C and D is inserted immediately before D, never before B or after D.
+    func activeRestStopPrompt(place: DestinationPlace, facilityID: String, planID: String,
+                              remainingInsertionIndex: Int) -> NaviPlacePrompt? {
+        guard let plan = autoSwitchDetailPlan, plan.id == planID, finalETAOriginCoordinate() != nil,
+              hasActiveRoute, routeAutoSwitch, !facilityID.isEmpty,
+              remainingInsertionIndex >= 0,
+              remainingInsertionIndex < routeStops.count - routeIndex,
+              !routeRestFacilities.values.contains(facilityID), isSendable(place),
+              place.latitude.isFinite, place.longitude.isFinite,
+              abs(place.latitude) <= 90, abs(place.longitude) <= 180 else {
+            destinationStatus = "경로 또는 휴게소 정보가 바뀌었어요. 경로 상세를 다시 확인해 주세요."
+            return nil
+        }
+        let index = routeIndex + remainingInsertionIndex
+        let previous = index > 0 ? routeStops[index - 1] : nil
+        let next = routeStops[index]
+        let proposal = ActiveRestStopInsertion(facilityID: facilityID, planID: planID,
+            currentStopID: routeStops[routeIndex].id, previousStopID: previous?.id, nextStopID: next.id,
+            remainingInsertionIndex: remainingInsertionIndex,
+            previousName: remainingInsertionIndex > 0 ? previous?.place.name : nil, nextName: next.place.name)
+        return NaviPlacePrompt(place: place, suggestedRole: .waypoint, currentGoal: plan.destination,
+            source: .manualSearch, tripSignature: nil, activeRestInsertion: proposal)
+    }
+
+    /// A dedicated queue mutation, not the generic Navi picker: no new group,
+    /// no previous-record rewrite, no logbook re-link, no BLE re-send for future stops.
+    @discardableResult
+    func applyActiveRestStop(_ place: DestinationPlace, proposal: ActiveRestStopInsertion) -> Bool {
+        guard let plan = autoSwitchDetailPlan, hasActiveRoute, routeAutoSwitch,
+              finalETAOriginCoordinate() != nil, isSendable(place), place.latitude.isFinite, place.longitude.isFinite,
+              abs(place.latitude) <= 90, abs(place.longitude) <= 180,
+              RouteGuideService.finalDetail.revalidatedRestInsertionIndex(facilityID: proposal.facilityID,
+                  plan: plan, place: place) == proposal.remainingInsertionIndex,
+              let insertionIndex = RouteDetailSupport.insertionIndex(proposal, currentPlanID: plan.id,
+                  stopIDs: routeStops.map(\.id), currentIndex: routeIndex,
+                  registeredFacilities: routeRestFacilities) else {
+            destinationStatus = "경로가 바뀌었거나 이미 추가된 휴게소예요. 경로 상세를 다시 확인해 주세요."
+            return false
+        }
+        let atCurrent = insertionIndex == routeIndex
+        if atCurrent {
+            // Changing the immediate vehicle destination needs a confirmed Park,
+            // a working BLE connection, and no pending/stale current-send retry.
+            guard routeCurrentSent, !isSendingDestination, service.status == .connected,
+                  vin.count == 17, let sample = lastSample,
+                  sample.driveStateFresh, sample.gearFresh, sample.gear == .park,
+                  (sample.speedKmh.map { $0.isFinite && abs($0) <= 2 } ?? true),
+                  Date().timeIntervalSince(sample.date) >= 0,
+                  Date().timeIntervalSince(sample.date) <= 5 else {
+                destinationStatus = "현재 경유지보다 앞선 휴게소는 차량이 연결된 정차 상태(P)에서만 추가할 수 있어요."
+                return false
+            }
+        }
+        // Same manually entered facility/coordinate should not be duplicated;
+        // opposite-direction facilities are not merged solely by coordinates.
+        let pickedName = PlaceNameNormalizer.normalized(place.name)
+        if routeStops.contains(where: { candidate in
+            !pickedName.isEmpty && PlaceNameNormalizer.normalized(candidate.place.name) == pickedName &&
+            CLLocation(latitude: candidate.place.latitude, longitude: candidate.place.longitude)
+                .distance(from: CLLocation(latitude: place.latitude, longitude: place.longitude)) <= 75
+        }) {
+            destinationStatus = "이미 경로에 포함된 휴게소예요."
+            return false
+        }
+        let inserted = StopDraft(place: place, isBusiness: false)
+        routeAutoSwitchMetersPerStop = RouteDetailSupport.insertingSwitchDistance(
+            in: routeAutoSwitchMetersPerStop, stopCount: routeStops.count,
+            at: insertionIndex, defaultM: routeAutoSwitchMeters)
+        routeStops.insert(inserted, at: insertionIndex)
+        routeRestFacilities[inserted.id] = proposal.facilityID
+        routePlanRevision += 1
+        if atCurrent {
+            routeGeneration += 1
+            routeCurrentSent = false
+            restParkingCandidate = nil
+            lastRouteSendAttemptAt = nil
+            resetRouteRetryState()
+        }
+        saveRouteState()
+        updateActiveRouteText()
+        syncPiPRouteActive()
+        refreshFinalDestinationETAIfNeeded()
+        destinationStatus = "휴게소를 경로 순서에 맞춰 추가했어요."
+        appendLog("진단: 휴게소 경유지 추가 · 정차지 \(routeStops.count)개 · 현재 안내 변경=\(atCurrent)")
+        // Future insertions leave the current destination and retry state untouched.
+        if atCurrent { sendCurrentStop() }
+        return true
+    }
+
     func sendNextStop() {
         // 전송 중에 자동 전환과 버튼이 겹쳐 두 번 보내면 routeIndex가 건너뛰어
         // 엉뚱한 목적지가 나가므로, 보내는 중이면 무시한다.
         guard hasActiveRoute, !isSendingDestination else { return }
         routeIndex += 1
+        restParkingCandidate = nil
         resetRouteRetryState()
         if isBatchRoute {
             // 일괄 전송 모드: 차에는 이미 경유지+최종 목적지가 모두 들어가 있다.
@@ -1694,6 +1806,8 @@ final class AppModel: ObservableObject {
             service.onLog?("일괄 전송 모드: 버튼으로 앱 안내만 \(routeIndex + 1)/\(routeStops.count) \(routeStops[routeIndex].place.name)(으)로 전환")
             return
         }
+        // A previous destination's timeout must not fire during the next send.
+        routeGeneration += 1
         routeCurrentSent = false
         saveRouteState()
         syncPiPRouteActive()
@@ -1742,11 +1856,22 @@ final class AppModel: ObservableObject {
         if destinationStatus != "경로를 취소했어요" { destinationStatus = "경로를 취소했어요" }
     }
 
+    /// Real visits can legitimately trigger the arrival latch while parked.
+    /// Resume the same group's display only after the following destination is sent.
+    private func resumeGuidanceAfterRestSend() {
+        let defaults = UserDefaults.standard
+        let group = routeGroupId.uuidString
+        guard defaults.string(forKey: "guidanceEndedGroupId") != group else { return }
+        for key in ["guidanceArrivedGroupId", "guidanceHeldGroupId"] where defaults.string(forKey: key) == group {
+            defaults.set("", forKey: key)
+        }
+        defaults.set(0.0, forKey: "guidanceParkedAt")
+    }
+
     private func sendCurrentStop() {
         guard routeIndex < routeStops.count else { return }
         let stop = routeStops[routeIndex]
         let index = routeIndex
-        let total = routeStops.count
         guard vin.count == 17 else {
             lastRouteSendAttemptAt = Date()
             destinationStatus = "VIN은 17자리여야 합니다"; return
@@ -1778,22 +1903,30 @@ final class AppModel: ObservableObject {
             do {
                 try await service.sendDestination(vin: vin, place: stop.place)
                 // 그 사이 새 목적지를 보냈으면 옛 전송 완료가 새 상태를 덮지 않는다.
-                guard generation == routeGeneration else { return }
+                guard generation == routeGeneration, routeStops.indices.contains(index),
+                      routeIndex == index, routeStops[index].id == stop.id else { return }
+                let confirmedTotal = routeStops.count
                 // 목적지 탭에서 전송에 성공하면 주행 탭으로 자동 전환(0.7.137).
                 if selectedTab == 1 { selectedTab = 0 }
                 routeCurrentSent = true
                 saveRouteState()
-                recordSend(stop: stop, index: index, total: total)
+                recordSend(stop: stop, index: index, total: confirmedTotal)
+                if routeRestFacilities[stop.id] != nil ||
+                    (index > 0 && routeRestFacilities[routeStops[index - 1].id] != nil) {
+                    resumeGuidanceAfterRestSend()
+                }
                 #if canImport(ActivityKit)
                 LiveActivityManager.shared.start(destination: stop.place.name,
                                                  sample: lastSample, reason: "목적지 전송")
                 #endif
                 self.syncPiPRouteActive()
                 PiPManager.shared.prepareIfEnabled()
-                if index < total - 1 {
-                    destinationStatus = routeAutoSwitch
-                        ? "\(stop.place.name) 전송 완료. \(Self.kmText(switchMeters(at: index))) 전에 다음 목적지를 자동 전송해요"
-                        : "\(stop.place.name) 전송 완료."
+                if index < confirmedTotal - 1 {
+                    destinationStatus = routeRestFacilities[stop.id] != nil
+                        ? "\(stop.place.name) 전송 완료. 실제 정차 확인 후 다음 목적지로 전환해요"
+                        : (routeAutoSwitch
+                            ? "\(stop.place.name) 전송 완료. \(Self.kmText(switchMeters(at: index))) 전에 다음 목적지를 자동 전송해요"
+                            : "\(stop.place.name) 전송 완료.")
                 } else {
                     destinationStatus = "\(stop.place.name) 전송 완료"
                     routeStops = []
@@ -1896,7 +2029,11 @@ final class AppModel: ObservableObject {
                 latitude: current.place.latitude, longitude: current.place.longitude))
             text += String(format: " · 경유지까지 %.1fkm", meters / 1000)
         }
-        text += routeAutoSwitch ? " · \(Self.kmText(currentSwitchMeters)) 전 자동 전환" : " · 일괄 전송(도착 시 자동 전환)"
+        if routeRestFacilities[current.id] != nil {
+            text += " · 휴게소 정차 확인 후 자동 전환"
+        } else {
+            text += routeAutoSwitch ? " · \(Self.kmText(currentSwitchMeters)) 전 자동 전환" : " · 일괄 전송(도착 시 자동 전환)"
+        }
         if activeRouteText != text { activeRouteText = text }
     }
 
@@ -1917,6 +2054,27 @@ final class AppModel: ObservableObject {
             appendLog("진단: 경유 자동전환 판정 · 경유지까지 \(Int(meters))m · 출처=\(source) · 자동=\(routeAutoSwitch) · 전송중=\(isSendingDestination) · 현재전송됨=\(routeCurrentSent) · 정확도=\(Int(location.horizontalAccuracy))m")
         }
         guard routeCurrentSent, !isSendingDestination else { return }
+        if routeAutoSwitch, routeRestFacilities[current.id] != nil {
+            // No radius-based early handoff while passing a rest area on the mainline.
+            let now = Date()
+            guard BLELocationFix.usable(age: now.timeIntervalSince(location.timestamp),
+                                        accuracy: location.horizontalAccuracy, maxAge: 5),
+                  let sample = lastSample,
+                  RouteDetailSupport.restVisitEvidence(distanceM: meters, accuracyM: location.horizontalAccuracy,
+                    parked: sample.gear == .park && sample.gearFresh && sample.driveStateFresh,
+                    speedKmh: sample.speedKmh, sampleAge: now.timeIntervalSince(sample.date)) else {
+                restParkingCandidate = nil
+                return
+            }
+            if restParkingCandidate?.stopID != current.id {
+                restParkingCandidate = (current.id, now)
+                return
+            }
+            guard let candidate = restParkingCandidate, now.timeIntervalSince(candidate.since) >= 5 else { return }
+            service.onLog?("휴게소 정차 확인 · 다음 목적지 자동 전송")
+            sendNextStop()
+            return
+        }
         // 정확도가 너무 낮으면 엉뚱한 위치로 조기 전환할 수 있어 건너뛴다.
         guard BLELocationFix.usable(age: Date().timeIntervalSince(location.timestamp), accuracy: location.horizontalAccuracy, maxAge: 5) else { return }
         if !routeAutoSwitch {
