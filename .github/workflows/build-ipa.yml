@@ -77,7 +77,14 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            VERSION_ARGS=(MARKETING_VERSION=0.8.28 CURRENT_PROJECT_VERSION=255)
+            MARKETING_VERSION=$(sed -n 's/^MARKETING_VERSION=//p' version.txt | tr -d ' \r')
+           CURRENT_PROJECT_VERSION=$(sed -n 's/^CURRENT_PROJECT_VERSION=//p' version.txt | tr -d ' \r')
+            if [ -z "$MARKETING_VERSION" ] || [ -z "$CURRENT_PROJECT_VERSION" ]; then
+              echo "version.txt에서 버전을 읽지 못했습니다"; exit 1
+            fi
+            echo "MARKETING_VERSION=$MARKETING_VERSION" >> "$GITHUB_ENV"
+            echo "CURRENT_PROJECT_VERSION=$CURRENT_PROJECT_VERSION" >> "$GITHUB_ENV"
+            VERSION_ARGS=(MARKETING_VERSION="$MARKETING_VERSION" CURRENT_PROJECT_VERSION="$CURRENT_PROJECT_VERSION")
           fi
           xcodebuild \
             -project TeslaBLELogger.xcodeproj \
@@ -97,8 +104,8 @@ jobs:
           if [ -z "$APP_PATH" ]; then echo "빌드된 .app을 찾지 못했습니다"; exit 1; fi
           echo "App: $APP_PATH"
           if [ "$GITHUB_REF_NAME" = "test" ]; then
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "0.8.28"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "255"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "$MARKETING_VERSION"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")" = "$CURRENT_PROJECT_VERSION"
           fi
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
@@ -109,5 +116,4 @@ jobs:
         with:
           name: DriveLog-unsigned-ipa
           path: DriveLog-unsigned.ipa
-
 
