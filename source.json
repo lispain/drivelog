@@ -14,7 +14,7 @@
           "date": "2026-12-31T05:10:27Z",
           "size": 38352141,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 255 · 483da60\n• Move test version to version.txt (0.8.28, build 255)",
+          "localizedDescription": "테스트 · 빌드 255 · 483da60\n• Assisted Driving 배지 핸들 아이콘·초록 테두리, FSD 인게이지 시 배경 초록 톤",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52905448139/DriveLog-unsigned.ipa"
         },
         {
