@@ -1,5 +1,11 @@
 # Drive Log acceptance criteria
 
+## Current task: bounded BLE read recovery (2026-12-31 KST)
+- Base test 47c9140 (0.8.33/260); target 0.8.34/261. Real logs: compression OFF 3.6% primary failure, 14.3s max gap with a reconnect, ON 2.3%, 7.4s max; differing drives are not a controlled proof.
+- Keep serial authenticated telemetry, prioritize fresh DriveState; pace normal driving reads and retry a missed response promptly with bounded adaptive deadlines based on actual successful RTTs, avoiding tight retry/reconnect loops. Preserve three-failure recovery, stationary behavior and destination priority.
+- Defer nonessential and temporarily non-overdue auxiliary reads during recovery; bounded age override preserves charge/location. Keep known-working compressed mode unless explicit fault/decode failure; fallback remains for unproven firmware. No new read categories or vehicle commands.
+- Keep FSD 3s freshness, immediate explicit inactive/unknown and trip accounting unchanged. Record aggregate latency, elapsed failure and cause without coordinates or wire bytes. Synthetic regression tests, native build and real passive observation separate; sequential self-review only; main/Waypoint untouched.
+
 ## Current task: provider-specific route guidance icons (2026-12-31 KST)
 - Base test e9bdadb (0.8.32/259); target test 0.8.33/260. Naver Directions 5/15 guide types must not enter Kakao REST/KNRGCode mapping. Source: https://api.ncloud-docs.com/docs/application-maps-directions5 and https://api.ncloud-docs.com/docs/application-maps-directions15.
 - Normalize every documented Naver maneuver into an explicit shared display symbol before creating a route step; preserve it through full-detail concatenation, timeline, current/next guidance and render keys. Keep Kakao SDK and REST behavior unchanged. Unknown/missing Naver code: neutral symbol instead of guessed direction; preserve provider instructions.

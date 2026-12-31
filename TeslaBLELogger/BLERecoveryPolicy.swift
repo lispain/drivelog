@@ -6,14 +6,36 @@ struct BLERecoveryPolicy {
         hadDriveSample && driving ? 3 : 5
     }
 
-    static func shouldUsePlain(rejected: Bool, decodeFailed: Bool, consecutiveCompressedTimeouts: Int) -> Bool {
-        rejected || decodeFailed || consecutiveCompressedTimeouts >= 2
+    static func shouldUsePlain(rejected: Bool, decodeFailed: Bool,
+                               consecutiveCompressedTimeouts: Int, verifiedCompression: Bool = false) -> Bool {
+        // An ordinary timeout is not evidence of unsupported compression when
+        // this vehicle has already returned authenticated compressed telemetry.
+        rejected || decodeFailed || (!verifiedCompression && consecutiveCompressedTimeouts >= 2)
     }
 
-    // Essential location/charge must not starve if drive RTT is consistently slow.
-    // The stricter latency/cooldown guard is applied only to optional probes.
-    static func auxiliaryAllowed(consecutiveDriveSuccesses: Int) -> Bool {
-        consecutiveDriveSuccesses >= 2
+    static func targetInterval(driving: Bool, recovering: Bool) -> TimeInterval {
+        driving ? (recovering ? 0.85 : 0.65) : 2
+    }
+
+    static func remainingDelay(turnSeconds: TimeInterval, driving: Bool, recovering: Bool) -> TimeInterval {
+        // A small quiet gap also applies when the round trip itself exceeds the target.
+        max(driving ? 0.12 : 0, targetInterval(driving: driving, recovering: recovering) - max(0, turnSeconds))
+    }
+
+    static func retryDelay(driving: Bool, timeout: Bool, failures: Int) -> TimeInterval {
+        guard driving, timeout else { return 0.5 }
+        return failures == 1 ? 0.2 : 0.45
+    }
+
+    static let auxiliaryQuietSeconds: TimeInterval = 0.12
+
+    static func auxiliaryAllowed(consecutiveDriveSuccesses: Int, secondsSinceFailure: TimeInterval = .infinity,
+                                 driveTurnSeconds: TimeInterval = 0, driving: Bool = false,
+                                 overdue: Bool = false) -> Bool {
+        guard consecutiveDriveSuccesses >= 2 else { return false }
+        // Give primary data a recovery window, unless deferred charge/location
+        // have reached twice their ordinary interval. Never starve them indefinitely.
+        return !driving || overdue || (secondsSinceFailure >= 5 && driveTurnSeconds <= 1)
     }
 
     static func optionalProbeAllowed(secondsSinceFailure: TimeInterval, driveTurnSeconds: TimeInterval,
@@ -23,5 +45,33 @@ struct BLERecoveryPolicy {
 
     static func optionalProbeRetryDelay(failures: Int) -> TimeInterval {
         failures >= 3 ? 300 : 60
+    }
+
+    /// Bounded rolling latency estimate, fed only actual successful primary reads.
+    /// Start conservatively; shorten only after six healthy driving responses.
+    /// After failure, enlarge the next deadline and require new evidence to reduce it.
+    struct DriveTiming {
+        private(set) var timeout: TimeInterval = 2.5
+        private var recent: [TimeInterval] = []
+
+        mutating func succeeded(seconds: TimeInterval, driving: Bool) {
+            guard seconds.isFinite, seconds >= 0 else { return }
+            guard driving else {
+                recent.removeAll(keepingCapacity: true)
+                timeout = max(2.5, timeout - 0.1)
+                return
+            }
+            recent.append(seconds)
+            if recent.count > 12 { recent.removeFirst() }
+            let sorted = recent.sorted()
+            let p90 = sorted[Int(ceil(Double(sorted.count) * 0.9)) - 1]
+            let target = min(4, max(recent.count >= 6 ? 2.0 : 2.5, p90 * 2 + 0.5))
+            timeout = min(4, max(target, timeout - 0.1))
+        }
+
+        mutating func failed(isTimeout: Bool) {
+            recent.removeAll(keepingCapacity: true)
+            timeout = isTimeout ? min(4, max(2.5, timeout + 0.5)) : max(2.5, timeout)
+        }
     }
 }

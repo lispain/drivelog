@@ -1,5 +1,10 @@
 # Drive Log progress
 
+## 2026-12-31 KST — BLE read recovery (0.8.34/261)
+- Base 47c9140. Compared real driving windows: known compressed replies were more reliable in this sample, but route/conditions differ. Implemented 0.65/0.85s driving cadence, 0.12s minimum quiet gap, bounded rolling RTT-based deadlines (2–4s) and faster first missed-read retry; retain 3 consecutive failures before session recovery.
+- Defer auxiliary categories during instability with overdue override. Explicit compression faults/decode errors still permit fallback; generic timeouts alone no longer disable previously verified compression. Add aggregated response latency and timeout counts, no raw identifiers. FSD freshness/accounting, destination sending, main untouched.
+- Added synthetic policy regressions; native CI and passive real-vehicle observation pending. Sequential self-review only.
+
 ## 2026-12-31 KST — NAVER route guide icons (0.8.33/260)
 - Base e9bdadb. Naver Directions 5/15 uses separate numeric type semantics; raw Naver types previously reached Kakao's icon mapping, causing wrong arrows and roundabouts. Map all published Naver type codes to explicit shared symbols; propagate symbols across concatenated route, route detail and guide publishing. Unknown codes get a neutral icon. Include grade-separated entries, ramps and merges without relying on Kakao text keyword filter.
 - All published code families covered by synthetic smoke fixture. Existing Kakao SDK/REST logic, route requests, ETA, vehicle commands and main unchanged. Native CI and physical iPhone visual verification pending.

@@ -34,6 +34,48 @@ struct BLERecoverySmoke {
         precondition(!BLERecoveryPolicy.optionalProbeAllowed(secondsSinceFailure: 10, driveTurnSeconds: 1, driving: true))
         precondition(BLERecoveryPolicy.optionalProbeAllowed(secondsSinceFailure: 10, driveTurnSeconds: 0.4, driving: true))
         precondition(BLERecoveryPolicy.optionalProbeRetryDelay(failures: 3) == 300)
+        // Real compressed replies establish compatibility; ordinary missed reads do not undo it.
+        precondition(!BLERecoveryPolicy.shouldUsePlain(rejected: false, decodeFailed: false,
+            consecutiveCompressedTimeouts: 3, verifiedCompression: true))
+        precondition(BLERecoveryPolicy.shouldUsePlain(rejected: true, decodeFailed: false,
+            consecutiveCompressedTimeouts: 0, verifiedCompression: true))
+        precondition(BLERecoveryPolicy.shouldUsePlain(rejected: false, decodeFailed: true,
+            consecutiveCompressedTimeouts: 0, verifiedCompression: true))
+        precondition(BLERecoveryPolicy.targetInterval(driving: true, recovering: false) == 0.65)
+        precondition(BLERecoveryPolicy.targetInterval(driving: true, recovering: true) == 0.85)
+        precondition(BLERecoveryPolicy.remainingDelay(turnSeconds: 1, driving: true, recovering: false) == 0.12)
+        precondition(BLERecoveryPolicy.remainingDelay(turnSeconds: 0.5, driving: false, recovering: false) == 1.5)
+        precondition(BLERecoveryPolicy.retryDelay(driving: true, timeout: true, failures: 1) == 0.2)
+        precondition(BLERecoveryPolicy.retryDelay(driving: true, timeout: true, failures: 2) == 0.45)
+        precondition(BLERecoveryPolicy.retryDelay(driving: false, timeout: true, failures: 1) == 0.5)
+        precondition(BLERecoveryPolicy.retryDelay(driving: true, timeout: false, failures: 1) == 0.5)
+        precondition(!BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: 2,
+            secondsSinceFailure: 2, driveTurnSeconds: 0.5, driving: true))
+        precondition(!BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: 2,
+            secondsSinceFailure: 8, driveTurnSeconds: 1.2, driving: true))
+        precondition(BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: 2,
+            secondsSinceFailure: 2, driveTurnSeconds: 1.2, driving: true, overdue: true))
+        precondition(!BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: 1,
+            secondsSinceFailure: 8, driveTurnSeconds: 0.5, driving: true, overdue: true))
+        precondition(BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: 2,
+            secondsSinceFailure: 8, driveTurnSeconds: 0.5, driving: true))
+        var timing = BLERecoveryPolicy.DriveTiming()
+        for _ in 0..<5 { timing.succeeded(seconds: 0.5, driving: true) }
+        precondition(timing.timeout == 2.5)
+        for _ in 0..<12 { timing.succeeded(seconds: 0.5, driving: true) }
+        precondition(abs(timing.timeout - 2.0) < 0.0001)
+        timing.failed(isTimeout: true)
+        precondition(timing.timeout == 2.5)
+        for _ in 0..<5 { timing.succeeded(seconds: 0.5, driving: true) }
+        precondition(timing.timeout == 2.5)
+        // Slower successful replies immediately restore generous deadlines; clamp at four seconds.
+        timing.succeeded(seconds: 1.5, driving: true)
+        precondition(timing.timeout == 3.5)
+        timing.failed(isTimeout: true)
+        timing.failed(isTimeout: true)
+        precondition(timing.timeout == 4)
+        for _ in 0..<30 { timing.succeeded(seconds: 0.5, driving: false) }
+        precondition(timing.timeout == 2.5)
         print("BLE framer and bounded recovery policies OK")
     }
 }

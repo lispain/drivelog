@@ -128,6 +128,7 @@ final class TeslaBLEService {
             resetKnownDriveCache()
             compressionRetryAt = .distantPast
             lastCompressionRequested = nil
+            verifiedCompression = false
             lastDriveFailureAt = .distantPast
         }
         shouldStayConnected = true
@@ -206,8 +207,6 @@ final class TeslaBLEService {
     /// 차가 잠들어 있을 수 있는 첫 인포테인먼트 세션 시도는 짧게 끊는다.
     /// (차가 이미 깨워져 있으면 바로 성공하고, 아니면 빨리 wake로 넘어간다)
     private static let firstSessionAttemptTimeout: TimeInterval = 4
-    /// 데이터 조회 실패 후 다음 시도까지 기다리는 시간(예전 5초 → 1초).
-    private static let dataRetryDelayNanoseconds: UInt64 = 500_000_000
     /// 연결이 끊긴 뒤 재연결까지 기다리는 시간(예전 10초 → 2초).
     private static let reconnectDelayNanoseconds: UInt64 = 2_000_000_000
 
@@ -308,7 +307,10 @@ final class TeslaBLEService {
                 extraProbeRetryAt.removeAll()
                 // Keep a plain-response cooldown across reconnects for the same car.
                 compressionFailures = 0
-                driveTimeout = 2.5
+                driveTiming = BLERecoveryPolicy.DriveTiming()
+                driveResponseSeconds = 0
+                driveResponseMax = 0
+                driveTimeouts = 0
                 pollingCooldownUntil = .distantPast
                 compressedReplies = 0
                 plainReplies = 0
@@ -346,22 +348,20 @@ final class TeslaBLEService {
                         // Do not run a secondary query if navigation is waiting.
                         if !destinationCommandPending, BLERecoveryPolicy.auxiliaryAllowed(
                             consecutiveDriveSuccesses: consecutiveDriveSuccesses) {
-                            try await fetchOneAuxiliary(vehicle, sample: sample, turnStartedAt: turnStartedAt)
+                            try await fetchOneAuxiliary(vehicle, sample: sample, turnStartedAt: turnStartedAt,
+                                                        consecutiveDriveSuccesses: consecutiveDriveSuccesses)
                         }
                         logPollSummaryIfNeeded()
-                        // 목표 주기: 주행 0.4초, 실패 후 0.7초, 주차 2초. 응답이 온 뒤 추가로 자는 게
-                        // 아니라 턴 시작부터 재서 남은 시간만 쉰다. BLE 응답 자체가 목표보다
-                        // 오래 걸리면 쉬지 않고 바로 다음 턴으로 가므로, 실제 주기는
-                        // max(목표, BLE 응답 시간)이 된다. 더 짧게 잡으면 요청만 쌓이고
-                        // vehicleBusy·실패가 늘어 오히려 갱신이 끊긴다.
+                        // 주행 기본 0.65초, 오류 후 0.85초. 응답 직후에도 최소 0.12초
+                        // 간격을 보장해 연속 요청이 차량 수신부를 밀어붙이지 않도록 한다.
                         let turnElapsed = Date().timeIntervalSince(turnStartedAt)
                         if isDrivingPoll, turnElapsed > 1,
                            lastSlowTurnLogAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
                             lastSlowTurnLogAt = Date()
-                            log("진단: BLE 폴링 턴이 느림 \(String(format: "%.1f", turnElapsed))초 (주행 목표 0.4~0.7초)")
+                            log("진단: BLE 폴링 턴이 느림 \(String(format: "%.1f", turnElapsed))초 (주행 목표 0.65~0.85초)")
                         }
-                        let targetInterval: TimeInterval = isDrivingPoll ? (Date() < pollingCooldownUntil ? 0.7 : 0.4) : 2.0
-                        let remaining = targetInterval - turnElapsed
+                        let remaining = BLERecoveryPolicy.remainingDelay(turnSeconds: turnElapsed,
+                            driving: isDrivingPoll, recovering: Date() < pollingCooldownUntil)
                         if remaining > 0 {
                             try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
                         }
@@ -389,12 +389,15 @@ final class TeslaBLEService {
                             continue
                         }
                         if failures >= limit {
+                            logPollSummaryIfNeeded(force: true)
                             log("진단: BLE 연속 조회 실패 \(failures)/\(limit) · 세션 복구")
                             throw error
                         }
                         log("데이터 조회 실패 \(failures)/\(limit): \(error.localizedDescription)")
                         status = .failed("데이터 조회 재시도 중 (\(failures)/\(limit)): \(error.localizedDescription)")
-                        try await Task.sleep(nanoseconds: Self.dataRetryDelayNanoseconds)
+                        let retryDelay = BLERecoveryPolicy.retryDelay(driving: isDrivingPoll,
+                            timeout: (error as? TeslaError) == .timeout, failures: failures)
+                        try await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
                     }
                 }
             } catch {
@@ -637,7 +640,12 @@ final class TeslaBLEService {
     private var destinationCommandPending = false
     private var pollingVehicle: TeslaVehicle?
     private var pollingRequestInFlight: Bool { pollingVehicle != nil && pollingVehicle === vehicle }
-    private var driveTimeout: TimeInterval = 2.5
+    private var driveTiming = BLERecoveryPolicy.DriveTiming()
+    private var driveTimeout: TimeInterval { driveTiming.timeout }
+    private var driveResponseSeconds: TimeInterval = 0
+    private var driveResponseMax: TimeInterval = 0
+    private var driveTimeouts = 0
+    private var verifiedCompression = false
     private var pollingCooldownUntil = Date.distantPast
     private var lastDriveFailureAt = Date.distantPast
     private var compressionRetryAt: Date = .distantPast
@@ -653,12 +661,16 @@ final class TeslaBLEService {
         UserDefaults.standard.object(forKey: "bleTelemetryCompression") as? Bool ?? true
     }
 
-    private func logPollSummaryIfNeeded() {
+    private func logPollSummaryIfNeeded(force: Bool = false) {
         let now = Date()
-        guard now.timeIntervalSince(lastPollSummaryAt) >= 30 else { return }
-        log("진단: BLE 30초 · 주행 성공 \(driveSuccesses) / 실패 \(driveFailures) · zlib \(compressedReplies) / 일반 \(plainReplies) · 주행 timeout \(String(format: "%.1f", driveTimeout))초")
+        guard driveSuccesses + driveFailures > 0,
+              force || now.timeIntervalSince(lastPollSummaryAt) >= 30 else { return }
+        let label = force ? "세션 복구 직전" : "30초"
+        let avg = driveSuccesses > 0 ? driveResponseSeconds / Double(driveSuccesses) : 0
+        log("진단: BLE \(label) · 주행 성공 \(driveSuccesses) / 실패 \(driveFailures) · zlib \(compressedReplies) / 일반 \(plainReplies) · 주행 timeout \(String(format: "%.1f", driveTimeout))초 · 응답 평균/최대 \(String(format: "%.2f", avg))/\(String(format: "%.2f", driveResponseMax))초 · timeout 횟수 \(driveTimeouts)")
         driveSuccesses = 0; driveFailures = 0
         compressedReplies = 0; plainReplies = 0
+        driveResponseSeconds = 0; driveResponseMax = 0; driveTimeouts = 0
         lastPollSummaryAt = now
     }
 
@@ -670,9 +682,11 @@ final class TeslaBLEService {
             lastCompressionRequested = enabled
             compressionRetryAt = .distantPast
             compressionFailures = 0
+            verifiedCompression = false
             log("진단: BLE zlib 압축 요청 \(enabled ? "ON" : "OFF")")
         }
         let compress = enabled && now >= compressionRetryAt
+        let started = ProcessInfo.processInfo.systemUptime
         do {
             let reply = try await vehicleData(vehicle, charge: false, drive: true, location: false,
                                              compress: compress, timeout: driveTimeout)
@@ -686,21 +700,28 @@ final class TeslaBLEService {
             }
             pendingLocation = nil
             driveSuccesses += 1
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+            driveResponseSeconds += elapsed
+            driveResponseMax = max(driveResponseMax, elapsed)
+            driveTiming.succeeded(seconds: elapsed, driving: isDrivingPoll)
             if compress {
                 compressionFailures = 0
+                if reply.compressed { verifiedCompression = true }
             }
-            driveTimeout = max(2.5, min(4.0, driveTimeout * 0.9))
             return (data, true)
         } catch {
             guard !Task.isCancelled else { throw CancellationError() }
             driveFailures += 1
+            let timedOut = (error as? TeslaError) == .timeout
+            driveTiming.failed(isTimeout: timedOut)
+            if timedOut { driveTimeouts += 1 }
             if let line = fieldProbe.failed(category: "DriveState") { log(line) }
             if let teslaError = error as? TeslaError {
-                if teslaError == .timeout { driveTimeout = min(4, driveTimeout + 0.5) }
                 if compress {
                     // Older firmware can reject experimental flags or silently ignore a request.
                     // Explicit unsupported faults switch to plain; after two consecutive timeouts
-                    // try plain for 30s, then probe compression again. Never disable it for MTU 25.
+                    // try plain for 30s only if compression has not already been verified.
+                    // A generic timeout on a known-working format does not imply rejection.
                     let rejected: Bool
                     if case .protocolFault(let code) = teslaError { rejected = [9, 10, 13].contains(code) }
                     else { rejected = false }
@@ -709,14 +730,17 @@ final class TeslaBLEService {
                     if case .malformedResponse(let details) = teslaError { decodeFailed = details.contains("zlib decode failed") }
                     else { decodeFailed = false }
                     if BLERecoveryPolicy.shouldUsePlain(rejected: rejected, decodeFailed: decodeFailed,
-                                                        consecutiveCompressedTimeouts: compressionFailures) {
+                                                        consecutiveCompressedTimeouts: compressionFailures,
+                                                        verifiedCompression: verifiedCompression) {
+                        verifiedCompression = false
                         compressionRetryAt = Date().addingTimeInterval(30)
                         compressionFailures = 0
                         log("진단: BLE 압축 응답 미확인/해석 실패 · 30초간 일반 응답으로 전환")
                     }
                 }
             }
-            log("데이터 요청 실패: 주행만, \(error.localizedDescription)")
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+            log("데이터 요청 실패: 주행만, \(error.localizedDescription) · 경과 \(String(format: "%.2f", elapsed))초")
             throw error
         }
     }
@@ -730,7 +754,8 @@ final class TeslaBLEService {
     private var extraProbeFailures: [String: Int] = [:]
     private var extraProbeRetryAt: [String: Date] = [:]
 
-    private func fetchOneAuxiliary(_ vehicle: TeslaVehicle, sample: VehicleSample, turnStartedAt: Date) async throws {
+    private func fetchOneAuxiliary(_ vehicle: TeslaVehicle, sample: VehicleSample, turnStartedAt: Date,
+                                   consecutiveDriveSuccesses: Int) async throws {
         let now = Date()
         let probeEnabled = UserDefaults.standard.bool(forKey: "bleExtendedProbe")
         if probeEnabled != extraProbeWasEnabled {
@@ -760,9 +785,19 @@ final class TeslaBLEService {
             }
             return
         }
-        // Oldest overdue wins, even if charge has never succeeded.
+        // Oldest overdue wins, with a bounded defer during primary recovery.
         let charge = chargeDue && (!locationDue || lastChargeFetchAt <= lastLocationFetchAt)
-        if charge { lastChargeFetchAt = now } else { lastLocationFetchAt = now }
+        let age = now.timeIntervalSince(charge ? lastChargeFetchAt : lastLocationFetchAt)
+        let interval = charge ? chargeInterval : locationInterval
+        guard BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: consecutiveDriveSuccesses,
+            secondsSinceFailure: now.timeIntervalSince(lastDriveFailureAt),
+            driveTurnSeconds: now.timeIntervalSince(turnStartedAt), driving: isDrivingPoll,
+            overdue: age >= interval * 2) else { return }
+        if isDrivingPoll {
+            try await Task.sleep(nanoseconds: UInt64(BLERecoveryPolicy.auxiliaryQuietSeconds * 1_000_000_000))
+        }
+        guard !destinationCommandPending, self.vehicle === vehicle else { return }
+        if charge { lastChargeFetchAt = Date() } else { lastLocationFetchAt = Date() }
         let category = charge ? "ChargeState" : "LocationState"
         do {
             let reply = try await vehicleData(vehicle, charge: charge, drive: false, location: !charge,
@@ -791,6 +826,10 @@ final class TeslaBLEService {
         let configDue = now.timeIntervalSince(lastExtraConfigProbeAt) >= 20 && now >= (extraProbeRetryAt["VehicleConfig"] ?? .distantPast)
         guard guiDue || configDue else { return }
         let field: UInt8 = configDue && (!guiDue || lastExtraGUIProbeAt != .distantPast) ? 6 : 1
+        if driving {
+            try await Task.sleep(nanoseconds: UInt64(BLERecoveryPolicy.auxiliaryQuietSeconds * 1_000_000_000))
+        }
+        guard !destinationCommandPending, self.vehicle === vehicle else { return }
         lastExtraProbeAt = now
         if field == 6 { lastExtraConfigProbeAt = now } else { lastExtraGUIProbeAt = now }
         let category = field == 1 ? "GuiSettings" : "VehicleConfig"
