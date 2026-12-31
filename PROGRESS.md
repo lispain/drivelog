@@ -1,5 +1,11 @@
 # Drive Log progress
 
+## 2027-01-01 KST — 전기차 통행료 요율 검증 및 조회 보완 (0.8.39/266)
+- Base 61a5820/265. 실기기에서 SDK 30% 요율과 경로 후보 미확인 확인. 지도 종류와 독립적인 SDK 초기화, 조회 단계별 안전한 이유, 선택 후보와 동일 경로 대조, 네이버 경로의 제한적 대안 요청, 일시 실패 수동 재조회. 활성 차량 안내·경고·BLE 불변.
+- 공식 한국도로공사 영업소 위치 RDF(382건 중 전국 고속국도 번호 대조 350개 후보, CC0 공개 카탈로그)를 묶고 이름·좌표·도로명 및 양쪽 요금소 순서/합계까지 확인. 기존 SDK 30% 의심 표시, 2027년 20% 정책 추정은 모든 유료 요금소가 확인된 때만 총액 표시. 혼합/누락/모호한 구간 미확인, 개별 통과 SDK 원본은 요율 미확인. 실제 결제와 구별.
+- 출처: https://data.ex.co.kr/link/locationinfoUnit/download ; https://data.edmgr.kr/dataView.do?id=ex_788 (CC0, 기준일/가동/감면 여부 없음); https://www.ex.co.kr/portal/biz/highwayGuide/routeInfoN.do ; https://www.law.go.kr/lsLinkCommonInfo.do?lsJoLnkSeq=1016740219 . 실제 등록된 전기차 전용 하이패스 조건. 도로별 비공개 요금표·실차 단말 청구는 별도.
+- SDK 공식 헤더 및 API 문서 read-only 독립 검토. Swift smoke/CI, IPA/source-test 및 새 데이터 리소스 패키징 확인 대기.
+
 ## 2027-01-01 KST — 요금소 GPS 날짜 누락 처리 (0.8.38/265)
 - 264의 회귀 검사 13개 통과, iOS 빌드는 SDK GPS timestamp Optional 오류로 실패. 누락 또는 만료된 시간의 요금소 표시만 생략하도록 수정. 원본과 후보 파일의 Git diff 검수 결과 이 한 곳 외 변경 없음. CI 재확인 대기.
 

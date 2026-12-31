@@ -16,6 +16,33 @@ struct RouteGeometrySmoke {
     }
 
     static func main() {
+        let iso = ISO8601DateFormatter()
+        let t2027 = iso.date(from: "2026-12-31T15:00:00Z")!
+        let t2026 = iso.date(from: "2026-12-31T14:59:59Z")!
+        assert(NationalEVTollPolicy.is2027(t2027) && !NationalEVTollPolicy.is2027(t2026), "KST tariff boundary")
+        let a = NationalEVTollPolicy.Gate(standardWon: 4_400, sdkEVWon: 3_080, verifiedNational: true)
+        let b = NationalEVTollPolicy.Gate(standardWon: 4_700, sdkEVWon: 3_290, verifiedNational: true)
+        let c = NationalEVTollPolicy.Gate(standardWon: 2_500, sdkEVWon: 1_750, verifiedNational: true)
+        let result = NationalEVTollPolicy.evaluate(standard: 11_600, electric: 8_120, gates: [a,b,c], at: t2027)
+        assert(result.currentWon == 9_280 && result.suspectedOldRate, "verified old-rate charges, 2027 estimate")
+        assert(NationalEVTollPolicy.gateEstimate(a, at: t2027) == 3_520, "eligible gate rate")
+        assert(NationalEVTollPolicy.gateEstimate(a, at: t2026) == nil, "don't apply 2027 retroactively")
+        let unknown = NationalEVTollPolicy.Gate(standardWon: 2_500, sdkEVWon: 1_750, verifiedNational: false)
+        assert(NationalEVTollPolicy.evaluate(standard: 11_600, electric: 8_120, gates: [a,b,unknown], at: t2027).currentWon == nil, "unknown toll blocks route total")
+        assert(NationalEVTollPolicy.evaluate(standard: 11_600, electric: 8_120, gates: [a,b], at: t2027).currentWon == nil, "unreconciled gate list blocks route total")
+        assert(NationalEVTollPolicy.evaluate(standard: 11_600, electric: 8_120, gates: [a,a,b,c], at: t2027).currentWon == nil, "duplicate charge")
+        let recent = NationalEVTollPolicy.Gate(standardWon: 4_400, sdkEVWon: 3_520, verifiedNational: true)
+        let correct = NationalEVTollPolicy.evaluate(standard: 4_400, electric: 3_520, gates: [recent], at: t2027)
+        assert(correct.currentWon == 3_520 && !correct.suspectedOldRate, "current SDK not discounted twice")
+        let ineligible = NationalEVTollPolicy.Gate(standardWon: 4_400, sdkEVWon: 4_400, verifiedNational: true)
+        assert(NationalEVTollPolicy.gateEstimate(ineligible, at: t2027) == nil, "no inferred discount")
+        let fixture = NationalEVTollPolicy.CatalogGate(name: "합성 A", routeNo: "001", routeName: "합성선A", lat: 37.0, lon:127.0)
+        assert(NationalEVTollPolicy.verifiedNationalGate(name: "합성 A TG", roadName: "합성고속도로", lat: 37.0004, lon:127.0, catalog:[fixture]), "gate and road identity")
+        assert(!NationalEVTollPolicy.verifiedNationalGate(name:"합성 B TG", roadName:"합성고속도로",lat:37.0004,lon:127.0,catalog:[fixture]), "different gate")
+        assert(!NationalEVTollPolicy.verifiedNationalGate(name:"합성 A TG", roadName:"지방도로",lat:37.0004,lon:127.0,catalog:[fixture]), "different road")
+        assert(!NationalEVTollPolicy.verifiedNationalGate(name:"합성 A TG", roadName:"합성고속도로",lat:37.01,lon:127.0,catalog:[fixture]), "coordinate mismatch")
+        assert(!NationalEVTollPolicy.verifiedNationalGate(name:"합성 A TG", roadName:"합성고속도로",lat:37.0004,lon:127.0,catalog:[fixture,fixture]), "ambiguity")
+
         let sparse = [point(0, 0, 0), point(1000, 0, 1000)]
         let dense = (0...10).map { point(Double($0 * 100), 0, Double($0 * 100)) }
         let query = [point(500, 30, 0), point(-20, 0, 20)]
@@ -30,6 +57,15 @@ struct RouteGeometrySmoke {
         let reversed = [point(1000, 0, 0), point(0, 0, 1000)]
         assert(!RouteGeometrySupport.orderedTollGeometryMatches(sparse, reversed),
                "reverse route must not inherit toll estimate")
+        assert(!RouteGeometrySupport.corroboratedTollGeometryMatches(sparse, reversed),
+               "reverse route never inherits corroborated quote")
+        let longBase = [point(0, 0, 0), point(236000, 0, 236000)]
+        let longDrift = [point(0, 0, 0), point(236000, 0, 236500)]
+        assert(RouteGeometrySupport.corroboratedTollGeometryMatches(longBase, longDrift),
+               "long-route arclength drift only, requires independent standard toll and gate evidence")
+        let longFork = [point(0,0,0), point(118000,300,118000), point(236000,0,236500)]
+        assert(!RouteGeometrySupport.corroboratedTollGeometryMatches(longBase,longFork),
+               "different geometry must not inherit toll quote")
         let doubled = [point(0, 0, 0), point(1000, 0, 1000), point(0, 0, 2000), point(1000, 0, 3000)]
         assert(!RouteGeometrySupport.orderedTollGeometryMatches(sparse, doubled),
                "extra traversal on same line is not the selected toll route")

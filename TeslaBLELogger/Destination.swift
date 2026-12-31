@@ -4068,8 +4068,9 @@ struct RouteCompareSheet: View {
     @State private var sendNotice: String?
     @State private var sendNoticeSeq = 0
     @State private var configuredTolls: [String: KakaoTollEstimate] = [:]
-    @State private var unavailableTollKeys = Set<String>()
+    @State private var unavailableTollKeys: [String: TollPreviewFailure] = [:]
     @State private var tollPreviewRequests = 0
+    @State private var tollRetrySequence = 0
 
     private var selectedTollKey: String { "\(pending.id.uuidString)#\(selectedOption.id)" }
     private var selectedOption: KakaoRecommendedRoutePlanner.RouteOption {
@@ -4201,60 +4202,93 @@ struct RouteCompareSheet: View {
         .padding(18)
         .background(DriveTheme.background)
         .environment(\.colorScheme, .dark)
-        .task(id: selectedTollKey) { await loadSelectedToll() }
+        .task(id: selectedTollKey + "#\(tollRetrySequence)") { await loadSelectedToll() }
     }
 
     @MainActor
     private func loadSelectedToll() async {
         let key = selectedTollKey
         let option = selectedOption
-        guard configuredTolls[key] == nil, !unavailableTollKeys.contains(key) else { return }
-        // Debounce rapid candidate changes, at most three selections (six SDK queries).
+        guard configuredTolls[key] == nil, unavailableTollKeys[key] == nil else { return }
         try? await Task.sleep(nanoseconds: 350_000_000)
         guard !Task.isCancelled, key == selectedTollKey else { return }
-        guard tollPreviewRequests < 3, let origin = pending.origin else {
-            unavailableTollKeys.insert(key); return
+        guard let origin = pending.origin else {
+            unavailableTollKeys[key] = .invalidRoute; return
         }
+        // At most 4 selected attempts on one sheet, at most 3 SDK calls per
+        // selected candidate. Never infer a price for an unverified alternative.
+        guard tollPreviewRequests < 4 else { unavailableTollKeys[key] = .sdkBusy; return }
         tollPreviewRequests += 1
-        let result = await KakaoTollPreview.shared.estimate(origin: origin,
-            destination: pending.finalStop.place,
+        let result = await KakaoTollPreview.shared.estimate(nativeKey: nativeAppKey,
+            origin: origin, destination: pending.finalStop.place,
             stops: option.mergedWaypoints, selected: option.polyline,
-            free: option.isFreeRoad)
+            free: option.isFreeRoad, allowAlternative: option.provider == .naver,
+            baselineWon: option.tollFare)
         guard !Task.isCancelled, key == selectedTollKey else { return }
-        if let result { configuredTolls[key] = result }
-        else { unavailableTollKeys.insert(key) }
+        switch result {
+        case .success(let quote):
+            configuredTolls[key] = quote
+            let policy = quote.policy(at: Date())
+            KakaoSafetyService.shared.onLog?("진단: 예상 통행료 SDK 확인 · 경로 제공사 \(option.provider.label) · 요금소 \(policy.confirmedGateCount)/\(policy.chargeCount) · 정책 \(policy.currentWon == nil ? "미확인" : "대조됨") · 이전 요율 의심 \(policy.suspectedOldRate ? "있음" : "없음")")
+        case .failure(let error):
+            unavailableTollKeys[key] = error
+            KakaoSafetyService.shared.onLog?("진단: 예상 통행료 미확인 · 경로 제공사 \(option.provider.label) · \(error.message)")
+        }
     }
 
     private var selectedTollSummary: some View {
         let key = selectedTollKey
         let baseline = selectedOption.tollFare.map { "약 \(Self.commaWon($0))원" } ?? "미확인"
+        let now = Date()
         return VStack(alignment: .leading, spacing: 3) {
             Text("\(selectedOption.provider.label) 경로 통행료: \(baseline)")
             if let result = configuredTolls[key] {
-                Text("카카오 SDK 전기차·하이패스 예상: \(Self.commaWon(result.electricWon))원")
-                if let standard = result.standardWon {
-                    if let difference = result.configuredDifference {
-                        Text("동일 경로 일반 설정 \(Self.commaWon(standard))원 · SDK 차이 \(Self.commaWon(difference))원")
-                    } else {
-                        Text("일반 설정 \(Self.commaWon(standard))원 · 할인 반영 미확인")
-                    }
+                let policy = result.policy(at: now)
+                if result.standardWon == 0 && result.electricWon == 0 && selectedOption.tollFare == 0 {
+                    Text("선택 경로 통행료 없음 · SDK·일반 모두 0원")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(DriveTheme.textPrimary)
+                } else if let amount = policy.currentWon {
+                    Text("2027 전기차·하이패스 정책 예상: 약 \(Self.commaWon(amount))원")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(DriveTheme.textPrimary)
                 } else {
-                    Text("동일 경로 일반 요금·할인 반영 미확인")
+                    Text("현재 연도 전기차 예상 요금 미확인 · 요금소 대조 \(policy.confirmedGateCount)/\(policy.chargeCount)")
+                }
+                Text("카카오 SDK 원본: \(Self.commaWon(result.electricWon))원" +
+                    (policy.suspectedOldRate ? " · 2026년 요율 의심" : " · 실제 결제 아님"))
+                    .foregroundStyle(policy.suspectedOldRate ? DriveTheme.orange : DriveTheme.textSecondary)
+                if let standard = result.standardWon {
+                    Text("동일 경로 일반 설정: \(Self.commaWon(standard))원")
+                }
+                if let issue = result.standardIssue { Text(issue) }
+                if result.standardWon != nil, !result.baselineMatches, result.electricWon > 0 {
+                    Text("경로 요금 또는 요금소 목록 대조 미완료")
                 }
                 if !result.gates.isEmpty {
                     let shown = Array(result.gates.prefix(3))
                     Text(shown.map { gate in
                         let name = gate.name.isEmpty ? "요금소" : gate.name
-                        guard gate.electricWon > 0 else { return "\(name) 요금 미확인" }
-                        if let standard = gate.standardWon, standard > 0 {
-                            return "\(name) \(Self.commaWon(gate.electricWon))원(일반 \(Self.commaWon(standard))원)"
+                        if let current = gate.currentPolicyWon(at: now) {
+                            return "\(name) 약 \(Self.commaWon(current))원(정책)"
                         }
-                        return "\(name) \(Self.commaWon(gate.electricWon))원"
+                        guard gate.electricWon > 0 else { return "\(name) 요금 미확인" }
+                        return "\(name) SDK \(Self.commaWon(gate.electricWon))원(요율 미확인)"
                     }.joined(separator: " · ") + (result.gates.count > shown.count ? " 외 \(result.gates.count - shown.count)곳" : ""))
                     .lineLimit(2)
                 }
-            } else if unavailableTollKeys.contains(key) {
-                Text("동일 경로 전기차 예상 요금 미확인")
+            } else if let issue = unavailableTollKeys[key] {
+                HStack(spacing: 7) {
+                    Text("전기차 예상 요금 미확인: \(issue.message)")
+                    if issue.transient, tollPreviewRequests < 4 {
+                        Button("다시 조회") {
+                            unavailableTollKeys.removeValue(forKey: key)
+                            tollRetrySequence += 1
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(DriveTheme.orange)
+                    }
+                }
             } else {
                 Text("동일 경로 전기차 예상 요금 조회 중…")
             }

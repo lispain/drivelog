@@ -1,5 +1,11 @@
 # Drive Log acceptance criteria
 
+## Current task: 전기차 통행료 2027 검증 개선 (2027-01-01 KST)
+- Base 61a5820 (0.8.38/265), target test 0.8.39/266. Actual user observed identical-route SDK EV 30% discount while 2027 national expressway rate is 20%, and another candidate was unavailable. Treat SDK amount as quote, not verified current tariff.
+- Make toll-only SDK initialization independent of map choice using the SDK's existing init state and key; no guidance start/stop/change or vehicle commands. Explain unavailable reasons, allow bounded retry after temporary initialization/cancellation; no guessing for mismatched routes.
+- Match complete selected path and both fuel quotes; verify original/merged waypoints and gate order. On 2027 national expressways only calculate law-based estimate when official tollgate identity, road evidence, and positive charge coverage reconcile. Unknown or mixed charge => no exact current total. No blanket multiplier to aggregate SDK/REST toll. Keep live SDK amount labeled as rate-unverified.
+- Synthetic tests for historical 30%, current 20%, unknown/mixed/zero, duplicates and dates; actual iOS build, IPA and source-test verification. Actual SDK on-device semantics and outside-verified eligibility remain unproven. No main/Waypoint/logbook/BLE/current guidance changes.
+
 ## Current task: 미연결 상태의 저장 경로 카드 보호 (2026-12-31 KST)
 - Base 4feef4c (0.8.36/263), target test 0.8.38/265 (264 iOS SDK 날짜 Optional 컴파일 오류 보완). 이전에 저장한 자동 전환 경로는 실제 차량 안내/최근 주행 연속에 대한 증거가 없으면 대시보드와 최종 상세에서 숨김. 취소 없이 보존, 현재 앱에서 명시적으로 설정한 경로와 실제 주행 중 일시 BLE 공백 유지. 도착·종료·접힘 래치 우회 방지.
 - 주행 확인 전 저장 경로의 불필요 재탐색·자동 재전송/전환 방지; 일단 차량 목적지 일치 확인 시 정상 복귀. 차계부·휴게소 실제 정차·BLE 수집 및 main은 변경하지 않는다.

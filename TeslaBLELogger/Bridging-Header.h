@@ -10,6 +10,7 @@
 
 #import <KNSDK/KNSDK.h>
 #import <KNSDK/KNNaviView.h>
+#include <string.h>
 
 /// KATEC → WGS84 좌표 변환(0.7.118). Swift 임포터가 이 ObjC 메서드의 이름을 어떤 형태로
 /// 가져오는지에 기대지 않게, Bridging Header에서 바로 부른다(DoublePoint.x=경도, y=위도).
@@ -93,7 +94,28 @@ static inline void KNSetGPSBackgroundUpdate(KNSDK *sdk, BOOL enabled) {
 
 /// Read-only route query on a temporary KNTrip; never starts or replaces guidance.
 /// Use the SDK's declared Objective-C selector rather than relying on Swift naming.
-static inline void KNPreviewRoute(KNTrip * _Nonnull trip, SInt32 avoid,
+static inline void KNPreviewRoute(KNTrip * _Nonnull trip, SInt32 priority, SInt32 avoid,
     void (^ _Nonnull completion)(KNError * _Nullable, NSArray<KNRoute *> * _Nullable)) {
-    [trip routeWithPriority:KNRoutePriority_Recommand avoidOptions:avoid completion:completion];
+    [trip routeWithPriority:(KNRoutePriority)priority avoidOptions:avoid completion:completion];
+}
+
+/// Match SDK's actual Objective-C encoding rather than guess structure tags.
+static inline BOOL KNPreviewDecodeWGS84(NSValue * _Nonnull boxed, DoublePoint * _Nonnull outPoint) {
+    if (strcmp(boxed.objCType, @encode(DoublePoint)) != 0) return NO;
+    [boxed getValue:outPoint size:sizeof(DoublePoint)];
+    return YES;
+}
+
+/// Do not mistake a partial waypoint leg for a complete selected trip.
+static inline SInt32 KNPreviewViaStatus(KNRoute * _Nonnull route, NSArray<KNPOI *> * _Nonnull vias) {
+    SInt32 previous = route.totalDist + 20;
+    BOOL missing = NO;
+    for (KNPOI *via in vias) {
+        KNLocation *loc = [route locationOfPoi:via];
+        if (loc == nil) { missing = YES; continue; }
+        SInt32 remaining = [route remainDistFromLocation:loc];
+        if (remaining < 0 || remaining > route.totalDist + 20 || remaining > previous + 20) return -1;
+        previous = remaining;
+    }
+    return missing ? 0 : 1;
 }

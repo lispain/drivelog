@@ -826,10 +826,10 @@ struct DashboardView: View {
                 Text(gate.isJustPassed ? "통과" : distanceText(max(0, gate.distanceM)))
                     .foregroundStyle(DriveTheme.textSecondary)
                 Spacer(minLength: 4)
-                Text(gate.expectedWon.map { "예상 \($0.formatted(.number.locale(Locale(identifier: "ko_KR"))))원" } ?? "예상 요금 미확인")
+                Text(gate.expectedWon.map { "SDK \($0.formatted(.number.locale(Locale(identifier: "ko_KR"))))원(요율 미확인)" } ?? "예상 요금 미확인")
                     .foregroundStyle(DriveTheme.orange)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.75)
             }
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(DriveTheme.textPrimary)

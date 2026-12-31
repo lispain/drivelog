@@ -212,6 +212,31 @@ enum RouteGeometrySupport {
         return true
     }
 
+    /// Cartographic sampling can drift gradually over a long trip. This is not
+    /// sufficient by itself for a toll quote: the caller must also establish the
+    /// selected provider's standard total and matched, in-order tollgate anchors.
+    static func corroboratedTollGeometryMatches(_ base: [Point], _ candidate: [Point]) -> Bool {
+        guard let a0 = base.first, let a1 = base.last, let b0 = candidate.first, let b1 = candidate.last,
+              a1.alongM > a0.alongM, b1.alongM > b0.alongM else { return false }
+        let al = a1.alongM - a0.alongM, bl = b1.alongM - b0.alongM
+        let diff = abs(al - bl)
+        guard diff <= max(180, min(1000, al * 0.004)),
+              distances(from: [a0], to: [b0]).first.map({ $0 <= 60 }) == true,
+              distances(from: [a1], to: [b1]).first.map({ $0 <= 60 }) == true,
+              isFaithful(base, candidate) else { return false }
+        let tolerance = min(400, 120 + diff)
+        func ordered(_ a: [Point], _ b: [Point], _ al: Double, _ bl: Double) -> Bool {
+            guard let start = a.first, let target = b.first else { return false }
+            for p in sampled(a, step: max(40, al / 2000)) {
+                let f = (p.alongM - start.alongM) / al
+                guard let q = point(at: target.alongM + f * bl, in: b),
+                      distances(from: [p], to: [q]).first.map({ $0 <= tolerance }) == true else { return false }
+            }
+            return true
+        }
+        return ordered(base, candidate, al, bl) && ordered(candidate, base, bl, al)
+    }
+
     struct BranchCandidate {
         let alongM: Double
         let score: Double
@@ -326,5 +351,125 @@ enum RouteGeometrySupport {
               radiusM.isFinite, radiusM >= 35, radiusM <= 10_000,
               accuracyM <= min(25, radiusM * 0.5) else { return false }
         return distanceM + accuracyM <= radiusM
+    }
+}
+
+/// Policy estimate is separate from an SDK quote and never a payment record.
+/// Source: Toll Road Act enforcement decree art. 8; national expressways only,
+/// 2027 rate is 20% for eligible registered EV electronic payment.
+enum NationalEVTollPolicy {
+    struct Gate: Equatable {
+        let standardWon: Int
+        let sdkEVWon: Int
+        let verifiedNational: Bool
+    }
+    struct Estimate: Equatable {
+        let currentWon: Int?
+        let confirmedGateCount: Int
+        let chargeCount: Int
+        let suspectedOldRate: Bool
+    }
+
+    static func is2027(_ date: Date) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        return calendar.component(.year, from: date) == 2027
+    }
+
+    static func resembles2026(standard: Int, ev: Int, at date: Date) -> Bool {
+        guard is2027(date), standard >= 1_000, standard <= 10_000_000, ev >= 0, ev < standard else { return false }
+        // Provider can round slightly, but don't treat any discount as evidence.
+        return abs(Double(ev) - Double(standard) * 0.7) <= 10
+    }
+
+    static func gateEstimate(_ gate: Gate, at date: Date) -> Int? {
+        guard is2027(date), gate.verifiedNational, gate.standardWon > 0,
+              gate.standardWon <= 10_000_000, gate.sdkEVWon >= 0,
+              gate.sdkEVWon <= gate.standardWon else { return nil }
+        // A positive SDK EV adjustment consistent with the old or current national
+        // rate corroborates the gate match, not eligibility alone.
+        let standard = Double(gate.standardWon), electric = Double(gate.sdkEVWon)
+        guard abs(electric - standard * 0.7) <= 10 || abs(electric - standard * 0.8) <= 10 else { return nil }
+        return Int((standard * 0.8).rounded())
+    }
+
+    static func evaluate(standard: Int?, electric: Int, gates: [Gate], at date: Date) -> Estimate {
+        let chargeGates = gates.filter { $0.standardWon > 0 || $0.sdkEVWon > 0 }
+        let confirmed = chargeGates.compactMap { gateEstimate($0, at: date) }
+        let suspectedOld = standard.map { resembles2026(standard: $0, ev: electric, at: date) } == true
+            || chargeGates.contains { resembles2026(standard: $0.standardWon, ev: $0.sdkEVWon, at: date) }
+        let valid = gates.allSatisfy { (0...10_000_000).contains($0.standardWon) && (0...10_000_000).contains($0.sdkEVWon) }
+        let standardSum = valid ? gates.reduce(0) { $0 + $1.standardWon } : -1
+        let electricSum = valid ? gates.reduce(0) { $0 + $1.sdkEVWon } : -1
+        let complete = is2027(date) && valid && !chargeGates.isEmpty
+            && confirmed.count == chargeGates.count
+            && standard == standardSum && electric == electricSum
+        return Estimate(currentWon: complete ? confirmed.reduce(0, +) : nil,
+                        confirmedGateCount: confirmed.count, chargeCount: chargeGates.count,
+                        suspectedOldRate: suspectedOld)
+    }
+
+    struct CatalogGate: Decodable {
+        let name: String
+        let routeNo: String
+        let routeName: String
+        let lat: Double
+        let lon: Double
+    }
+
+    static func normalizedGateName(_ value: String) -> String {
+        var s = value.uppercased().filter { !$0.isWhitespace && $0 != "-" }
+        for suffix in ["요금소", "영업소", "TG"] where s.hasSuffix(suffix) {
+            s = String(s.dropLast(suffix.count))
+            break
+        }
+        return s
+    }
+
+    static func normalizedRoadName(_ value: String) -> String {
+        var s = value.uppercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "·" && $0 != "ㆍ" && $0 != "~" }
+        // Official RDF uses direction suffix A/B after the national route name.
+        if s.hasSuffix("선A") || s.hasSuffix("선B") { s.removeLast() }
+        for suffix in ["고속도로", "고속국도", "선"] where s.hasSuffix(suffix) {
+            s = String(s.dropLast(suffix.count))
+            break
+        }
+        return s
+    }
+
+    /// Require exact normalized gate name, unique nearby official coordinate
+    /// AND a corroborating exact national-road name reported by the SDK.
+    /// Coordinate/road type alone do not prove EV eligibility.
+    static func verifiedNationalGate(name: String, roadName: String?, lat: Double, lon: Double,
+                                     catalog: [CatalogGate]) -> Bool {
+        let normalized = normalizedGateName(name)
+        guard !normalized.isEmpty, let roadName, !normalizedRoadName(roadName).isEmpty,
+              lat.isFinite, lon.isFinite, (33...39).contains(lat), (124...132).contains(lon) else { return false }
+        let query: RouteGeometrySupport.Point = (lat: lat, lon: lon, alongM: 0)
+        let matches = catalog.filter {
+            let knownAliases: [String: Set<String>] = [
+                // Explicit old/current names confirmed in the EX national route list:
+                // https://www.ex.co.kr/portal/biz/highwayGuide/routeInfoN.do
+                "012": ["88올림픽", "광주대구"],
+                "020": ["대구포항", "새만금포항"],
+                "025": ["호남", "논산천안"],
+                "030": ["당진상주", "당진영덕"],
+                "035": ["중부", "통영대전", "대전통영", "중부선대전통영"],
+                "040": ["평택음성", "평택제천"],
+                "060": ["서울춘천", "서울양양"],
+                "065": ["동해", "울산포항"],
+                "100": ["서울외곽순환", "수도권제1순환"],
+                "451": ["중부내륙의지", "중부내륙지선"],
+                "551": ["중앙지선", "중앙의지선"]
+            ]
+            let road = normalizedRoadName(roadName)
+            let roadMatches = normalizedRoadName($0.routeName) == road ||
+                knownAliases[$0.routeNo]?.contains(road) == true
+            guard normalizedGateName($0.name) == normalized,
+                  !$0.routeNo.isEmpty, roadMatches else { return false }
+            let point: RouteGeometrySupport.Point = (lat: $0.lat, lon: $0.lon, alongM: 0)
+            return RouteGeometrySupport.distances(from: [query], to: [point]).first.map { $0 <= 150 } == true
+        }
+        return matches.count == 1
     }
 }
