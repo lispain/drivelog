@@ -14,7 +14,7 @@
           "date": "2026-12-31T21:46:50Z",
           "size": 38524819,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 265 · 61a5820\n• 요금소 GPS 날짜 누락 처리 및 iOS 빌드 오류 수정 (0.8.38/265)\n• 저장 경로 표시 및 전기차 예상 통행료·요금소 안내 개선 (0.8.37/264)",
+          "localizedDescription": "테스트 · 빌드 265 · 61a5820\n• 실제 주행 경로는 유지하고, 도착·미연결 시 이전 저장 경로 카드 표시 방지\n• 동일 경로의 카카오 SDK 일반차 대비 전기차·하이패스 예상 통행료 비교, 불확실한 할인은 미확인 표시\n• 주행 중 현재 경로 요금소 이름·거리·예상 요금 및 통과 표시 (실제 결제 금액 아님)\n• GPS 시간 정보가 없거나 오래되면 요금소 표시만 생략, 기존 경고 유지\n• 2027년 할인 적용 금액은 실기기 대조 필요",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53042490797/DriveLog-unsigned.ipa"
         },
         {
