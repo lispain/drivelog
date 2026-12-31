@@ -220,13 +220,6 @@ enum CameraAlertMetrics {
         min(max(value, offsetYRange.lowerBound), offsetYRange.upperBound)
     }
 
-    /// 배지 크기 배율 범위와 기본값(0.8.27). 기본 1 = 기존 크기 그대로.
-    static let scaleRange: ClosedRange<Double> = 0.6...1.8
-    static let defaultScale: Double = 1
-
-    static func clampScale(_ value: Double) -> Double {
-        min(max(value, scaleRange.lowerBound), scaleRange.upperBound)
-    }
 }
 
 /// Assisted Driving 배지 위치 범위와 기본값(0.8.24).
@@ -248,6 +241,14 @@ enum AssistedDrivingBadgeMetrics {
 
     static func clampOffsetY(_ value: Double) -> Double {
         min(max(value, offsetYRange.lowerBound), offsetYRange.upperBound)
+    }
+
+    /// 배지 크기 배율 범위와 기본값(0.8.27). 기본 1 = 기존 크기 그대로.
+    static let scaleRange: ClosedRange<Double> = 0.6...1.8
+    static let defaultScale: Double = 1
+
+    static func clampScale(_ value: Double) -> Double {
+        min(max(value, scaleRange.lowerBound), scaleRange.upperBound)
     }
 }
 
