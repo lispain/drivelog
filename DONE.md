@@ -4,7 +4,7 @@ Copy/update the task-specific section for every meaningful task. Use **PENDING**
 
 ## Current task: branch-driven automatic waypoint selection (2026-12-31 KST)
 - Base: test `5c8caacbcd5f2b644e8ef4c043e2c04f3373da37` (0.8.26/253); target 0.8.27/254. User approved criteria table + safety cap.
-- Criteria: no distance gate; identical short route = no pins, identical 70km+ = one middle insurance pin; divergent branches get pins regardless of distance; long divergent segments filled at ~15km spacing; auto cap 10, longest branches first, uncovered branches stay unverified; no safe point = no forced pin, unverified notice.
+- Criteria: no distance gate; identical route = no pins at any distance; divergent branches get pins regardless of distance; long divergent segments filled at ~15km spacing; auto cap 10, longest branches first, uncovered branches stay unverified; no safe point = no forced pin, unverified notice.
 - Verification: shape/time mismatch on any candidate (not only FREE) adds a detour pin at the largest deviation and re-verifies, up to 6 attempts; partial pins + unverified label retained on failure.
 - Gates: CI build pending until observed; real-car test BLOCKED until passive road test. main untouched, no IPA requested.
 

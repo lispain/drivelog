@@ -188,7 +188,7 @@ enum RouteGeometrySupport {
             guard queries.count >= 2 else { return false }
             let ds = distances(from: queries, to: b)
             guard ds.allSatisfy({ $0.isFinite && $0 <= 180 }) else { return false }
-            return runs(points: queries, distances: ds).isEmpty
+            return runs(points: queries, distances: ds, minSeparation: 35, minLength: 60).isEmpty
         }
         return matches(base, candidate) && matches(candidate, base)
     }

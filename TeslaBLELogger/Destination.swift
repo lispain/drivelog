@@ -2596,13 +2596,13 @@ struct CommuteRouteSheet: View {
 /// 후보들을 함께 만들어 지도 팝업에서 비교·선택하게 한다.
 /// 차가 최종 목적지만 보고 원치 않는 경로로 가는 것을 막으려는 선택 옵션이다.
 /// 부작용 방지 규칙:
-/// - 거리 게이트는 없다(0.8.27). 후보끼리 동일하면 짧은 경로는 경유지 없이, 70km 이상 긴 경로만
-///   중간 핀 1개를 보험으로 넣는다. 경로가 갈라지면 거리와 무관하게 분기마다 핀을 우선 배치한다.
+/// - 거리 게이트는 없다(0.8.27). 후보끼리 동일하면 거리와 무관하게 경유지 없이 확정하고,
+///   경로가 갈라지면 5km라도 분기마다 핀을 우선 배치한다.
 /// - 분기점·출구·교차로 등 안내 지점 800m 안쪽은 피하고, 직선 구간(전후 300m 방위 변화
 ///   작음)과 같은 도로명이 이어지는 구간을 우선한다.
 /// - 두 후보 경로(RECOMMEND·TIME)가 모두 계산되면 조건 없이 두 후보를 함께 표시한다.
 ///   짧은 분기도 쌍별 경로 형상으로 구분하고, 분기 도로에 자동 경유지를 우선 배치한다.
-///   경로 형상이 같으면 짧은 경로는 핀 없이, 70km 이상만 중간 핀 1개를 넣는다.
+///   경로 형상이 같으면 거리와 무관하게 핀 없이 확정한다.
 /// - 성공한 후보(추천·최단)가 모두 이미 무료(toll == 0)면 무료 도로(FREE)는 호출·표시를 생략한다(0.8.2).
 /// - 고속도로 구간 지점이 있으면 자동 전환 거리 기본값을 5km로 넉넉히 잡는다.
 /// - 경유지를 넣은 경로의 도착 시간(소요시간)이 원래 경로보다 일정 이상
@@ -2755,8 +2755,6 @@ enum KakaoRecommendedRoutePlanner {
     /// 자동 경유지 안전 상한(0.8.27). 거리별 개수·후보별 상한(4/6곳)은 없앴고, 분기 개수·길이가
     /// 개수를 정한다. 이 상한을 넘게 갈라지면 길고 크게 갈라진 분기부터 채우고 나머지는 미검증 안내.
     private static let maxAutoWaypoints: Int = 10
-    /// 후보끼리 동일해도 중간 핀 1개를 보험으로 넣는 긴 경로 기준(m, 0.8.27).
-    private static let longIdenticalRouteM: Double = 70_000
     private static let guideAvoidM: Double = 800
     private static let endAvoidM: Double = 3_000
     /// 갈라진 구간 경유지 후보에서 출발지·목적지로부터 피할 거리(m).
@@ -3042,23 +3040,8 @@ enum KakaoRecommendedRoutePlanner {
                     diagnostic: "\(priority) 갈라진 구간에 안전 지점 없음 · 목적지만 전송 팝업")
             }
             candidateNote = "갈라진 구간 후보 \(candidateSets.first?.count ?? 0)곳"
-        } else if base.distanceM >= longIdenticalRouteM {
-            // 2. 다른 후보와 동일하지만 긴 경로: 테슬라 경로 보장이 없어 중간 핀 1개만 보험으로 넣는다.
-            for fraction in [0.5, 0.4, 0.6] {
-                guard let pick = pickCandidate(in: base,
-                                               targetM: (base.points.last?.alongM ?? base.distanceM) * fraction,
-                                               excluding: []) else { continue }
-                let highway = isHighwayRoad(pick.road)
-                let desired = appliedDesiredKm(highway: highway, context: context)
-                candidateSets.append([AutoWaypointCandidate(
-                    alongM: pick.alongM, lat: pick.lat, lon: pick.lon, road: pick.road,
-                    desiredSwitchKm: desired,
-                    switchKm: safeSwitchKm(alongM: pick.alongM, desiredKm: desired, highway: highway),
-                    highway: highway)])
-            }
-            candidateNote = "긴 동일 경로 중간 핀 후보 \(candidateSets.count)세트"
         } else {
-            // 3. 동일 경로이고 길지 않음: 자동 경유지 없이 팝업 확인 후 전송한다.
+            // 동일 경로: 거리와 무관하게 자동 경유지 없이 확정한다(0.8.27 최종 기준).
             return OptionOutcome(
                 option: plainOption(base: base, priority: priority,
                                     manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
@@ -3082,6 +3065,7 @@ enum KakaoRecommendedRoutePlanner {
         // 무료 도로(FREE) 검증에서 시간 예산은 통과했지만 유료 요금이 남은 후보 중 가장 작은 요금(0원이 없을 때 채택).
         var tollFallback: (option: RouteOption, toll: Int?, diagnostic: String)? = nil
         var tollPinAdds = 0
+        var deviationPeaks: [Double] = []
         var stopValidation = false
         var partialSets: [(pins: [AutoWaypointCandidate], proximityChecked: Bool)] = []
         var rejectedPinPositions = Set<Double>()
@@ -3158,6 +3142,25 @@ enum KakaoRecommendedRoutePlanner {
                     retainPartial(chosen, checkRoute: checkRoute)
                     failureNotes.append("\(chosen.count)곳 경로 형태/분기 경유지 불일치")
                     // 모든 후보 공통(0.8.27): 가장 크게 갈라진 이탈 지점에 핀 1곳을 보강해 재검증한다.
+                    // 같은 구간에서 반복 이탈하면 핀을 무한히 늘리지 않고 가까운 기존 핀을 옮긴다.
+                    if let peak = mostDeviatedBaseAlongM(base: base, checkRoute: checkRoute) {
+                        let repeated = deviationPeaks.contains { abs($0 - peak) < 1_000 }
+                        deviationPeaks.append(peak)
+                        if repeated, let nearest = chosen.indices.min(by: {
+                            abs(chosen[$0].alongM - peak) < abs(chosen[$1].alongM - peak)
+                        }), abs(chosen[nearest].alongM - peak) < 2_000 {
+                            var moved = chosen
+                            moved.remove(at: nearest)
+                            if let extra = detourCandidate(base: base, checkRoute: checkRoute,
+                                                           existing: moved, context: context),
+                               abs(extra.alongM - chosen[nearest].alongM) >= 300 {
+                                moved.append(extra)
+                                chosen = moved.sorted { $0.alongM < $1.alongM }
+                                failureNotes.append("반복 이탈 구간 핀 이동 → \(chosen.count)곳")
+                                continue validation
+                            }
+                        }
+                    }
                     if chosen.count < capAuto,
                        let extra = detourCandidate(base: base, checkRoute: checkRoute,
                                                     existing: chosen, context: context) {
@@ -3461,13 +3464,13 @@ enum KakaoRecommendedRoutePlanner {
             let desired = appliedDesiredKm(highway: highway, context: context)
             let point: RouteGeometrySupport.Point = (pick.lat, pick.lon, pick.alongM)
             let separation = RouteGeometrySupport.distances(from: [point], to: checkRoute.points).first ?? .infinity
-            guard separation.isFinite, separation >= divergentPointMinDistM,
+            guard separation.isFinite, separation >= 80,
                   let anchor = pointAt(in: base, alongM: base.sectionBoundsM.filter({ $0 < pick.alongM }).max() ?? 0)
             else { continue }
             let anchorDistance = straightDistanceM(lat1: pick.lat, lon1: pick.lon, lat2: anchor.lat, lon2: anchor.lon)
             guard let radius = RouteGeometrySupport.branchSwitchRadius(
                 separationM: separation, maximumM: min(10_000, desired * 1000),
-                minimumM: highway ? 200 : 35, previousAnchorDistanceM: anchorDistance),
+                minimumM: 35, previousAnchorDistanceM: anchorDistance),
                 existing.allSatisfy({ prior in
                     let priorRadius = prior.branchRadiusM ?? prior.switchKm * 1000
                     return abs(prior.alongM - pick.alongM) >= radius + priorRadius + 100
@@ -3486,7 +3489,7 @@ enum KakaoRecommendedRoutePlanner {
         let distances = distancesToRoute(from: base.points, to: [checkRoute])
         guard distances.count == base.points.count,
               let maxIndex = distances.indices.max(by: { distances[$0] < distances[$1] }),
-              distances[maxIndex] >= divergentPointMinDistM else { return nil }
+              distances[maxIndex] >= 120 else { return nil }
         return base.points[maxIndex].alongM
     }
 
@@ -3597,7 +3600,9 @@ enum KakaoRecommendedRoutePlanner {
         var unresolvedPairs = 0
         for other in others {
             let distances = RouteGeometrySupport.distances(from: points, to: other.points)
-            let ranges = RouteGeometrySupport.runs(points: points, distances: distances)
+            // 짧고 가까운 분기(고가/일반, 본선/측도, 진출입로)도 놓치지 않게 문턱을 낮춘다(0.8.27).
+            let ranges = RouteGeometrySupport.runs(points: points, distances: distances,
+                                                   minSeparation: 35, minLength: 60)
             if ranges.isEmpty { unresolvedPairs += 1 }
             for range in ranges {
                 windows.append(BranchWindow(range: range, distances: distances))
@@ -3624,21 +3629,34 @@ enum KakaoRecommendedRoutePlanner {
 
             let desired = appliedDesiredKm(highway: highway, context: context)
             let maximum = min(10_000, desired * 1000)
-            let minimum: Double = highway ? 200 : 35
+            // 고속도로·고가·측도처럼 가까이 붙은 다른 도로도 분기로 인정한다(0.8.27).
+            let minimum: Double = 35
+            let specialRoad = ["고가", "측도", "진출", "진입", "램프"].contains { road.contains($0) }
             // The preceding manual stop (or origin) must not already be inside the
             // branch pin's arrival radius, including routes that loop back geographically.
             let anchorAlong = base.sectionBoundsM.filter { $0 < along }.max() ?? points[0].alongM
             guard let anchor = pointAt(in: base, alongM: anchorAlong) else { continue }
             let anchorDistance = straightDistanceM(lat1: point.lat, lon1: point.lon, lat2: anchor.lat, lon2: anchor.lon)
-            let covered = matching.filter { id in
-                RouteGeometrySupport.branchSwitchRadius(separationM: windows[id].distances[index],
-                                                         maximumM: maximum, minimumM: minimum,
-                                                         previousAnchorDistanceM: anchorDistance) != nil
+            // 분기점·합류점 바로 옆은 피하고 고유 구간의 안쪽을 우선한다(0.8.27).
+            let insideUniqueSegment = matching.contains { id in
+                let range = windows[id].range
+                let start = points[range.lowerBound].alongM
+                let end = points[range.upperBound].alongM
+                let margin = min(150.0, (end - start) * 0.2)
+                return along >= start + margin && along <= end - margin
             }
+            guard insideUniqueSegment else { continue }
+            func radiusFor(_ separation: Double) -> Double? {
+                if let radius = RouteGeometrySupport.branchSwitchRadius(
+                    separationM: separation, maximumM: maximum, minimumM: minimum,
+                    previousAnchorDistanceM: anchorDistance) { return radius }
+                // 도로 종류가 확실히 다른 구간은 이격이 작아도 최소 반경으로 인정한다.
+                if (specialRoad || highway), separation >= 40, anchorDistance > 80 { return 35 }
+                return nil
+            }
+            let covered = matching.filter { radiusFor(windows[$0].distances[index]) != nil }
             guard let separation = covered.map({ windows[$0].distances[index] }).min(),
-                  let radius = RouteGeometrySupport.branchSwitchRadius(separationM: separation,
-                                                                       maximumM: maximum, minimumM: minimum,
-                                                                       previousAnchorDistanceM: anchorDistance)
+                  let radius = radiusFor(separation)
             else { continue }
 
             // 경유지 전후 실제 경로 방향을 확인해 급회전/진출입부를 제외한다.
@@ -3649,8 +3667,15 @@ enum KakaoRecommendedRoutePlanner {
             guard turn <= 30 else { continue }
             let stableRoad = !road.isEmpty && roadName(in: base, at: along - 80) == road
                 && roadName(in: base, at: along + 80) == road
+            // 고유 구간 중간에 가까운 핀을 우선한다(분기점·합류점 근처 회피, 0.8.27).
+            let centerDistance = covered.map { id -> Double in
+                let range = windows[id].range
+                let center = (points[range.lowerBound].alongM + points[range.upperBound].alongM) / 2
+                return abs(along - center)
+            }.min() ?? 0
             let score = Double(covered.count) * -1000 - min(separation, 1000) + turn * 8
-                - (stableRoad ? 80 : 0)
+                - (stableRoad ? 80 : 0) - (specialRoad ? 120 : 0)
+                + min(centerDistance, 2_000) * 0.1
             pool.append(AutoWaypointCandidate(alongM: along, lat: point.lat, lon: point.lon, road: road,
                                                desiredSwitchKm: desired, switchKm: desired, highway: highway,
                                                separation: separation, score: score, branchRadiusM: radius,
