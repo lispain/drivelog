@@ -200,7 +200,7 @@ final class AppModel: ObservableObject {
     private var routeIndex = 0
     private var routePurpose: TripPurpose = .business
     private var routeAutoSwitch = true
-    /// 팝업에서 고른 경로 조건(RECOMMEND 카카오 큰길 우선 · OPTIMAL 네이버 최적경로 · FREE 네이버 무료 도로, 0.7.190).
+    /// 팝업에서 고른 경로 조건(RECOMMEND 카카오 추천경로 · OPTIMAL 네이버 최적경로 · FREE 네이버 무료 도로, 0.7.190).
     /// 자동 전환 최종 목적지 ETA 재조회에도 같은 조건을 쓴다.
     private var routePriority: String = "RECOMMEND"
     /// 실제 선택된 후보의 길찾기 제공자. 구버전·수동 경로에는 없을 수 있다.
@@ -1672,7 +1672,7 @@ final class AppModel: ObservableObject {
         switch priority {
         case "OPTIMAL": return "최적경로"
         case "FREE": return "무료 도로"
-        default: return provider == .naver ? "최적경로" : "큰길 우선"
+        default: return provider == .naver ? "최적경로" : "카카오 추천경로"
         }
     }
 

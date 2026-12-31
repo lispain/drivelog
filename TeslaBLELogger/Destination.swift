@@ -1612,7 +1612,7 @@ struct DestinationView: View {
                     return
                 }
                 // 바로 보내지 않고 추천경로를 지도 확인 팝업으로 보여 준다.
-                // 팝업에서 '추천 (큰길 우선)'과 '최단 시간' 두 후보를 비교·선택해 전송한다.
+                // 팝업에서 세 후보를 비교·선택해 전송한다.
                 pendingRoutePlan = PendingRoutePlan(options: plan.options,
                                                     defaultOptionID: plan.defaultOptionID,
                                                     manualWaypoints: manualWaypoints,
@@ -2589,7 +2589,7 @@ struct CommuteRouteSheet: View {
 
 // MARK: - 카카오 추천경로 경유지 자동 등록 (추천·최단 시간 동시 비교)
 
-/// 경로 후보(카카오 추천·큰길 우선, 네이버 최적경로, 네이버 무료 도로)를 받아 중간 지점을
+/// 경로 후보(카카오 추천경로, 네이버 최적경로, 네이버 무료 도로)를 받아 중간 지점을
 /// 경유지로 자동 등록한다(0.8.27: 전체 거리가 아니라 갈라진 구간의 개수·길이가 핀 개수를 정하고,
 /// 안전 상한은 자동 최대 10곳. 긴 분기 구간은 약 15km 간격으로 채운다).
 /// 무료 도로(FREE)는 경유지를 넣은 경로를 avoid 없이(유료 허용) 다시 탐색해 실제 유료 요금(toll)이 0원인지 검증한다(0.7.188).
@@ -2624,7 +2624,7 @@ enum KakaoRecommendedRoutePlanner {
     struct RouteOption: Identifiable {
         /// "RECOMMEND"(카카오) / "OPTIMAL"(네이버 traoptimal) / "FREE"(네이버 traavoidtoll)
         var id: String
-        /// "추천 (큰길 우선)" / "최단 시간" / "무료 도로"
+        /// "카카오 추천경로" / "최적경로" / "무료 도로"
         var label: String
         /// Actual provider that produced this option, including initial fallback.
         var provider: RouteEngine = .kakao
@@ -2662,7 +2662,7 @@ enum KakaoRecommendedRoutePlanner {
         var tollFare: Int? = nil
     }
 
-    /// 경로 후보별 고정 색(0.7.187): 추천(큰길 우선)=파랑(#0A84FF), 최단 시간=연보라(#BF5AF2), 무료 도로=민트(#30D1C7).
+    /// 경로 후보별 고정 색(0.7.187): 카카오 추천경로=파랑(#0A84FF), 네이버 최적경로=연보라(#BF5AF2), 네이버 무료 도로=민트(#30D1C7).
     /// 그 밖의 id(출퇴근 미리보기 등)는 파랑이다. 카드를 탭해 선택이 바뀌어도 색이 뒤바뀌지 않는다.
     static func fixedColor(for id: String) -> Color {
         switch id {
@@ -2690,7 +2690,7 @@ enum KakaoRecommendedRoutePlanner {
         /// 진단 로그에 남길 한 줄 요약(후보별 자동 경유지 결과·검증 실패 이유).
         var diagnostic: String = ""
         /// 완전히 동일해 합쳐진 후보가 있을 때의 안내 문구(0.7.183).
-        /// 예: "추천(큰길 우선)·최단 시간·무료 도로 경로가 동일해 하나만 표시해요"
+        /// 예: "카카오 추천·네이버 최적경로 경로가 동일해 하나만 표시해요"
         var identicalNotice: String? = nil
     }
 
@@ -2790,7 +2790,7 @@ enum KakaoRecommendedRoutePlanner {
         "순환고속도로", "내부순환로", "외곽순환", "수도권제1순환", "수도권제2순환"
     ]
 
-    /// 후보 3개(0.8.27): 카카오 추천(큰길 우선) · 네이버 최적경로(traoptimal) · 네이버 무료 도로(traavoidtoll).
+    /// 후보 3개(0.8.27): 카카오 카카오 추천경로 · 네이버 최적경로(traoptimal) · 네이버 무료 도로(traavoidtoll).
     /// 최단 시간(TIME)은 역할이 겹쳐 제거했다. 한쪽 엔진 키가 없거나 실패하면 그 후보만 빼고 표시하고,
     /// 전부 실패할 때만 .failed를 돌려준다(호출 쪽은 차로 자동 전송하지 않는다).
     /// 분기 검출은 후보를 나머지 후보들과 쌍별 비교하는 기존 방식 그대로다.
@@ -3730,7 +3730,7 @@ enum KakaoRecommendedRoutePlanner {
     /// 출발지→경유지→목적지의 단순 경로 확인용 카카오 추천 경로 한 건을 받는다(0.7.182).
     /// 추천/최단 후보 비교나 자동 경유지 등록은 하지 않고 지도에 그릴 선과 거리·시간만 돌려준다.
     /// `priority`(0.7.190)가 "FREE"면 유료도로 제외(avoid=toll) 추천 경로, "TIME"이면 최단 시간,
-    /// 그 밖에는 추천(큰길 우선)으로 요청한다.
+    /// 그 밖에는 카카오 추천경로으로 요청한다.
     static func previewRoute(origin: DestinationPlace, waypoints: [DestinationPlace],
                              destination: DestinationPlace, apiKey: String,
                              priority: String = "RECOMMEND", preferred: RouteEngine = .kakao,
@@ -3781,11 +3781,11 @@ enum KakaoRecommendedRoutePlanner {
         priority == "TIME" ? "TIME" : "RECOMMEND"
     }
 
-    /// 팝업 카드에 보여 줄 후보 이름. 네이버 RECOMMEND는 traoptimal(실시간 최적)이라
-    /// '추천 (큰길 우선)'이 아니라 '최적경로'로 표시한다(0.8.27). 카카오 표기는 유지.
+    /// 팝업 카드에 보여 줄 후보 이름. 네이버 최적경로는 traoptimal(실시간 최적)이라
+    /// '카카오 추천경로'로 표시한다(0.8.27).
     private static func candidateLabel(for priority: String) -> String {
         switch priority {
-        case "RECOMMEND": return "추천 (큰길 우선)"
+        case "RECOMMEND": return "카카오 추천경로"
         case "OPTIMAL": return "최적경로"
         case "FREE": return "무료 도로"
         default: return priority
@@ -4053,7 +4053,7 @@ struct RouteCandidateOverlay: Identifiable {
 }
 
 /// 카카오 추천경로(추천·최단 시간·무료 도로)를 지도에서 비교·선택하는 팝업.
-/// 후보마다 고정 색이 있다(추천=파랑, 최단 시간=연보라, 무료 도로=민트). 선택한 후보의 경로는
+/// 후보마다 고정 색이 있다(추천=파랑, 네이버 최적경로=연보라, 네이버 무료 도로=민트). 선택한 후보의 경로는
 /// 두껍고 선명하게, 다른 후보는 같은 색의 얇은 반투명 선으로 함께 보여 준다.
 /// 주황 핀은 선택한 경로의 자동 경유지, 빨강 핀은 최종 목적지다.
 struct RouteCompareSheet: View {
