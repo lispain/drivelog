@@ -155,6 +155,8 @@ enum DriveSettingsKey {
     static let assistedDrivingBadgeOffsetX = "settings.assistedDrivingBadge.offsetX"
     /// Assisted Driving 배지 상하 오프셋(pt). 게이지 정사각 중심 기준, 기본 -72.5(속도 블록 기어 행 자리).
     static let assistedDrivingBadgeOffsetY = "settings.assistedDrivingBadge.offsetY"
+    /// Assisted Driving 배지 크기 배율(0.8.27). 기본 1(현재 크기).
+    static let assistedDrivingBadgeScale = "settings.assistedDrivingBadge.scale"
 }
 
 /// 주행 화면 우하단에 표시되는 단속 안내 아이콘 종류(0.7.128).
@@ -216,6 +218,14 @@ enum CameraAlertMetrics {
 
     static func clampOffsetY(_ value: Double) -> Double {
         min(max(value, offsetYRange.lowerBound), offsetYRange.upperBound)
+    }
+
+    /// 배지 크기 배율 범위와 기본값(0.8.27). 기본 1 = 기존 크기 그대로.
+    static let scaleRange: ClosedRange<Double> = 0.6...1.8
+    static let defaultScale: Double = 1
+
+    static func clampScale(_ value: Double) -> Double {
+        min(max(value, scaleRange.lowerBound), scaleRange.upperBound)
     }
 }
 
@@ -462,6 +472,8 @@ enum DriveSettings {
                      forKey: DriveSettingsKey.assistedDrivingBadgeOffsetX)
         defaults.set(AssistedDrivingBadgeMetrics.defaultOffsetY,
                      forKey: DriveSettingsKey.assistedDrivingBadgeOffsetY)
+        defaults.set(AssistedDrivingBadgeMetrics.defaultScale,
+                     forKey: DriveSettingsKey.assistedDrivingBadgeScale)
     }
     /// 고속도로 단속 안내 거리(m). 기본값 1,200m.
     static var highwayCameraAlertDistance: Int {

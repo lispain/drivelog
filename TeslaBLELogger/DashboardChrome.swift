@@ -283,16 +283,18 @@ enum SpeedClusterStyle: String, CaseIterable {
 struct AssistedDrivingBadge: View {
     /// Existing green style is reserved for a current, confirmed active observation.
     var isUnknown = false
+    /// 크기 배율(0.8.27). 기본 1 = 기존 크기.
+    var scale: Double = AssistedDrivingBadgeMetrics.defaultScale
     private var tint: Color { isUnknown ? DriveTheme.orange : DriveTheme.green }
 
     var body: some View {
         Text(isUnknown ? "FSD 미확인" : "Assisted Driving")
-            .font(.system(size: 19, weight: .semibold))
+            .font(.system(size: 19 * CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale)), weight: .semibold))
             .foregroundStyle(tint)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 8 * CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale)))
+            .padding(.vertical, 2 * CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale)))
             .background(tint.opacity(0.12), in: Capsule())
             .accessibilityLabel(isUnknown ? "FSD 현재 상태 미확인" : "Assisted Driving")
     }
@@ -307,9 +309,11 @@ struct AssistedDrivingBadgeOverlay: View {
     private var offsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
     @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetY)
     private var offsetY = AssistedDrivingBadgeMetrics.defaultOffsetY
+    @AppStorage(DriveSettingsKey.assistedDrivingBadgeScale)
+    private var scale = AssistedDrivingBadgeMetrics.defaultScale
 
     var body: some View {
-        AssistedDrivingBadge(isUnknown: isUnknown)
+        AssistedDrivingBadge(isUnknown: isUnknown, scale: scale)
             .offset(x: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetX(offsetX)),
                     y: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetY(offsetY)))
             .allowsHitTesting(false)

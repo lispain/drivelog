@@ -115,6 +115,8 @@ struct GuideLayoutEditorView: View {
     private var assistedOffsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
     @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetY)
     private var assistedOffsetY = AssistedDrivingBadgeMetrics.defaultOffsetY
+    @AppStorage(DriveSettingsKey.assistedDrivingBadgeScale)
+    private var assistedScale = AssistedDrivingBadgeMetrics.defaultScale
 
     // 선택된 정션뷰 비율의 값. 비율을 바꾸면 그 비율에 저장된 값을 다시 읽는다.
     @State private var junctionPreset = RouteGuideMetrics.defaultJunctionPreset
@@ -167,7 +169,7 @@ struct GuideLayoutEditorView: View {
             return "계기판 위 아이콘·배지를 탭하면 이름을 확인한 뒤, 끌어 옮기고 모서리 점을 끌어 크기를 조절할 수 있어요."
         }
         if !target.supportsResize {
-            return "‘\(target.label)’ 배지만 움직여요. 배지를 끌어서 원하는 위치로 옮기세요."
+            return "‘\(target.label)’ 배지만 움직여요. 끌어서 옮기고, 가운데 가이드에 가까워지면 스냅돼요. 크기는 아래 슬라이더로 조절해요."
         }
         return "‘\(target.label)’ 아이콘만 움직여요. 아이콘을 끌어 옮기고, 모서리 점을 끌어 크기를 조절해요."
     }
@@ -297,7 +299,7 @@ struct GuideLayoutEditorView: View {
     private func assistedDrivingSample() -> some View {
         if gaugeFrame.width > 1, gaugeFrame.height > 1 {
             let target = GuideEditTarget.assistedDriving
-            AssistedDrivingBadge()
+            AssistedDrivingBadge(scale: assistedScale)
                 .overlay {
                     if confirmedTarget == target {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -376,15 +378,26 @@ struct GuideLayoutEditorView: View {
     /// 화면 세로 정중앙(x = 너비/2)을 위끝~아래끝으로 잇는 세로 점선을 함께 그린다(0.7.140).
     /// 터치는 받지 않아 드래그·탭을 방해하지 않는다.
     private func alignmentGuideOverlay(previewSize: CGSize) -> some View {
-        let centerLineColor: Color = (confirmedTarget == .lane || confirmedTarget == .assistedDriving)
-            ? DriveTheme.blue.opacity(0.9)
-            : Color.white.opacity(0.3)
-        let centerLineWidth: CGFloat = (confirmedTarget == .lane || confirmedTarget == .assistedDriving) ? 1.5 : 1
+        // 배지 중심이 가운데에 스냅되면 가이드가 굵고 밝게 강조된다(0.8.27).
+        let badgeCenteredX = confirmedTarget == .assistedDriving && assistedOffsetX == 0
+        let badgeCenteredY = confirmedTarget == .assistedDriving && assistedOffsetY == 0
+        let centerLineColor: Color = badgeCenteredX
+            ? DriveTheme.green
+            : (confirmedTarget == .lane || confirmedTarget == .assistedDriving)
+                ? DriveTheme.blue.opacity(0.9)
+                : Color.white.opacity(0.3)
+        let centerLineWidth: CGFloat = badgeCenteredX ? 2.5
+            : (confirmedTarget == .lane || confirmedTarget == .assistedDriving) ? 1.5 : 1
         return ZStack(alignment: .topLeading) {
             guideDashedVerticalLine(x: previewSize.width / 2,
                                     color: centerLineColor,
                                     height: previewSize.height,
                                     lineWidth: centerLineWidth)
+            if confirmedTarget == .assistedDriving, gaugeFrame.height > 1 {
+                guideDashedLine(y: gaugeFrame.midY,
+                                color: badgeCenteredY ? DriveTheme.green : DriveTheme.blue.opacity(0.9),
+                                width: previewSize.width)
+            }
             if speedBottomY > 0 {
                 guideDashedLine(y: speedBottomY,
                                 color: Color.white.opacity(0.45),
@@ -549,8 +562,11 @@ struct GuideLayoutEditorView: View {
                 }
                 // 0.8.24: Assisted Driving 배지는 게이지 정사각 중심 기준 오프셋으로 자유롭게 옮긴다.
                 if target == .assistedDriving {
-                    let newX = AssistedDrivingBadgeMetrics.clampOffsetX(base.offsetX + Double(value.translation.width))
-                    let newY = AssistedDrivingBadgeMetrics.clampOffsetY(base.offsetY + Double(value.translation.height))
+                    var newX = AssistedDrivingBadgeMetrics.clampOffsetX(base.offsetX + Double(value.translation.width))
+                    var newY = AssistedDrivingBadgeMetrics.clampOffsetY(base.offsetY + Double(value.translation.height))
+                    // 가운데 맞추기 스냅(0.8.27): 중심 ±8pt 안이면 정확히 가운데로 붙는다.
+                    if abs(newX) <= 8 { newX = 0 }
+                    if abs(newY) <= 8 { newY = 0 }
                     applyPosition(target, preset: base.preset, offsetX: newX, offsetY: newY)
                     return
                 }
@@ -781,6 +797,7 @@ struct GuideLayoutEditorView: View {
             DriveSettings.resetAssistedDrivingBadgePlacement()
             assistedOffsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
             assistedOffsetY = AssistedDrivingBadgeMetrics.defaultOffsetY
+            assistedScale = AssistedDrivingBadgeMetrics.defaultScale
         }
     }
 
@@ -878,6 +895,20 @@ struct GuideLayoutEditorView: View {
                         .frame(width: 38, alignment: .leading)
                     GuideEditorSegmented(options: CameraAlertKind.allCases.map { (value: $0.rawValue, label: $0.label) },
                                          selection: cameraKindBinding)
+                }
+                if confirmedTarget == .assistedDriving {
+                    HStack(spacing: 8) {
+                        Text("배지 크기")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(DriveTheme.textTertiary)
+                        Slider(value: $assistedScale,
+                               in: AssistedDrivingBadgeMetrics.scaleRange,
+                               step: 0.05)
+                        Text("\(Int((AssistedDrivingBadgeMetrics.clampScale(assistedScale) * 100).rounded()))%")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(DriveTheme.textSecondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
                 }
                 HStack(spacing: 12) {
                     Button("이 아이콘 기본값으로") { resetConfirmedTarget() }
