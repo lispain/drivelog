@@ -14,7 +14,7 @@
           "date": "2026-12-31T08:10:21Z",
           "size": 38376008,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 262 · c40315f\n• Prefetch shared automatic route detail and ETA cache (0.8.35/262)",
+          "localizedDescription": "테스트 · 빌드 262 · c40315f\n• 자동 경유지 전환 시 남은 경유지를 포함한 최종 목적지 경로 상세 사전 조회 및 화면을 닫아도 캐시 유지\n• ETA와 경로 상세가 동일한 제공자·길찾기 결과 공유, 경유지 변경·경로 이탈 시 갱신\n• 다중 경유지 길찾기 API 활용, 휴게소·충전기 정보는 후속 조회\n• BLE 요청 간격·재시도·압축 유지 및 응답시간 진단 개선 포함 (261)",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52926740095/DriveLog-unsigned.ipa"
         },
         {
