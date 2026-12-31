@@ -2,7 +2,13 @@
 
 Copy/update the task-specific section for every meaningful task. Use **PENDING**, **PASS**, **FAIL**, **BLOCKED**, or **N/A** (with reason). A claim of PASS requires evidence. Do not mark an unavailable real-device test as PASS.
 
-## Current task: FSD freshness, BLE reliability and diagnostic follow-up (2026-12-31 KST)
+## Current task: branch-driven automatic waypoint selection (2026-12-31 KST)
+- Base: test `5c8caacbcd5f2b644e8ef4c043e2c04f3373da37` (0.8.26/253); target 0.8.27/254. User approved criteria table + safety cap.
+- Criteria: no distance gate; identical short route = no pins, identical 70km+ = one middle insurance pin; divergent branches get pins regardless of distance; long divergent segments filled at ~15km spacing; auto cap 10, longest branches first, uncovered branches stay unverified; no safe point = no forced pin, unverified notice.
+- Verification: shape/time mismatch on any candidate (not only FREE) adds a detour pin at the largest deviation and re-verifies, up to 6 attempts; partial pins + unverified label retained on failure.
+- Gates: CI build pending until observed; real-car test BLOCKED until passive road test. main untouched, no IPA requested.
+
+## Previous task: FSD freshness, BLE reliability and diagnostic follow-up (2026-12-31 KST)
 - Base: test `7c496072cc6c0a443ba195f900ae3f813612c4a7` (0.8.25/252); Pickle confirmed handoff. Preserve prior badge style/layout, short divergent waypoint fixes and main. Target test 0.8.26/253 if build/release verified.
 - FSD: distinguish fresh active, explicit inactive and unknown/stale; never present stale active as confirmed, preserve last observation timestamp, reset/recover promptly on session changes, avoid counting missing intervals as inactive or active. Synthetic tests for missing field, timeout, recovery, explicit off and stale/trip accounting. Retain the existing green active badge layout, provide concise unknown indication.
 - BLE: bound auxiliary probing and adaptive recovery, avoid overlapping or disruptive requests; primary drive sample first, isolate parse failures and diagnose gaps. No new vehicle commands, no raw identifiers or coordinates in diagnostic output.

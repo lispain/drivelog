@@ -1,5 +1,10 @@
 # Drive Log progress
 
+## 2026-12-31 KST — branch-driven automatic waypoint selection (0.8.27)
+- Base test 5c8caac (0.8.26/253). Removed 10km gate, distance-based pin counts and wanted fill; pin count now derives from divergent branch count/length with safety cap 10 (longest branches first, uncovered = unverified). Identical routes: no pins under 70km, one middle pin at 70km+. Long divergent segments filled at ~15km spacing.
+- Shape/time verification mismatch on RECOMMEND/TIME/FREE now adds a detour pin at the largest deviation and re-verifies (max 6 attempts), generalizing the FREE toll-detour logic; partial pins + unverified label retained on failure. FREE toll verification kept; FREE gap fill removed.
+- main untouched; no IPA requested. CI and passive real-car verification pending.
+
 ## 2026-12-31 KST — BLE reliability + FSD telemetry freshness + probe diagnostics
 - Handoff confirmed by Pickle; base test `7c496072cc6c0a443ba195f900ae3f813612c4a7`, target 0.8.26/253. Existing green badge layout, short branch waypoint logic and main retained.
 - Implemented serial receive snapshot and frame validation, driving recovery threshold and compressed-to-plain fallback, essential telemetry priority and per-category bounded optional probe retry. FSD status now distinguishes confirmed active/inactive from unavailable; gap and recovery diagnostics, historical statistics and accounting boundaries.
