@@ -1477,9 +1477,9 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             tollTracker.resetObservation()
             return empty
         }
-        let observedAt = locationGuide.gpsOrigin.timestamp
         let now = Date()
-        guard LiveTollSupport.isFresh(observedAt, now: now) else {
+        guard let observedAt = locationGuide.gpsOrigin.timestamp,
+              LiveTollSupport.isFresh(observedAt, now: now) else {
             tollTracker.resetObservation()
             return empty
         }
