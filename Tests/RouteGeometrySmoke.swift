@@ -113,6 +113,29 @@ struct RouteGeometrySmoke {
         assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 5, accuracyM: 26, radiusM: 450),
                "poor accuracy is never allowed even for large branch radii")
         assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 5, accuracyM: -1, radiusM: radius), "invalid accuracy blocked")
+        // 0.8.27 screenshot-case type: two branch pins, reroute still deviates on a
+        // short close parallel road (elevated vs surface). The close branch must be
+        // detected and the reroute rejected; a pin-forced reroute matching the base
+        // geometry verifies. Synthetic only, no personal route.
+        let baseRoute = (0...100).map { point(Double($0 * 100), 0, Double($0 * 100)) }
+        var deviated = baseRoute
+        for i in 40...42 { deviated[i] = point(Double(i * 100), 50, Double(i * 100)) }
+        let deviatedSamples = RouteGeometrySupport.sampled(deviated, step: 40)
+        let deviatedDistances = RouteGeometrySupport.distances(from: deviatedSamples, to: baseRoute)
+        assert(!RouteGeometrySupport.runs(points: deviatedSamples, distances: deviatedDistances,
+                                          minSeparation: 35, minLength: 60).isEmpty,
+               "short close parallel branch detected")
+        assert(!RouteGeometrySupport.isFaithful(baseRoute, deviated),
+               "reroute on close parallel road is not verified")
+        assert(RouteGeometrySupport.isFaithful(baseRoute, baseRoute),
+               "pin-forced reroute matching base geometry verifies")
+        // Safety cap: more branches than the cap selects at most the cap.
+        let manyBranches = (0..<15).map {
+            Branch(alongM: Double($0 * 1000), score: 0, radiusM: 45, requirements: [$0])
+        }
+        assert(RouteGeometrySupport.selectBranchIndices(
+            manyBranches, orderedRequirements: Array(0..<15), cap: 10, early: false).count == 10,
+               "branch selection respects the 10-pin safety cap")
         print("RouteGeometrySmoke passed")
     }
 }
