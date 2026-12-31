@@ -72,12 +72,79 @@ struct FSDBLESmoke {
         precondition(abs(result.assistedKm - 0.0804672) < 0.001)
         let decoded = try JSONDecoder().decode(FSDTripStats.self, from: JSONEncoder().encode(result))
         precondition(decoded == result)
-        func analysisSample(_ offset: Double, _ state: FSDBLEState?, fresh: Bool = true) -> VehicleSample {
-            VehicleSample(date: t.addingTimeInterval(offset), gear: .drive, speedKmh: 36, odometerKm: nil,
-                          batteryPercent: nil, rangeKm: nil, powerKw: 10, routeDestination: nil,
-                          routeMinutesToArrival: nil, routeKmToArrival: nil, routeEnergyAtArrival: nil,
-                          latitude: nil, longitude: nil, driveStateFresh: fresh, fsd: state)
+        func analysisSample(_ offset: Double, _ state: FSDBLEState?, fresh: Bool = true,
+                            gear: Gear = .drive, gearFresh: Bool = true,
+                            withLocation: Bool = false) -> VehicleSample {
+            let date = t.addingTimeInterval(offset)
+            return VehicleSample(date: date, gear: gear, speedKmh: 36, odometerKm: nil,
+                                 batteryPercent: nil, rangeKm: nil, powerKw: 10, routeDestination: nil,
+                                 routeMinutesToArrival: nil, routeKmToArrival: nil, routeEnergyAtArrival: nil,
+                                 latitude: withLocation ? 10 + offset / 10_000 : nil,
+                                 longitude: withLocation ? 20 : nil,
+                                 locationDate: withLocation ? date : nil,
+                                 locationAccuracyM: withLocation ? 1 : nil,
+                                 driveStateFresh: fresh, gearFresh: gearFresh, fsd: state)
         }
+        // Current mode and last received values are separate. Never reuse a
+        // prior active value after a missing field, timeout, cached gear or reconnect.
+        let statsOnly = FSDBLEState.decode(Data(floating(16, 10)))!
+        precondition(FSDBLEState.decode(Data(bytes(21, monthly)))?.monthlyMileage.count == 1)
+        var tracker = FSDAssistanceTracker()
+        precondition(!tracker.presentation(now: t, logging: true).showsBadge)
+        tracker.observe(analysisSample(0, on))
+        let confirmed = tracker.presentation(now: t, logging: true)
+        precondition(confirmed.status == .active && confirmed.statisticsFresh)
+        precondition(confirmed.showsBadge && !confirmed.showUnknownBadge)
+        precondition(confirmed.lastObservation?.date == t)
+        let stale = tracker.presentation(now: t.addingTimeInterval(3), logging: true)
+        precondition(stale.status == .unknown && stale.showUnknownBadge && !stale.statisticsFresh)
+        precondition(stale.lastStatistics?.date == t && stale.lastObservation?.active == true)
+        tracker.observe(analysisSample(1, nil))
+        let missing = tracker.presentation(now: t.addingTimeInterval(1), logging: true)
+        precondition(missing.status == .unknown && missing.showsBadge && !missing.statisticsFresh)
+        precondition(missing.lastStatistics == confirmed.lastStatistics)
+        tracker.observe(analysisSample(2, statsOnly))
+        let partial = tracker.presentation(now: t.addingTimeInterval(2), logging: true)
+        precondition(partial.status == .unknown && partial.statisticsFresh)
+        precondition(partial.lastObservation?.date == t)
+        tracker.observe(analysisSample(3, off))
+        let disengaged = tracker.presentation(now: t.addingTimeInterval(3), logging: true)
+        precondition(disengaged.status == .inactive && !disengaged.showsBadge)
+        tracker.observe(analysisSample(4, on, gearFresh: false))
+        let cachedGear = tracker.presentation(now: t.addingTimeInterval(4), logging: true)
+        precondition(cachedGear.status == .unknown && cachedGear.lastObservation?.active == false)
+        precondition(cachedGear.statisticsFresh)
+        tracker.observe(analysisSample(5, on, fresh: false))
+        precondition(tracker.presentation(now: t.addingTimeInterval(5), logging: true).status == .unknown)
+        tracker.observe(analysisSample(6, on))
+        tracker.invalidate()
+        let disconnected = tracker.presentation(now: t.addingTimeInterval(6.1), logging: true)
+        precondition(disconnected.status == .unknown && !disconnected.statisticsFresh)
+        precondition(disconnected.lastObservation?.active == true)
+        tracker.observe(analysisSample(5.5, on)) // older response cannot revive status
+        precondition(tracker.presentation(now: t.addingTimeInterval(6.1), logging: true).status == .unknown)
+        tracker.observe(analysisSample(7, on))
+        precondition(tracker.presentation(now: t.addingTimeInterval(7), logging: true).status == .active)
+        tracker.observe(analysisSample(8, on, gear: .park))
+        let parked = tracker.presentation(now: t.addingTimeInterval(8), logging: true)
+        precondition(parked.status == .unknown && !parked.showsBadge)
+        precondition(!tracker.presentation(now: t.addingTimeInterval(8), logging: false).showsBadge)
+
+        var adjacent = FSDTripAccumulator()
+        adjacent.observe(analysisSample(0, on))
+        adjacent.observe(analysisSample(1, state(10.02, 5.02, 1)))
+        adjacent.breakContinuity()
+        adjacent.observe(analysisSample(2, state(10.04, 5.04, 1)))
+        adjacent.observe(analysisSample(3, state(10.06, 5.06, 1)))
+        adjacent.observe(analysisSample(4, state(10.08, 5.08, 1), gearFresh: false))
+        adjacent.observe(analysisSample(5, state(10.1, 5.1, 1)))
+        adjacent.observe(analysisSample(10, state(10.12, 5.12, 1))) // short-ish but stale gap
+        let adjacentStats = adjacent.result!
+        precondition(adjacentStats.counterIntervals == 2 && adjacentStats.activeIntervals == 2)
+        precondition(adjacentStats.confirmedActiveSeconds == 2)
+        precondition(adjacentStats.observedActivations == 0) // a recovered sample is not an activation
+        precondition(abs(adjacentStats.assistedKm - 0.04 * 1.609344) < 0.0001)
+
         var analysis = FSDAnalysisAccumulator()
         analysis.observe(analysisSample(0, on))
         analysis.observe(analysisSample(1, on))
@@ -92,6 +159,18 @@ struct FSDBLESmoke {
         precondition(abs(detail.longestKm - 0.01) < 0.000001)
         precondition(detail.transitions.count == 1)
         _ = try JSONDecoder().decode(FSDTripAnalysis.self, from: JSONEncoder().encode(detail))
-        print("FSD parser, freshness, counter gaps, mode analysis and Codable OK")
+
+        var trace = FSDAnalysisAccumulator()
+        trace.observe(analysisSample(0, on, withLocation: true))
+        trace.observe(analysisSample(1, on, withLocation: true))
+        trace.breakContinuity()
+        trace.observe(analysisSample(2, on)) // no GPS point to carry the unknown mode
+        trace.observe(analysisSample(3, on, withLocation: true))
+        trace.observe(analysisSample(4, on, withLocation: true))
+        let points = trace.result!.points
+        precondition(points.count == 4 && points[1].mode == "assisted")
+        precondition(points[2].mode == "assisted" && !points[2].connected)
+        precondition(points[3].connected)
+        print("FSD parser, tri-state freshness, recovery, counter gaps, mode trace and Codable OK")
     }
 }

@@ -75,6 +75,29 @@ struct RouteGeometrySmoke {
         assert(RouteGeometrySupport.selectBranchIndices(choices, orderedRequirements: [0, 1], cap: 0, early: false).isEmpty,
                "no slots means no pins")
 
+        let interpolatedPoint = RouteGeometrySupport.point(at: 425, in: sparse)!
+        assert(abs(interpolatedPoint.lon * metersPerLon - 425) < 0.01,
+               "turn/anchor lookup interpolates rather than snapping to a sparse vertex")
+        assert(RouteGeometrySupport.point(at: -1, in: sparse) == nil, "out-of-range lookup fails")
+        let partial = RouteGeometrySupport.partialBranchIndices(choices, requeryDistances: [10, 85, 20, 60])
+        assert(partial == [0, 2], "failed full reroute retains only branch pins actually passed")
+        assert(RouteGeometrySupport.partialBranchIndices(choices, requeryDistances: nil) == [0, 1, 2, 3],
+               "no response permits geometry-only fallback, not verification")
+        let noBranch = Branch(alongM: 1200, score: 0, radiusM: 0, requirements: [])
+        assert(RouteGeometrySupport.partialBranchIndices([noBranch], requeryDistances: nil).isEmpty,
+               "ordinary gap-fill pins must not become an unverified divergent fallback")
+        assert(RouteGeometrySupport.partialBranchIndices(choices, requeryDistances: [10]).isEmpty,
+               "bad requery alignment fails closed")
+        let checked = RouteGeometrySupport.PartialSummary(requirements: 1, count: 1, proximityChecked: true)
+        let unchecked = RouteGeometrySupport.PartialSummary(requirements: 3, count: 3, proximityChecked: false)
+        assert(RouteGeometrySupport.prefersPartial(checked, to: unchecked),
+               "a checked branch pin is preferred to geometry-only guesses")
+        assert(RouteGeometrySupport.branchSwitchRadius(separationM: 1000, maximumM: 600,
+                                                       previousAnchorDistanceM: 100) == 45,
+               "pin radius cannot include a nearby prior manual anchor or origin")
+        assert(RouteGeometrySupport.branchSwitchRadius(separationM: 1000, previousAnchorDistanceM: 25) == nil,
+               "loop-back pin too close to previous anchor rejected")
+
         let radius = RouteGeometrySupport.branchSwitchRadius(separationM: 100)!
         assert(radius == 45, "branch radius stays within exclusive corridor")
         assert(!RouteGeometrySupport.branchSwitchReached(distanceM: 70, accuracyM: 5, radiusM: radius), "premature transition blocked")

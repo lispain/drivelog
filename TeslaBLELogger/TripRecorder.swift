@@ -65,8 +65,7 @@ final class TripRecorder {
             if isRecording {
                 if parkedSince == nil {
                     parkedSince = sample.date
-                    fsdAnalysis.breakContinuity()
-                    fsdAccumulator.observe(sample.driveStateFresh ? sample.fsd : nil, at: sample.date)
+                    breakFSDContinuity()
                     saveInProgressTrip(sample: sample, force: true)
                 }
                 if let parkedSince, sample.date.timeIntervalSince(parkedSince) >= 60 {
@@ -260,9 +259,15 @@ final class TripRecorder {
         }
     }
 
+    /// Invoked for explicit BLE loss/reconnect; ordinary trip/GPS recording continues.
+    func breakFSDContinuity() {
+        fsdAnalysis.breakContinuity()
+        fsdAccumulator.breakContinuity()
+    }
+
     private func accumulate(_ sample: VehicleSample) {
         fsdAnalysis.observe(sample)
-        fsdAccumulator.observe(sample.driveStateFresh ? sample.fsd : nil, at: sample.date)
+        fsdAccumulator.observe(sample)
         if let location = location(from: sample) {
             if let lastLocation {
                 let delta = location.distance(from: lastLocation) / 1000.0

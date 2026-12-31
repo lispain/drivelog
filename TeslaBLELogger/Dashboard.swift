@@ -934,7 +934,8 @@ struct DashboardView: View {
     private func destinationSummaryText(_ guide: RouteGuide) -> String {
         if let final = model.autoSwitchFinalRemaining(guideDurationSec: guide.durationSec,
                                                       guideRemainingM: guide.remainingM) {
-            return "\(arrivalText(final.seconds / 60)) · \(String(format: "%.1fkm", final.meters / 1000))"
+            let approx = model.currentFinalETAIsEstimated ? "약 " : ""
+            return "\(approx)\(arrivalText(final.seconds / 60)) · \(String(format: "%.1fkm", final.meters / 1000))"
         }
         return "\(arrivalText(guide.durationSec / 60)) 도착 · \(String(format: "%.1f km", guide.remainingM / 1000))"
     }
@@ -1495,6 +1496,7 @@ struct DashboardView: View {
             return model.autoSwitchFinalRemaining(guideDurationSec: Double(minutes) * 60,
                                                   guideRemainingM: (sample.routeKmToArrival ?? 0) * 1000)
         }()
+        let approx = finalRemaining != nil && model.currentFinalETAIsEstimated ? "약 " : ""
         return HStack(alignment: .center, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1512,10 +1514,10 @@ struct DashboardView: View {
                     .minimumScaleFactor(0.8)
                 HStack(spacing: 10) {
                     if let km = finalRemaining.map({ $0.meters / 1000 }) ?? sample.routeKmToArrival {
-                        Text(String(format: "%.1f km 남음", km))
+                        Text(approx + String(format: "%.1f km 남음", km))
                     }
                     if let minutes = finalRemaining.map({ $0.seconds / 60 }) ?? sample.routeMinutesToArrival {
-                        Text("\(arrivalText(minutes)) 도착")
+                        Text("\(approx)\(arrivalText(minutes)) 도착")
                     }
                     // 0.7.147: 파란 목적지 카드에는 도착 배터리를 표시하지 않는다.
                     // 도착 예상 잔량은 계기판 배터리 칸을 탭해 1·2안으로 볼 수 있다.
@@ -1641,11 +1643,12 @@ struct DashboardView: View {
             DashboardSpeedCluster(highlightedGear: gearLabel(sample),
                                   speedText: showsSpeed ? "\(Int(speed))" : "-",
                                   speedColor: over ? DriveTheme.red : Color.white,
-                                  assistedDriving: model.isAssistedDriving)
-            // 0.8.24: FSD(Assisted Driving) 배지는 속도 블록 기어 행 자리를 기본으로,
-            // 설정의 배치 편집기에서 옮긴 위치(게이지 정사각 중심 기준 오프셋)에 따로 띄운다.
-            if model.isAssistedDriving {
-                AssistedDrivingBadgeOverlay()
+                                  assistedDriving: model.isAssistedDriving,
+                                  assistedDrivingUnknown: model.fsdPresentation.showUnknownBadge)
+            // Keep the existing editable badge position. A neutral unknown badge
+            // replaces green during telemetry gaps; only explicit fresh active is green.
+            if model.fsdPresentation.showsBadge {
+                AssistedDrivingBadgeOverlay(isUnknown: model.fsdPresentation.showUnknownBadge)
             }
             // 단속 카메라가 잡혀 있으면 카메라 제한속도 표지판과 남은 거리 배지를
             // 우측 하단에 띄운다. 카메라가 없으면 표지판을 비운다.

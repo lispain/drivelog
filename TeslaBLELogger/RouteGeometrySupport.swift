@@ -228,14 +228,66 @@ enum RouteGeometrySupport {
         return selected
     }
 
+    /// Interpolate on the selected polyline, not the nearest (possibly sparse) vertex.
+    /// Caller may reuse this for turn checks and candidate/previous-anchor separation.
+    static func point(at alongM: Double, in points: [Point]) -> Point? {
+        guard alongM.isFinite, let first = points.first, let last = points.last,
+              valid(first), valid(last), first.alongM <= alongM, alongM <= last.alongM else { return nil }
+        var lower = 0, upper = points.count - 1
+        while upper - lower > 1 {
+            let mid = lower + (upper - lower) / 2
+            guard valid(points[mid]) else { return nil }
+            if points[mid].alongM < alongM { lower = mid } else { upper = mid }
+        }
+        let a = points[lower], b = points[upper]
+        guard valid(a), valid(b), a.alongM <= alongM && alongM <= b.alongM else { return nil }
+        let gap = b.alongM - a.alongM
+        if gap == 0 { return a }
+        let t = (alongM - a.alongM) / gap
+        return (a.lat + t * (b.lat - a.lat), a.lon + t * (b.lon - a.lon), alongM)
+    }
+
+    /// Partial response: retain only safe divergent pins. A returned route that
+    /// misses a pin is evidence against keeping that pin; no response is not
+    /// evidence of a match. A caller must label either result as unverified.
+    static func partialBranchIndices(_ pins: [BranchCandidate], requeryDistances: [Double]?) -> [Int] {
+        if let requeryDistances, requeryDistances.count != pins.count { return [] }
+        return pins.indices.filter { i in
+            let pin = pins[i]
+            guard pin.alongM.isFinite, pin.radiusM.isFinite, (35...10_000).contains(pin.radiusM),
+                  !pin.requirements.isEmpty else { return false }
+            guard let distances = requeryDistances else { return true }
+            let d = distances[i]
+            return d.isFinite && d >= 0 && d <= min(25, pin.radiusM / 2)
+        }
+    }
+
+    struct PartialSummary {
+        let requirements: Int
+        let count: Int
+        let proximityChecked: Bool
+    }
+
+    /// Prefer concrete pin-proximity evidence, then broader coverage. More pins
+    /// can add constraints but only where they were independently geometry-safe.
+    static func prefersPartial(_ lhs: PartialSummary, to rhs: PartialSummary) -> Bool {
+        if lhs.proximityChecked != rhs.proximityChecked { return lhs.proximityChecked }
+        if lhs.requirements != rhs.requirements { return lhs.requirements > rhs.requirements }
+        return lhs.count > rhs.count
+    }
+
     /// Branch pins must remain active until the location is actually inside
     /// their exclusive corridor, with allowance for measured location accuracy.
     static func branchSwitchRadius(separationM: Double, maximumM: Double = 90,
-                                   minimumM: Double = 35) -> Double? {
+                                   minimumM: Double = 35, previousAnchorDistanceM: Double? = nil) -> Double? {
         guard separationM.isFinite, separationM > 0,
               maximumM.isFinite, minimumM.isFinite, minimumM >= 35,
               maximumM >= minimumM, maximumM <= 10_000 else { return nil }
-        let radius = min(maximumM, separationM * 0.45)
+        var radius = min(maximumM, separationM * 0.45)
+        if let anchor = previousAnchorDistanceM {
+            guard anchor.isFinite, anchor > 0 else { return nil }
+            radius = min(radius, anchor * 0.45)
+        }
         return radius >= minimumM ? radius : nil
     }
 

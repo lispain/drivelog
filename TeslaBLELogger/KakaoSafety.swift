@@ -761,7 +761,17 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             onLog?("진단: 카카오 안내 목적지 없음 → 안전운행 모드")
             return
         }
-        if tripKeyActive == destination.key || tripMakingKey == destination.key { return }
+        if tripKeyActive == destination.key {
+            // A → B → A before makeTrip(B) completes: keep A and invalidate the old B callback.
+            if let making = tripMakingKey, making != destination.key {
+                tripGeneration += 1
+                tripMakingKey = nil
+                tripLastAttemptKey = nil
+                tripLastAttemptAt = .distantPast
+            }
+            return
+        }
+        if tripMakingKey == destination.key { return }
         // 같은 목적지로 방금 실패했으면 잠시 뒤에 다시 시도한다(매 표본 재요청 방지).
         if tripLastAttemptKey == destination.key,
            Date().timeIntervalSince(tripLastAttemptAt) < Self.tripRetryInterval { return }
@@ -797,7 +807,8 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         onLog?("진단: 카카오 경로 여정 생성 요청 · \(destination.name) (\(destination.key))\(vias.isEmpty ? "" : " · 경유지 \(vias.count)곳")")
         sdk.makeTrip(withStart: start, goal: goal, vias: viaPOIs.isEmpty ? nil : viaPOIs) { [weak self] error, trip in
             Task { @MainActor in
-                guard let self, generation == self.tripGeneration else { return }
+                guard let self, generation == self.tripGeneration,
+                      self.tripDestination?.key == destination.key else { return }
                 self.tripMakingKey = nil
                 if let error {
                     self.onLog?("진단: 카카오 경로 여정 생성 실패(\(error.code)) · 안전운행 모드 유지")
@@ -1228,10 +1239,11 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     /// 단, 앱이 목적지를 갈아끼우는 중(tripMakingKey·isReplacingTrip)에 SDK가 보낸 종료 콜백은
     /// 외부 종료가 아니라 이전 안내 정리이므로 무시한다.
     private func handleGuidanceEnded(endedTrip: KNTrip?) {
-        if sdkGuide != nil { sdkGuide = nil }
         guard isGuiding, tripMakingKey == nil, !isReplacingTrip else { return }
         // 지금 앱이 안내 중인 여정이거나 SDK가 여정을 비운 종료만 외부 종료로 본다.
+        // Never clear the new guide when a late callback belongs to a replaced journey.
         guard endedTrip == nil || endedTrip === currentTrip else { return }
+        if sdkGuide != nil { sdkGuide = nil }
         // 0.8.7: 외부 종료면 1.5초 뒤 SDK 종료 멘트가 없었을 때 앱이 대신 "안내를 종료합니다"를 낸다.
         scheduleEndGuideFallback(endedAt: Date())
         tripGeneration += 1

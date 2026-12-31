@@ -806,23 +806,40 @@ struct SettingsView: View {
                                isOn: $bleTelemetryCompression)
                 DriveHairline()
                 DriveToggleRow(title: "BLE 추가 필드 탐색 (실험)",
-                               subtitle: "P/D단 자동 관측 · 주행 우선 · 연속 실패 3회 시 중단",
+                               subtitle: "P/D단 자동 관측 · 주행 우선 · 실패 시 60초/5분 재시도 대기",
                                isOn: $bleExtendedProbe)
                 DriveHairline()
-                if let sample = model.lastSample,
-                   sample.driveStateFresh, Date().timeIntervalSince(sample.date) < 3,
-                   let fsd = sample.fsd {
+                let fsdPresentation = model.fsdPresentation
+                if fsdPresentation.lastStatistics != nil || fsdPresentation.lastObservation != nil {
                     DisclosureGroup("FSD 차량 통계 (실험)") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(fsd.active.map { $0 ? "FSD 관측: 활성" : "FSD 관측: 비활성" } ?? "FSD 관측: 미확인")
-                            if let km = fsd.assistedKm { Text("누적 FSD " + String(format: "%.1f km", km)) }
-                            if let km = fsd.monthlyAssistedKm { Text("이번 달 FSD " + String(format: "%.1f km", km)) }
-                            if let km = fsd.currentHandsFreeKm { Text("현재 핸즈프리 " + String(format: "%.1f km", km)) }
-                            if let km = fsd.longestHandsFreeKm { Text("최장 핸즈프리 " + String(format: "%.1f km", km)) }
-                            if let days = fsd.streakDays { Text("연속 사용 " + String(days) + "일") }
-                            if let days = fsd.recentUsageDays { Text("최근 7일 사용 " + String(days.filter { $0 }.count) + "일") }
-                            ForEach(Array(fsd.monthlyMileage.sorted { $0.yearMonth > $1.yearMonth }.prefix(6).enumerated()), id: \.offset) { entry in
-                                Text(entry.element.yearMonth + " · " + String(format: "%.1f / %.1f km", entry.element.assistedKm, entry.element.totalKm))
+                            switch fsdPresentation.status {
+                            case .active:
+                                Text("FSD 관측: 활성").foregroundStyle(DriveTheme.green)
+                            case .inactive:
+                                Text("FSD 관측: 비활성")
+                            case .unknown:
+                                Text("FSD 현재 상태: 미확인").foregroundStyle(DriveTheme.orange)
+                                if let last = fsdPresentation.lastObservation {
+                                    Text("마지막 D단 관측: " + (last.active ? "활성" : "비활성")
+                                         + " · " + last.date.formatted(date: .omitted, time: .standard))
+                                }
+                            }
+                            if let statistics = fsdPresentation.lastStatistics {
+                                Text((fsdPresentation.statisticsFresh ? "최근 통계: " : "마지막 수신 통계 (현재값 아님): ")
+                                     + statistics.date.formatted(date: .omitted, time: .standard))
+                                    .font(.caption)
+                                    .foregroundStyle(fsdPresentation.statisticsFresh ? DriveTheme.textSecondary : DriveTheme.orange)
+                                let fsd = statistics.value
+                                if let km = fsd.assistedKm { Text("누적 FSD " + String(format: "%.1f km", km)) }
+                                if let km = fsd.monthlyAssistedKm { Text("이번 달 FSD " + String(format: "%.1f km", km)) }
+                                if let km = fsd.currentHandsFreeKm { Text("핸즈프리 " + String(format: "%.1f km", km)) }
+                                if let km = fsd.longestHandsFreeKm { Text("최장 핸즈프리 " + String(format: "%.1f km", km)) }
+                                if let days = fsd.streakDays { Text("연속 사용 " + String(days) + "일") }
+                                if let days = fsd.recentUsageDays { Text("최근 7일 사용 " + String(days.filter { $0 }.count) + "일") }
+                                ForEach(Array(fsd.monthlyMileage.sorted { $0.yearMonth > $1.yearMonth }.prefix(6).enumerated()), id: \.offset) { entry in
+                                    Text(entry.element.yearMonth + " · " + String(format: "%.1f / %.1f km", entry.element.assistedKm, entry.element.totalKm))
+                                }
                             }
                             Text("차량 보고값 · 미확인 필드는 표시하지 않음")
                                 .font(.caption)
@@ -833,11 +850,11 @@ struct SettingsView: View {
                     DriveHairline()
                 }
                 if bleExtendedProbe {
-                    let canMark = model.lastSample.map { $0.driveStateFresh && $0.gear == .park && ($0.speedKmh ?? 999) <= 1 && abs(Date().timeIntervalSince($0.date)) < 3 } ?? false
+                    let canMark = model.lastSample.map { $0.driveStateFresh && $0.gearFresh && $0.gear == .park && ($0.speedKmh ?? 999) <= 1 && abs(Date().timeIntervalSince($0.date)) < 3 } ?? false
                     Menu("정차 중 프로필 관측 라벨") {
                         ForEach(["신속", "스탠다드", "컴포트", "나무늘보"], id: \.self) { profile in
                             Button(profile) {
-                                guard let sample = model.lastSample, sample.driveStateFresh, sample.gear == .park,
+                                guard let sample = model.lastSample, sample.driveStateFresh, sample.gearFresh, sample.gear == .park,
                                       (sample.speedKmh ?? 999) <= 1, abs(Date().timeIntervalSince(sample.date)) < 3 else { return }
                                 model.service.markProfileObservation(profile)
                             }

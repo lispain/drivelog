@@ -38,7 +38,7 @@ public struct BLEFramer {
         while buffer.count >= 2 {
             let messageLength = (Int(buffer[buffer.startIndex]) << 8)
             + Int(buffer[buffer.index(after: buffer.startIndex)])
-            guard messageLength <= Self.maximumMessageSize else {
+            guard messageLength > 0, messageLength <= Self.maximumMessageSize else {
                 buffer.removeAll(keepingCapacity: true)
                 throw TeslaError.invalidFrame
             }

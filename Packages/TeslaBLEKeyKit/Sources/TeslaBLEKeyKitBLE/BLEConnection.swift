@@ -506,13 +506,21 @@ extension BLEConnection: CBPeripheralDelegate {
     }
 
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        // CoreBluetooth reuses CBCharacteristic and may update its value before a
+        // queued closure runs. Capture each notification immediately to preserve order.
+        let notifiedValue = characteristic.value
+        let notifiedAt = Date()
+        let isRX = characteristic.uuid == Self.fromVehicleCharacteristicUUID
         queue.async {
-            guard peripheral === self.peripheral, error == nil, characteristic.uuid == Self.fromVehicleCharacteristicUUID, let value = characteristic.value else {
+            guard peripheral === self.peripheral, isRX else { return }
+            guard error == nil, let value = notifiedValue else {
                 if let error { Log.error("RX notification error:", Log.errorSummary(error)) }
+                // A missing chunk may invalidate a partial frame; never splice it to the next message.
+                self.framer = BLEFramer()
                 return
             }
             do {
-                let messages = try self.framer.receive(value)
+                let messages = try self.framer.receive(value, now: notifiedAt)
                 for message in messages {
                     Log.debug("RX \(Log.dataSummary(message))")
                     self.receiveContinuation?.yield(message)

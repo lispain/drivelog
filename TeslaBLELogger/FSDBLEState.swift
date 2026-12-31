@@ -110,12 +110,113 @@ struct FSDBLEState: Equatable {
             default: return nil
             }
         }
-        guard result.active != nil || result.totalKm != nil || result.assistedKm != nil else { return nil }
+        guard result.active != nil || result.hasStatistics else { return nil }
         return result
     }
+    var hasStatistics: Bool {
+        totalKm != nil || assistedKm != nil || currentHandsFreeKm != nil ||
+        longestHandsFreeKm != nil || monthlyAssistedKm != nil || streakDays != nil ||
+        rainbowRoadEnabled != nil || !monthlyMileage.isEmpty ||
+        weekStartsOnSunday != nil || recentUsageDays != nil
+    }
+
     func isActive(gear: Gear, sampleDate: Date, now: Date) -> Bool {
-        let age = now.timeIntervalSince(sampleDate)
-        return active == true && gear == .drive && age >= 0 && age < 3
+        active == true && gear == .drive && FSDAssistanceTracker.isFresh(sampleDate, now: now)
+    }
+}
+
+/// Whether FSD is confirmed by current telemetry, not a guess based on the last value.
+enum FSDAssistanceStatus: Equatable {
+    case active
+    case inactive
+    case unknown
+}
+
+struct FSDAssistanceObservation: Equatable {
+    let active: Bool
+    let date: Date
+}
+
+struct FSDStatisticsObservation: Equatable {
+    let value: FSDBLEState
+    let date: Date
+}
+
+struct FSDAssistancePresentation: Equatable {
+    var status: FSDAssistanceStatus = .unknown
+    var lastObservation: FSDAssistanceObservation?
+    var lastStatistics: FSDStatisticsObservation?
+    var statisticsFresh = false
+    var showUnknownBadge = false
+
+    var showsBadge: Bool { status == .active || showUnknownBadge }
+}
+
+/// Keep last telemetry for display only, separate from current confirmed mode and
+/// accounting. A missing field, failed poll or new session cannot reuse cached active.
+struct FSDAssistanceTracker {
+    static let maximumAge: TimeInterval = 3
+    private(set) var lastObservation: FSDAssistanceObservation?
+    private(set) var lastStatistics: FSDStatisticsObservation?
+    private var currentObservation: FSDAssistanceObservation?
+    private var currentStatisticsDate: Date?
+    private var lastGear: Gear = .unknown
+    private var lastGearDate: Date?
+    private var lastSampleDate: Date?
+
+    static func isFresh(_ date: Date, now: Date) -> Bool {
+        let age = now.timeIntervalSince(date)
+        return age >= 0 && age < maximumAge
+    }
+
+    mutating func observe(_ sample: VehicleSample) {
+        // Do not let reordered telemetry overwrite or revive an observation.
+        guard lastSampleDate.map({ sample.date > $0 }) ?? true else { return }
+        lastSampleDate = sample.date
+        invalidate()
+        guard sample.driveStateFresh else { return }
+        if sample.gearFresh, sample.gear != .unknown {
+            lastGear = sample.gear
+            lastGearDate = sample.date
+        }
+        if let fsd = sample.fsd, fsd.hasStatistics {
+            lastStatistics = FSDStatisticsObservation(value: fsd, date: sample.date)
+            currentStatisticsDate = sample.date
+        }
+        guard sample.gearFresh, sample.gear == .drive, let active = sample.fsd?.active else { return }
+        let observation = FSDAssistanceObservation(active: active, date: sample.date)
+        lastObservation = observation
+        currentObservation = observation
+    }
+
+    /// A failed poll or session boundary invalidates current values immediately.
+    /// Keep the last confirmed timestamp/value visibly labeled as historical.
+    mutating func invalidate() {
+        currentObservation = nil
+        currentStatisticsDate = nil
+    }
+
+    func presentation(now: Date, logging: Bool) -> FSDAssistancePresentation {
+        var result = FSDAssistancePresentation(lastObservation: lastObservation,
+                                               lastStatistics: lastStatistics)
+        guard logging else { return result }
+        if let currentObservation, Self.isFresh(currentObservation.date, now: now) {
+            result.status = currentObservation.active ? .active : .inactive
+        }
+        result.statisticsFresh = currentStatisticsDate.map { Self.isFresh($0, now: now) } ?? false
+        // Only show a neutral unknown badge in D after the vehicle has reported FSD data.
+        // After long disconnects, keep historical values in Settings, not the speed cluster.
+        let lastReport = [lastObservation?.date, lastStatistics?.date].compactMap { $0 }.max()
+        let recentReport = lastReport.map {
+            let age = now.timeIntervalSince($0)
+            return age >= 0 && age <= 120
+        } ?? false
+        let recentDriveGear = lastGearDate.map {
+            let age = now.timeIntervalSince($0)
+            return lastGear == .drive && age >= 0 && age <= 120
+        } ?? false
+        result.showUnknownBadge = result.status == .unknown && recentDriveGear && recentReport
+        return result
     }
 }
 
@@ -154,12 +255,19 @@ struct FSDTripAccumulator {
         stats.counterIntervals > 0 || stats.activeIntervals > 0 ? stats : nil
     }
 
+    mutating func breakContinuity() { previous = nil }
+
+    mutating func observe(_ sample: VehicleSample) {
+        observe(sample.driveStateFresh && sample.gearFresh && sample.gear == .drive ? sample.fsd : nil,
+                at: sample.date)
+    }
+
     mutating func observe(_ state: FSDBLEState?, at date: Date) {
-        guard let state else { previous = nil; return }
+        guard let state else { breakContinuity(); return }
         defer { previous = (state, date) }
         guard let previous else { return }
         let dt = date.timeIntervalSince(previous.date)
-        guard dt > 0, dt <= 30 else { return }
+        guard dt > 0, dt <= FSDAssistanceTracker.maximumAge else { return }
         if let beforeTotal = previous.state.totalKm, let afterTotal = state.totalKm,
            let beforeAssisted = previous.state.assistedKm, let afterAssisted = state.assistedKm {
             let km = afterTotal - beforeTotal, assisted = afterAssisted - beforeAssisted
@@ -171,7 +279,7 @@ struct FSDTripAccumulator {
                 stats.counterIntervals += 1
             }
         }
-        if dt <= 3, let before = previous.state.active, let now = state.active {
+        if let before = previous.state.active, let now = state.active {
             stats.activeIntervals += 1
             if before && now { stats.confirmedActiveSeconds += dt }
             if !before && now { stats.observedActivations += 1 }
@@ -211,19 +319,30 @@ struct FSDTripAnalysis: Codable {
 struct FSDAnalysisAccumulator {
     private var previous: VehicleSample?
     private var continuousKm = 0.0
+    private var pointContinuityBroken = false
     private(set) var data = FSDTripAnalysis()
     var result: FSDTripAnalysis? {
         data.assisted.seconds + data.inactive.seconds > 0 || !data.points.isEmpty ? data : nil
     }
-    mutating func breakContinuity() { previous = nil; continuousKm = 0 }
+    mutating func breakContinuity() {
+        previous = nil
+        continuousKm = 0
+        pointContinuityBroken = true
+    }
     private func mode(_ sample: VehicleSample) -> Bool? {
-        sample.driveStateFresh && sample.gear == .drive ? sample.fsd?.active : nil
+        sample.driveStateFresh && sample.gearFresh && sample.gear == .drive ? sample.fsd?.active : nil
     }
     mutating func observe(_ sample: VehicleSample) {
         let state = mode(sample)
+        if state == nil || (previous.map({ old in
+            let dt = sample.date.timeIntervalSince(old.date)
+            return mode(old) != state || dt <= 0 || dt > FSDAssistanceTracker.maximumAge
+        }) ?? true) {
+            pointContinuityBroken = true
+        }
         if let before = previous {
             let dt = sample.date.timeIntervalSince(before.date)
-            if dt > 0, dt <= 3, let a = mode(before), let b = state {
+            if dt > 0, dt <= FSDAssistanceTracker.maximumAge, let a = mode(before), let b = state {
                 if a != b {
                     if data.transitions.count < 1000 { data.transitions.append(.init(date: sample.date, active: b)) }
                     continuousKm = 0
@@ -252,7 +371,7 @@ struct FSDAnalysisAccumulator {
             let confirmed = state.flatMap { value in
                 previous.flatMap { old in
                     mode(old) == value && sample.date.timeIntervalSince(old.date) > 0 &&
-                    sample.date.timeIntervalSince(old.date) <= 3 ? value : nil
+                    sample.date.timeIntervalSince(old.date) <= FSDAssistanceTracker.maximumAge ? value : nil
                 }
             }
             appendPoint(lat: lat, lon: lon, date: fixDate, mode: confirmed.map { $0 ? "assisted" : "inactive" } ?? "unknown")
@@ -261,7 +380,7 @@ struct FSDAnalysisAccumulator {
     }
     mutating func phoneFix(lat: Double, lon: Double, date: Date, accuracy: Double) {
         guard accuracy >= 0, accuracy <= 30,
-              previous.map({ date.timeIntervalSince($0.date) > 3 }) ?? true else { return }
+              previous.map({ date.timeIntervalSince($0.date) > FSDAssistanceTracker.maximumAge }) ?? true else { return }
         breakContinuity()
         appendPoint(lat: lat, lon: lon, date: date, mode: "unknown")
     }
@@ -277,8 +396,12 @@ struct FSDAnalysisAccumulator {
             let meters = hypot(dx, dy)
             if dt < 5, meters < 3, last.mode == mode { return }
             // A change of mode must never color the preceding line as confirmed.
-            connected = dt <= 10 && meters <= dt * 85 + 30 && last.mode == mode
+            // Keep an unknown span gray. Never bridge a missing telemetry
+            // interval with a confirmed-mode line even if its endpoints match.
+            connected = dt <= 10 && meters <= dt * 85 + 30 && last.mode == mode &&
+                (!pointContinuityBroken || mode == "unknown")
         }
         data.points.append(.init(lat: lat, lon: lon, date: date, mode: mode, connected: connected))
+        pointContinuityBroken = false
     }
 }

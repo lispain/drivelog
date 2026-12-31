@@ -1,5 +1,11 @@
 # Drive Log progress
 
+## 2026-12-31 KST — BLE reliability + FSD telemetry freshness + probe diagnostics
+- Handoff confirmed by Pickle; base test `7c496072cc6c0a443ba195f900ae3f813612c4a7`, target 0.8.26/253. Existing green badge layout, short branch waypoint logic and main retained.
+- Implemented serial receive snapshot and frame validation, driving recovery threshold and compressed-to-plain fallback, essential telemetry priority and per-category bounded optional probe retry. FSD status now distinguishes confirmed active/inactive from unavailable; gap and recovery diagnostics, historical statistics and accounting boundaries.
+- Added privacy-preserving nested wire-shape profiling and experimental candidate correlation; known statistics are not treated as profile. Kakao late journey completion cannot clear or install a stale guide; (the redacted log does not establish true duplicate same-destination requests).
+- Reworked waypoint sampling, branch coverage and partial pin retention, unknown toll handling and explicit unverified send labels; actual provider/priority persisted per selected route for all ETA refreshes without silent fallback. Added synthetic waypoint geometry, provider policy, BLE recovery, profile and FSD regression tests. Independent source/diff/UI role review PASS (no concrete blocker); `git diff --check` and workflow YAML structure PASS. Swift/Xcode missing here, so smoke execution, matching native CI, release/feed and passive real-vehicle tests remain pending.
+
 ## 2026-12-31 KST — Assisted Driving badge green restore + top status row removed, TBT pulled up
 - Base: test 849ef4ecb1e65d5a5b3f2575f1ecfca31983e2b4 (0.8.24 (251)); expected 0.8.25 (252), version bump left to the user in `build-ipa.yml`.
 - Implemented: `AssistedDrivingBadge` back to the 0.8.23 green style (`DriveTheme.green` text, `DriveTheme.green.opacity(0.12)` capsule) while keeping the 0.8.24 offset overlay + layout-editor item; removed the dashboard status row + `기록 중지` button and its now-unused views; added `DashboardStatusLineSpacer` (24pt) below the TBT card so the speed cluster and everything under it keep the exact previous Y; layout-editor backdrop mirrors the same layout (gauge frame unchanged).

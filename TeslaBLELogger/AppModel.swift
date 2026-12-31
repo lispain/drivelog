@@ -25,13 +25,38 @@ final class AppModel: ObservableObject {
     /// 진행 중인 구간의 실시간 평균 전비(Wh/km). 거리가 짧거나 power가 없으면 nil.
     @Published var activeTripAverageWhPerKm: Double?
     @Published var lastSample: VehicleSample?
-    @Published private(set) var isAssistedDriving = false
+    @Published private(set) var fsdPresentation = FSDAssistancePresentation()
+    var isAssistedDriving: Bool { fsdPresentation.status == .active }
+    private var fsdTracker = FSDAssistanceTracker()
+    private var fsdGapStartedAt: Date?
+    private var fsdGapNoticeSent = false
+    private var lastFSDGapLogAt: Date?
 
     private func refreshAssistedDriving(now: Date = Date()) {
-        let active = isLogging && lastSample.map { sample in
-            sample.driveStateFresh && (sample.fsd?.isActive(gear: sample.gear, sampleDate: sample.date, now: now) ?? false)
-        } == true
-        if isAssistedDriving != active { isAssistedDriving = active }
+        let next = fsdTracker.presentation(now: now, logging: isLogging)
+        if next.showUnknownBadge {
+            if fsdGapStartedAt == nil {
+                fsdGapStartedAt = next.lastObservation?.date ?? now
+                fsdGapNoticeSent = false
+            }
+            if let start = fsdGapStartedAt, now.timeIntervalSince(start) >= 3,
+               !fsdGapNoticeSent, lastFSDGapLogAt.map({ now.timeIntervalSince($0) >= 15 }) ?? true {
+                appendLog("진단: FSD 관측 공백 · 실제 해제 여부 미확인 (\(Int(now.timeIntervalSince(start)))초)")
+                fsdGapNoticeSent = true
+                lastFSDGapLogAt = now
+            }
+        } else if let start = fsdGapStartedAt {
+            let elapsed = now.timeIntervalSince(start)
+            if next.status != .unknown, elapsed >= 1,
+               fsdGapNoticeSent || (lastFSDGapLogAt.map({ now.timeIntervalSince($0) >= 15 }) ?? true) {
+                let status = next.status == .active ? "활성" : "비활성"
+                appendLog("진단: FSD 관측 재개 · \(String(format: "%.1f", elapsed))초 공백 · 상태=\(status)")
+                lastFSDGapLogAt = now
+            }
+            fsdGapStartedAt = nil
+            fsdGapNoticeSent = false
+        }
+        if fsdPresentation != next { fsdPresentation = next }
     }
     /// BLE 샘플이 최근(12초 이내)에 들어왔는지. 상단 '연결됨' 배지와 PiP 주행 판단에 쓴다.
     /// 샘플 수신 때와 1초 타이머에서 갱신한다.
@@ -76,7 +101,12 @@ final class AppModel: ObservableObject {
         didSet { if oldValue != naverClientSecret { scheduleKeychainSave(naverClientSecret, account: "naver-client-secret") } }
     }
     @Published var routeEngine: RouteEngine = .kakao {
-        didSet { UserDefaults.standard.set(routeEngine.rawValue, forKey: "routeEngine") }
+        didSet {
+            UserDefaults.standard.set(routeEngine.rawValue, forKey: "routeEngine")
+            // A selected route keeps its own provider. Only legacy/manual
+            // routes without a selected provider follow the global preference.
+            if oldValue != routeEngine, routeProvider == nil { clearFinalDestinationETA() }
+        }
     }
     var naverCredentials: NaverMapsCredentials { .init(id: naverClientID, secret: naverClientSecret) }
     var hasRouteProvider: Bool { !kakaoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || naverCredentials.ready }
@@ -173,6 +203,8 @@ final class AppModel: ObservableObject {
     /// 팝업에서 고른 경로 조건(RECOMMEND 큰길 우선 · TIME 최단 시간 · FREE 무료 도로, 0.7.190).
     /// 자동 전환 최종 목적지 ETA 재조회에도 같은 조건을 쓴다.
     private var routePriority: String = "RECOMMEND"
+    /// 실제 선택된 후보의 길찾기 제공자. 구버전·수동 경로에는 없을 수 있다.
+    private var routeProvider: RouteEngine?
     /// 경로 시작 시 설정한 자동 전환 거리(m). 기본 2km.
     private var routeAutoSwitchMeters: Double = 2000
     /// 경유지별 자동 전환 거리(m). 경유지(정차지) 순서와 같고, 없거나 넘치면 routeAutoSwitchMeters를 쓴다.
@@ -329,16 +361,14 @@ final class AppModel: ObservableObject {
     }
 
     /// 경유지 자동 전환이 켜진 경로에서 최종 목적지까지 남은 (예상 시간 초, 예상 거리 m).
-    /// - 카카오 길찾기 실측 ETA(5분마다 갱신, 0.7.182)가 이번 정차지 단계의 것이고 아직 신선하면 그 값을 쓰고,
+    /// - 선택한 경로 제공자의 길찾기 ETA(5분마다 갱신)가 이번 경로·정차지 단계의 것이고 아직 신선하면 그 값을 쓰고,
     ///   받은 시각 이후 경과한 시간만큼 남은 시간·거리를 줄여 보여 준다.
     /// - 실측 ETA가 없거나 오래됐으면(네트워크 실패·키 없음·오프라인) 현재 정차지까지 남은 값(guide)에
     ///   남은 구간 직선거리×1.25 추정치를 더해 fallback한다.
     /// 자동 전환이 아니거나 최종 목적지면 nil.
     func autoSwitchFinalRemaining(guideDurationSec: Double, guideRemainingM: Double) -> (seconds: Double, meters: Double)? {
         guard hasActiveRoute, routeAutoSwitch else { return nil }
-        if let eta = finalDestinationETA, eta.routeIndex == routeIndex,
-           eta.routeStopCount == routeStops.count,
-           Date().timeIntervalSince(eta.fetchedAt) < Self.finalETAValidSeconds {
+        if let eta = currentFinalDestinationETA() {
             let remaining = max(0, eta.etaDate.timeIntervalSinceNow)
             let ratio = eta.durationSeconds > 0 ? min(1.0, remaining / eta.durationSeconds) : 0
             return (remaining, eta.distanceMeters * ratio)
@@ -351,12 +381,12 @@ final class AppModel: ObservableObject {
         return (duration + afterM / speedMps, meters + afterM)
     }
 
-    // MARK: 최종 목적지 실측 ETA (카카오 길찾기, 5분 주기, 0.7.182)
+    // MARK: 최종 목적지 ETA (선택 경로 제공자, 5분 주기)
 
-    /// 카카오 길찾기로 받은 자동 전환 경로의 최종 목적지 ETA.
+    /// 실제 경로 제공자가 반환한 자동 전환 경로의 최종 목적지 ETA.
     struct FinalDestinationETA: Equatable {
-        var routeIndex: Int
-        var routeStopCount: Int
+        var requestKey: String
+        var provider: RouteEngine
         var fetchedAt: Date
         var durationSeconds: Double
         var distanceMeters: Double
@@ -366,7 +396,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var finalDestinationETA: FinalDestinationETA?
     private var finalETATask: Task<Void, Never>?
     private var finalETALastAttemptAt = Date.distantPast
-    private var finalETAKey = ""
+    private var finalETAKey: String?
     /// 카카오내비 실시간 교통정보 갱신 주기(약 5분)에 맞춘 재조회 간격.
     private static let finalETARefreshSeconds: TimeInterval = 300
     /// 조회 실패가 한 번 나도 바로 추정치로 떨어지지 않게 두는 유효 시간.
@@ -379,39 +409,57 @@ final class AppModel: ObservableObject {
         return formatter
     }()
 
+    /// Correlate a response to the exact selected route, remaining stop
+    /// index, priority, and provider policy (selected vs legacy/manual).
+    private var currentFinalETARequestKey: String? {
+        guard hasActiveRoute, routeAutoSwitch else { return nil }
+        let preferred = routeProvider ?? routeEngine
+        let selection = routeProvider == nil ? "legacy" : "selected"
+        return "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(routePriority)#\(preferred.rawValue)#\(selection)"
+    }
+
+    private func currentFinalDestinationETA(now: Date = Date()) -> FinalDestinationETA? {
+        guard let key = currentFinalETARequestKey, let eta = finalDestinationETA,
+              eta.requestKey == key,
+              routeProvider.map({ $0 == eta.provider }) ?? true else { return nil }
+        let age = now.timeIntervalSince(eta.fetchedAt)
+        return age >= 0 && age < Self.finalETAValidSeconds ? eta : nil
+    }
+
+    /// The straight-line fallback is approximate, not a provider-returned ETA.
+    var currentFinalETAIsEstimated: Bool { currentFinalDestinationETA() == nil }
+
+    private func clearFinalDestinationETA() {
+        finalETATask?.cancel()
+        finalETATask = nil
+        finalETAKey = nil
+        finalETALastAttemptAt = .distantPast
+        if finalDestinationETA != nil { finalDestinationETA = nil }
+    }
+
     /// 자동 전환 경로의 최종 목적지 ETA를 필요할 때만 조회한다.
     /// 경로 시작·복원·routeIndex 변경 직후 1회, 그 뒤 5분(300초)마다 1회. autoSwitch가 꺼져 있으면 호출하지 않는다.
     private func refreshFinalDestinationETAIfNeeded() {
-        guard hasActiveRoute, routeAutoSwitch, hasRouteProvider else {
-            finalETATask?.cancel()
-            finalETATask = nil
-            finalETAKey = ""
-            finalETALastAttemptAt = .distantPast
-            if finalDestinationETA != nil { finalDestinationETA = nil }
+        guard let key = currentFinalETARequestKey, hasRouteProvider else {
+            clearFinalDestinationETA()
             return
         }
         let priority = routePriority
-        // 경로 조건이 바뀌면 같은 경로라도 ETA를 다시 받도록 key에 포함한다(0.7.190).
-        let key = "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(priority)#\(routeEngine.rawValue)"
+        if finalETAKey != key { clearFinalDestinationETA() }
         let now = Date()
         if finalETAKey == key, now.timeIntervalSince(finalETALastAttemptAt) < Self.finalETARefreshSeconds {
             return
         }
-        guard let origin = finalETAOriginCoordinate() else { return }
+        guard let origin = finalETAOriginCoordinate(), let final = routeStops.last?.place else { return }
         finalETAKey = key
         finalETALastAttemptAt = now
-        // 지금 향하는 경유지(routeIndex)부터 최종 목적지 직전까지 남은 경유지를 모두 넣는다(0.7.190).
-        let remainingWaypoints: [DestinationPlace]
-        if routeStops.count >= 2, routeIndex < routeStops.count - 1 {
-            remainingWaypoints = Array(routeStops[routeIndex..<(routeStops.count - 1)]).map(\.place)
-        } else {
-            remainingWaypoints = []
-        }
-        guard let final = routeStops.last?.place else { return }
+        // 지금 향하는 경유지부터 최종 목적지 직전까지 정확한 순서 그대로 보낸다.
+        let remainingWaypoints = routeStops[routeIndex..<(routeStops.count - 1)].map(\.place)
         let originPlace = DestinationPlace(name: "현재 위치", roadAddress: "", lotAddress: "",
                                            latitude: origin.lat, longitude: origin.lon)
         let apiKey = kakaoKey
-        let preferred = routeEngine
+        let selected = routeProvider
+        let preferred = selected ?? routeEngine
         let naver = naverCredentials
         let keyAtStart = key
         let priorityLabel = Self.finalETAPriorityLabel(priority)
@@ -419,14 +467,24 @@ final class AppModel: ObservableObject {
         finalETATask = Task { [weak self] in
             let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
                 origin: originPlace, waypoints: remainingWaypoints,
-                destination: final, apiKey: apiKey, priority: priority, preferred: preferred, naver: naver)
+                destination: final, apiKey: apiKey, priority: priority, preferred: preferred,
+                naver: naver, allowFallback: selected == nil)
             guard !Task.isCancelled, let self else { return }
-            guard self.hasActiveRoute, self.routeAutoSwitch, self.finalETAKey == keyAtStart else { return }
+            // Compare current identity too, not just the last scheduled request;
+            // a waypoint change can occur before the next timer refresh.
+            guard self.currentFinalETARequestKey == keyAtStart,
+                  self.finalETAKey == keyAtStart else { return }
             switch outcome {
             case .success(let route):
+                guard selected.map({ $0 == route.provider }) ?? true,
+                      route.durationSeconds.isFinite, route.durationSeconds >= 0,
+                      route.distanceMeters.isFinite, route.distanceMeters >= 0 else {
+                    self.appendLog("진단: 최종 목적지 ETA 응답 불일치/유효하지 않음 · 새 ETA 미반영")
+                    return
+                }
                 let fetchedAt = Date()
-                let eta = FinalDestinationETA(routeIndex: self.routeIndex,
-                                              routeStopCount: self.routeStops.count,
+                let eta = FinalDestinationETA(requestKey: keyAtStart,
+                                              provider: route.provider,
                                               fetchedAt: fetchedAt,
                                               durationSeconds: route.durationSeconds,
                                               distanceMeters: route.distanceMeters,
@@ -434,7 +492,8 @@ final class AppModel: ObservableObject {
                 self.finalDestinationETA = eta
                 self.appendLog("진단: 최종 목적지 ETA · \(route.provider.label) 길찾기(\(priorityLabel)) · \(Self.kmText(route.distanceMeters)) · \(Int((route.durationSeconds / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
             case .failed(let reason):
-                self.appendLog("진단: 최종 목적지 ETA 조회 실패 · 경로 검색(\(priorityLabel)) · \(reason) · 5분 뒤 다시 시도")
+                let providerLabel = selected?.label ?? "기본 제공자"
+                self.appendLog("진단: 최종 목적지 ETA 조회 실패 · \(providerLabel)(\(priorityLabel)) · \(reason) · 5분 뒤 다시 시도")
             }
         }
     }
@@ -741,6 +800,8 @@ final class AppModel: ObservableObject {
         var autoSwitchKmPerStop: [Double]?
         /// 팝업에서 고른 경로 조건(RECOMMEND·TIME·FREE, 0.7.190). 구버전 저장값에는 없어 옵셔널(없으면 RECOMMEND).
         var priority: String?
+        /// Optional raw value keeps older persisted routes and unknown future providers decodable.
+        var providerRaw: String?
         var groupId: UUID
         var currentSent: Bool
         var savedAt: Date
@@ -751,6 +812,9 @@ final class AppModel: ObservableObject {
     private static let routeStateKey = "activeRouteState"
 
     private func saveRouteState() {
+        if routeStops.isEmpty { routeProvider = nil }
+        // Includes cancellation, replacement, final stop, and every index advance.
+        if finalETAKey != currentFinalETARequestKey { clearFinalDestinationETA() }
         guard !routeStops.isEmpty else {
             UserDefaults.standard.removeObject(forKey: Self.routeStateKey)
             return
@@ -764,6 +828,7 @@ final class AppModel: ObservableObject {
                                        return kmList
                                    },
                                    priority: routePriority,
+                                   providerRaw: routeProvider?.rawValue,
                                    groupId: routeGroupId, currentSent: routeCurrentSent,
                                    savedAt: Date(),
                                    startedAt: routeStartedAt,
@@ -776,7 +841,7 @@ final class AppModel: ObservableObject {
     private func restoreRouteState() {
         guard let data = UserDefaults.standard.data(forKey: Self.routeStateKey),
               let state = try? JSONDecoder().decode(PersistedRoute.self, from: data),
-              !state.stops.isEmpty, state.index < state.stops.count,
+              !state.stops.isEmpty, state.index >= 0, state.index < state.stops.count,
               Date().timeIntervalSince(state.savedAt) < 24 * 3600 else { return }
         // 도착 확정·안내 종료된 그룹의 저장 경로는 복원하지 않는다.
         // (집 도착 뒤 앱을 다시 열면 옛 경유지가 안내 대기 중으로 되살아나던 문제)
@@ -796,6 +861,7 @@ final class AppModel: ObservableObject {
         routePurpose = state.purpose
         routeAutoSwitch = state.autoSwitch
         routePriority = Self.normalizedRoutePriority(state.priority ?? "RECOMMEND")
+        routeProvider = state.providerRaw.flatMap { RouteEngine(rawValue: $0) }
         routeAutoSwitchMeters = (state.autoSwitchKm ?? 2) * 1000
         routeAutoSwitchMetersPerStop = state.autoSwitchKmPerStop?.map { $0 * 1000 }
         routeGroupId = state.groupId
@@ -899,6 +965,13 @@ final class AppModel: ObservableObject {
 
         service.onStatusChange = { [weak self] status in
             guard let self else { return }
+            if status != .connected {
+                // A failed poll, reconnect or sleep must not retain a confirmed
+                // FSD state or connect two recorded intervals across the gap.
+                self.fsdTracker.invalidate()
+                self.recorder.breakFSDContinuity()
+                self.refreshAssistedDriving()
+            }
             switch status {
             case .idle: self.setStatusText("대기 중")
             case .connecting: self.setStatusText("차량 연결 중...")
@@ -931,6 +1004,7 @@ final class AppModel: ObservableObject {
                 }
             }
             self.lastSampleAt = sample.date
+            self.fsdTracker.observe(sample)
             self.refreshSampleFreshness(now: Date())
             var sample = sample
             // Use measured accuracy and age, never stale coordinates as current.
@@ -971,7 +1045,6 @@ final class AppModel: ObservableObject {
             }
             let wasDrivingGear = self.lastSample?.gear.isDriving ?? false
             self.lastSample = sample
-            self.refreshAssistedDriving()
             // 새 BLE 샘플이 왔으니 복원 상태는 비우고 마지막 정상 상태를 갱신한다(0.7.182).
             if self.restoredDisplaySnapshot != nil { self.restoredDisplaySnapshot = nil }
             self.saveDisplaySnapshot(from: sample)
@@ -1184,6 +1257,12 @@ final class AppModel: ObservableObject {
         recorder.vehicleName = vehicleName
         recorder.batteryCapacityKwh = Double(batteryCapacityText) ?? 0
         locationManager.requestPermission()
+        // A new logging session may target a different vehicle.
+        fsdTracker = FSDAssistanceTracker()
+        fsdGapStartedAt = nil
+        fsdGapNoticeSent = false
+        lastFSDGapLogAt = nil
+        refreshAssistedDriving()
         startLiveTicker()
         service.startLogging(vin: vin)
         isLogging = true
@@ -1212,6 +1291,10 @@ final class AppModel: ObservableObject {
         LiveActivityManager.shared.end(reason: "기록 중지")
         #endif
         if isLogging { isLogging = false }
+        // Intentional stop is unlike a reconnect: do not carry stats into another car.
+        fsdTracker = FSDAssistanceTracker()
+        fsdGapStartedAt = nil
+        fsdGapNoticeSent = false
         refreshAssistedDriving()
         setBLESampleFresh(false, continuity: false)
         refreshVehicleInfoVisibility(continuity: false)
@@ -1532,7 +1615,8 @@ final class AppModel: ObservableObject {
                    purpose: TripPurpose, autoSwitch: Bool,
                    autoSwitchKm: Double = DriveSettings.waypointAutoSwitchKm,
                    autoSwitchKmPerStop: [Double]? = nil,
-                   priority: String = "RECOMMEND") {
+                   priority: String = "RECOMMEND",
+                   provider: RouteEngine? = nil) {
         routeGeneration += 1
         routeStops = waypoints + [final]
         routeIndex = 0
@@ -1542,6 +1626,7 @@ final class AppModel: ObservableObject {
         routeAutoSwitch = autoSwitch
         // 팝업에서 고른 경로 조건(추천·최단 시간·무료 도로)을 저장해 최종 목적지 ETA에도 쓴다(0.7.190).
         routePriority = Self.normalizedRoutePriority(priority)
+        routeProvider = provider
         // 출퇴근 즐겨찾기는 1~5km(0.7.154), 목적지 화면 슬라이더는 2~10km라서 하한을 1km로 둔다.
         routeAutoSwitchMeters = min(max(autoSwitchKm, 1), 10) * 1000
         // 경유지별로 다른 자동 전환 거리가 오면 정차지 순서대로 저장한다(혼합 도로 방어).
@@ -1553,6 +1638,7 @@ final class AppModel: ObservableObject {
             routeAutoSwitchMetersPerStop = nil
         }
         routeGroupId = UUID()
+        clearFinalDestinationETA()
         routeCurrentSent = false
         // 자동 전환 경로의 주행 거리·시간은 정차지 전환과 무관하게 경로 시작부터 이어진다(0.7.182).
         routeStartedAt = Date()

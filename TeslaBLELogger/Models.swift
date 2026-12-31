@@ -44,6 +44,8 @@ struct VehicleSample {
     /// false면 주행 요청이 일시 실패(fault 25 등)해 직전 캐시로 채운 샘플이라
     /// 차 목적지 유무·속도·남은 거리를 '지금 차의 상태'로 판정하면 안 된다.
     var driveStateFresh: Bool = true
+    /// 이번 응답에 실제 기어가 있었는지. 화면용 캐시 기어를 FSD 관측·기록과 구분한다.
+    var gearFresh: Bool = true
     /// TPMS 4바퀴 공기압 (psi). proto는 bar 단위라 ×14.5037738 후 반올림한 정수.
     var tirePressureFLPsi: Int? = nil
     var tirePressureFRPsi: Int? = nil
