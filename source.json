@@ -14,7 +14,7 @@
           "date": "2026-12-31T05:50:33Z",
           "size": 38359084,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 257 · 4f58fc2\n• Kakao multi-waypoint API, provider-matched route detail, incomparable notice (0.8.30, build 257)",
+          "localizedDescription": "테스트 · 빌드 257 · 4f58fc2\n• 카카오 경유지 5개 초과 시 다중 경유지 API(최대 30개) 사용\n• 경로 상세를 선택한 제공자(네이버/카카오)로 조회\n• 후보가 하나만 남으면 동일 경로가 아닌 비교 불가·미검증으로 표시",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52910497653/DriveLog-unsigned.ipa"
         },
         {
