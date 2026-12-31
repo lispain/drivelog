@@ -14,7 +14,7 @@
           "date": "2026-12-31T04:27:39Z",
           "size": 38348407,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 253 · 8db657f\n• Fix badge scale metrics placement\n• Assisted Driving badge center guides with snap and size slider",
+          "localizedDescription": "테스트 · 빌드 253 · 8db657f\n• 경로 후보 3개: 카카오 추천경로 / 네이버 추천경로 / 네이버 무료 도로 (최단 시간 후보 제거)\n• 자동 경유지는 거리와 무관하게 실제 분기 구간에만 배치 (10km 게이트·거리별 개수 제거, 자동 최대 10곳)\n• 짧고 가까운 분기(고가/일반, 본선/측도, 진출입로)도 감지하고, 핀은 분기·합류점에서 떨어진 고유 도로 중간에 배치\n• 재검증 실패 시 이탈 구간 핀 보강·이동을 최대 6회 반복, 그래도 안 되면 미검증 안내\n• Assisted Driving 배지: 가운데 가이드·스냅 추가, 크기 슬라이더(60~180%) 추가",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52899098031/DriveLog-unsigned.ipa"
         }
       ],
