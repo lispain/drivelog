@@ -200,7 +200,7 @@ final class AppModel: ObservableObject {
     private var routeIndex = 0
     private var routePurpose: TripPurpose = .business
     private var routeAutoSwitch = true
-    /// 팝업에서 고른 경로 조건(RECOMMEND 큰길 우선 · TIME 최단 시간 · FREE 무료 도로, 0.7.190).
+    /// 팝업에서 고른 경로 조건(RECOMMEND 카카오 큰길 우선 · OPTIMAL 네이버 최적경로 · FREE 네이버 무료 도로, 0.7.190).
     /// 자동 전환 최종 목적지 ETA 재조회에도 같은 조건을 쓴다.
     private var routePriority: String = "RECOMMEND"
     /// 실제 선택된 후보의 길찾기 제공자. 구버전·수동 경로에는 없을 수 있다.
@@ -798,7 +798,7 @@ final class AppModel: ObservableObject {
         var autoSwitchKm: Double?
         /// 경유지별 자동 전환 거리(km). 구버전 저장값에는 없을 수 있어 옵셔널.
         var autoSwitchKmPerStop: [Double]?
-        /// 팝업에서 고른 경로 조건(RECOMMEND·TIME·FREE, 0.7.190). 구버전 저장값에는 없어 옵셔널(없으면 RECOMMEND).
+        /// 팝업에서 고른 경로 조건(RECOMMEND·OPTIMAL·FREE, 0.7.190). 구버전 저장값에는 없어 옵셔널(없으면 RECOMMEND).
         var priority: String?
         /// Optional raw value keeps older persisted routes and unknown future providers decodable.
         var providerRaw: String?
@@ -1659,10 +1659,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 경로 조건 문자열을 RECOMMEND·TIME·FREE 중 하나로 정리한다(그 밖의 값은 RECOMMEND).
+    /// 경로 조건 문자열을 RECOMMEND·OPTIMAL·FREE 중 하나로 정리한다(그 밖의 값은 RECOMMEND).
     private static func normalizedRoutePriority(_ priority: String) -> String {
         switch priority {
-        case "TIME", "FREE": return priority
+        case "OPTIMAL", "FREE": return priority
         default: return "RECOMMEND"
         }
     }
@@ -1670,7 +1670,7 @@ final class AppModel: ObservableObject {
     /// 최종 목적지 ETA 진단 로그에 표시할 경로 조건 이름(0.7.190).
     private static func finalETAPriorityLabel(_ priority: String, provider: RouteEngine) -> String {
         switch priority {
-        case "TIME": return "최단 시간"
+        case "OPTIMAL": return "최적경로"
         case "FREE": return "무료 도로"
         default: return provider == .naver ? "최적경로" : "큰길 우선"
         }

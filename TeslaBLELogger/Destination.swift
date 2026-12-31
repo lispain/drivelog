@@ -2589,7 +2589,7 @@ struct CommuteRouteSheet: View {
 
 // MARK: - 카카오 추천경로 경유지 자동 등록 (추천·최단 시간 동시 비교)
 
-/// 카카오내비 경로 후보(RECOMMEND 추천·큰길 우선, TIME 최단 시간, FREE 무료 도로)를 받아 중간 지점을
+/// 경로 후보(카카오 추천·큰길 우선, 네이버 최적경로, 네이버 무료 도로)를 받아 중간 지점을
 /// 경유지로 자동 등록한다(0.8.27: 전체 거리가 아니라 갈라진 구간의 개수·길이가 핀 개수를 정하고,
 /// 안전 상한은 자동 최대 10곳. 긴 분기 구간은 약 15km 간격으로 채운다).
 /// 무료 도로(FREE)는 경유지를 넣은 경로를 avoid 없이(유료 허용) 다시 탐색해 실제 유료 요금(toll)이 0원인지 검증한다(0.7.188).
@@ -2600,7 +2600,7 @@ struct CommuteRouteSheet: View {
 ///   경로가 갈라지면 5km라도 분기마다 핀을 우선 배치한다.
 /// - 분기점·출구·교차로 등 안내 지점 800m 안쪽은 피하고, 직선 구간(전후 300m 방위 변화
 ///   작음)과 같은 도로명이 이어지는 구간을 우선한다.
-/// - 두 후보 경로(RECOMMEND·TIME)가 모두 계산되면 조건 없이 두 후보를 함께 표시한다.
+/// - 세 후보가 모두 계산되면 조건 없이 함께 표시하고, 100% 같으면 합쳐서 동일 안내를 띄운다.
 ///   짧은 분기도 쌍별 경로 형상으로 구분하고, 분기 도로에 자동 경유지를 우선 배치한다.
 ///   경로 형상이 같으면 거리와 무관하게 핀 없이 확정한다.
 /// - 성공한 후보(추천·최단)가 모두 이미 무료(toll == 0)면 무료 도로(FREE)는 호출·표시를 생략한다(0.8.2).
@@ -2622,7 +2622,7 @@ enum KakaoRecommendedRoutePlanner {
 
     /// 팝업에서 비교·선택할 경로 후보 1개.
     struct RouteOption: Identifiable {
-        /// "RECOMMEND" / "TIME" / "FREE"
+        /// "RECOMMEND"(카카오) / "OPTIMAL"(네이버 traoptimal) / "FREE"(네이버 traavoidtoll)
         var id: String
         /// "추천 (큰길 우선)" / "최단 시간" / "무료 도로"
         var label: String
@@ -2666,7 +2666,7 @@ enum KakaoRecommendedRoutePlanner {
     /// 그 밖의 id(출퇴근 미리보기 등)는 파랑이다. 카드를 탭해 선택이 바뀌어도 색이 뒤바뀌지 않는다.
     static func fixedColor(for id: String) -> Color {
         switch id {
-        case "TIME": return Color(red: 0.749, green: 0.353, blue: 0.949) // #BF5AF2 연보라
+        case "OPTIMAL": return Color(red: 0.749, green: 0.353, blue: 0.949) // #BF5AF2 연보라
         case "FREE": return Color(red: 0.188, green: 0.820, blue: 0.780) // #30D1C7 민트
         default: return Color(red: 0.039, green: 0.518, blue: 1.0)       // #0A84FF 파랑 (추천·기본)
         }
@@ -2675,7 +2675,7 @@ enum KakaoRecommendedRoutePlanner {
     /// fixedColor(for:)와 같은 색을 지도(KNSDK) 선에 쓴다.
     static func fixedUIColor(for id: String) -> UIColor {
         switch id {
-        case "TIME": return UIColor(red: 0.749, green: 0.353, blue: 0.949, alpha: 1)
+        case "OPTIMAL": return UIColor(red: 0.749, green: 0.353, blue: 0.949, alpha: 1)
         case "FREE": return UIColor(red: 0.188, green: 0.820, blue: 0.780, alpha: 1)
         default: return UIColor(red: 0.039, green: 0.518, blue: 1.0, alpha: 1)
         }
@@ -2790,168 +2790,97 @@ enum KakaoRecommendedRoutePlanner {
         "순환고속도로", "내부순환로", "외곽순환", "수도권제1순환", "수도권제2순환"
     ]
 
-    /// 현재 위치에서 최종 목적지까지(수동 경유지 경유) 추천·최단 경로를 병렬로 받고(하나라도 유료 도로가
-    /// 있으면 무료 도로도 추가), 각 후보의 자동 경유지를 고른다(0.8.2 추천·최단 모두 무료면 무료 도로 생략).
-    /// 길찾기 실패·부적합하면 이유를 담은 .failed를 돌려주고, 호출 쪽은 차로 자동 전송하지 않고
-    /// 이유만 알려 준다. 자동 경유지 추출·검증만 실패하면 경유지 없는 후보로 지도 확인 팝업을 띄운다.
+    /// 후보 3개(0.8.27): 카카오 추천(큰길 우선) · 네이버 최적경로(traoptimal) · 네이버 무료 도로(traavoidtoll).
+    /// 최단 시간(TIME)은 역할이 겹쳐 제거했다. 한쪽 엔진 키가 없거나 실패하면 그 후보만 빼고 표시하고,
+    /// 전부 실패할 때만 .failed를 돌려준다(호출 쪽은 차로 자동 전송하지 않는다).
+    /// 분기 검출은 후보를 나머지 후보들과 쌍별 비교하는 기존 방식 그대로다.
     static func plan(originLat: Double, originLon: Double,
                      manualWaypoints: [StopDraft], final: StopDraft, apiKey: String,
                      autoSwitchKm: Double = 2, highwayAutoSwitchKm: Double = 5,
                      preferred: RouteEngine = .kakao, naver: NaverMapsCredentials? = nil) async -> PlanResult {
-        var failure: PlanResult = .failed(reason: "경로 API 키 없음", detail: "경로 API 키 없음")
-        for engine in engines(preferred: preferred, apiKey: apiKey, naver: naver) {
-            guard !Task.isCancelled else { break }
-            let result = await $naverContext.withValue(engine == .naver ? naver : nil) {
-                await planOnProvider(originLat: originLat, originLon: originLon, manualWaypoints: manualWaypoints,
-                                     final: final, apiKey: apiKey, autoSwitchKm: autoSwitchKm,
-                                     highwayAutoSwitchKm: highwayAutoSwitchKm)
-            }
-            if case .planned(var plan) = result {
-                plan.diagnostic = engine.label + " · " + plan.diagnostic
-                plan.note = engine.label + " · " + plan.note
-                for i in plan.options.indices {
-                    plan.options[i].provider = engine
-                    plan.options[i].label += " · " + engine.label
-                }
-                return .planned(plan)
-            }
-            failure = result
-        }
-        return failure
-    }
-
-    private static func planOnProvider(originLat: Double, originLon: Double,
-                     manualWaypoints: [StopDraft], final: StopDraft,
-                     apiKey: String,
-                     autoSwitchKm: Double = 2.0,
-                     highwayAutoSwitchKm: Double = 5.0) async -> PlanResult {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty || naverContext?.ready == true else {
-            return .failed(reason: "REST API 키 없음", detail: "REST API 키 없음")
+        let hasKakao = !key.isEmpty
+        let hasNaver = naver?.ready == true
+        guard hasKakao || hasNaver else {
+            return .failed(reason: "경로 API 키 없음", detail: "경로 API 키 없음")
         }
         let manualPlaces = manualWaypoints.map(\.place)
-
-        // 초기 탐색(0.8.2): 추천(큰길 우선)·최단 시간 2개 후보를 async let으로 병렬 호출한다.
-        // 성공한 후보 중 하나라도 유료 도로(toll > 0)를 포함하면 무료 도로(유료도로 제외, avoid=toll)를
-        // 추가로 호출하고, 추천·최단이 모두 이미 무료(toll == 0)면 무료 도로는 호출·표시를 생략한다.
-        // 추천·최단이 둘 다 실패하면 기존 안전장치대로 무료 도로를 단독으로 시도한다.
-        async let recommendFetch = fetch(originLat: originLat, originLon: originLon,
-                                         waypoints: manualPlaces, final: final.place,
-                                         apiKey: key, priority: "RECOMMEND")
-        async let timeFetch = fetch(originLat: originLat, originLon: originLon,
-                                    waypoints: manualPlaces, final: final.place,
-                                    apiKey: key, priority: "TIME")
-        let recommendOutcome = await recommendFetch
-        let timeOutcome = await timeFetch
-        let recommendBase = recommendOutcome.route
-        let timeBase = timeOutcome.route
-        // 무료 도로(FREE) 호출 판정(0.8.2):
-        // - 추천·최단 둘 다 실패 → 무료 도로 단독 시도(기존 안전장치)
-        // - 성공한 후보 중 하나라도 유료 도로 포함(toll > 0) → 무료 도로 추가 호출
-        // - 성공한 후보가 모두 이미 무료(toll == 0) → 무료 도로 호출·표시 생략
-        let successfulBases = [recommendBase, timeBase].compactMap { $0 }
-        let freeSkipped = !successfulBases.isEmpty && successfulBases.allSatisfy { $0.tollFare == 0 }
-        var freeOutcome: FetchOutcome?
-        var freeBase: RouteData?
-        if !freeSkipped {
-            let outcome = await fetch(originLat: originLat, originLon: originLon,
-                                      waypoints: manualPlaces, final: final.place,
-                                      apiKey: key, priority: "RECOMMEND", avoid: "toll")
-            freeOutcome = outcome
-            freeBase = outcome.route
+        // 후보별 엔진으로 초기 경로를 병렬 호출한다. 네이버는 초기 2회 + 후보별 재검증 최대 6회씩이라
+        // 분당 자체 제한(40회) 안에 들어간다.
+        func fetchOn(_ engine: RouteEngine, priority: String, avoid: String? = nil) async -> FetchOutcome {
+            await $naverContext.withValue(engine == .naver ? naver : nil) {
+                await fetch(originLat: originLat, originLon: originLon,
+                            waypoints: manualPlaces, final: final.place,
+                            apiKey: key, priority: priority, avoid: avoid)
+            }
         }
-        guard recommendBase != nil || timeBase != nil || freeBase != nil else {
-            let rShort = recommendOutcome.reason ?? "응답 없음"
-            let tShort = timeOutcome.reason ?? "응답 없음"
-            let fShort = freeOutcome?.reason ?? "응답 없음"
-            let reason = (rShort == tShort && tShort == fShort)
-                ? "초기 경로 실패 · \(rShort)"
-                : "초기 경로 실패 · 추천 \(rShort) / 최단 \(tShort) / 무료 \(fShort)"
-            let detail = "초기 경로 3개 모두 실패 · RECOMMEND=\(recommendOutcome.detail ?? rShort)"
-                + " · TIME=\(timeOutcome.detail ?? tShort)"
-                + " · FREE=\(freeOutcome?.detail ?? fShort)"
-            return .failed(reason: reason, detail: detail)
-        }
-        let bases: [(id: String, base: RouteData?)] = [
-            ("RECOMMEND", recommendBase), ("TIME", timeBase), ("FREE", freeBase)
+        async let kakaoFetch: FetchOutcome? = hasKakao ? fetchOn(.kakao, priority: "RECOMMEND") : nil
+        async let optimalFetch: FetchOutcome? = hasNaver ? fetchOn(.naver, priority: "RECOMMEND") : nil
+        async let freeFetch: FetchOutcome? = hasNaver ? fetchOn(.naver, priority: "RECOMMEND", avoid: "toll") : nil
+        let outcomes: [(id: String, engine: RouteEngine, outcome: FetchOutcome?)] = [
+            ("RECOMMEND", .kakao, await kakaoFetch),
+            ("OPTIMAL", .naver, await optimalFetch),
+            ("FREE", .naver, await freeFetch)
         ]
-        let availableBases: [(id: String, base: RouteData)] = bases.compactMap { item in
-            guard let base = item.base else { return nil }
-            return (item.id, base)
+        let available: [(id: String, engine: RouteEngine, base: RouteData)] = outcomes.compactMap { item in
+            guard let base = item.outcome?.route else { return nil }
+            return (item.id, item.engine, base)
         }
-        // 후보별로 경로 형상이 다른 후보(들)을 other로 넘겨 각자 갈라지는 구간에 경유지를 우선 배치한다.
-        func othersFor(_ id: String, base: RouteData?) -> [RouteData] {
-            guard let base else { return [] }
-            return availableBases.filter { item in
+        guard !available.isEmpty else {
+            let parts = outcomes.compactMap { item -> String? in
+                guard let outcome = item.outcome else { return nil }
+                return "\(noticeLabel(for: item.id)) \(outcome.reason ?? "응답 없음")"
+            }
+            return .failed(reason: "초기 경로 실패 · " + parts.joined(separator: " / "),
+                           detail: "초기 경로 전부 실패 · " + parts.joined(separator: " · "))
+        }
+        func othersFor(_ id: String, base: RouteData) -> [RouteData] {
+            available.filter { item in
                 item.id != id && !RouteGeometrySupport.isFaithful(base.points, item.base.points)
             }.map(\.base)
         }
-
-        // 후보별 자동 경유지 추출·검증도 병렬로 진행한다.
-        // 형태가 같은 후보만 기존 위치 비율 방식으로 각 후보의 자동 경유지를 뽑는다.
-        async let recommendTask = option(for: recommendBase, priority: "RECOMMEND",
-                                         others: othersFor("RECOMMEND", base: recommendBase),
-                                         originLat: originLat, originLon: originLon,
-                                         manualWaypoints: manualWaypoints, final: final,
-                                         apiKey: key, autoSwitchKm: autoSwitchKm,
-                                         highwayAutoSwitchKm: highwayAutoSwitchKm)
-        async let timeTask = option(for: timeBase, priority: "TIME",
-                                    others: othersFor("TIME", base: timeBase),
-                                    originLat: originLat, originLon: originLon,
-                                    manualWaypoints: manualWaypoints, final: final,
-                                    apiKey: key, autoSwitchKm: autoSwitchKm,
-                                    highwayAutoSwitchKm: highwayAutoSwitchKm)
-        async let freeTask = option(for: freeBase, priority: "FREE",
-                                    others: othersFor("FREE", base: freeBase),
-                                    originLat: originLat, originLon: originLon,
-                                    manualWaypoints: manualWaypoints, final: final,
-                                    apiKey: key, autoSwitchKm: autoSwitchKm,
-                                    highwayAutoSwitchKm: highwayAutoSwitchKm)
-        let recommendOption = await recommendTask
-        let timeOption = await timeTask
-        let freeOption = await freeTask
-        let outcomeByID: [String: OptionOutcome] = [
-            "RECOMMEND": recommendOption, "TIME": timeOption, "FREE": freeOption
-        ]
-        var initialOutcomeByID: [String: FetchOutcome] = [
-            "RECOMMEND": recommendOutcome, "TIME": timeOutcome
-        ]
-        if let freeOutcome { initialOutcomeByID["FREE"] = freeOutcome }
-        let baseByID: [String: RouteData?] = [
-            "RECOMMEND": recommendBase, "TIME": timeBase, "FREE": freeBase
-        ]
-
+        // 후보별 자동 경유지 추출·검증도 병렬로 진행한다(검증 재탐색은 후보의 엔진으로).
+        var optionByID: [String: OptionOutcome] = [:]
+        await withTaskGroup(of: (String, OptionOutcome).self) { group in
+            for item in available {
+                group.addTask {
+                    let outcome = await $naverContext.withValue(item.engine == .naver ? naver : nil) {
+                        await option(for: item.base, priority: item.id,
+                                     others: othersFor(item.id, base: item.base),
+                                     originLat: originLat, originLon: originLon,
+                                     manualWaypoints: manualWaypoints, final: final,
+                                     apiKey: key, autoSwitchKm: autoSwitchKm,
+                                     highwayAutoSwitchKm: highwayAutoSwitchKm)
+                    }
+                    return (item.id, outcome)
+                }
+            }
+            for await (id, outcome) in group { optionByID[id] = outcome }
+        }
         var notes: [String] = []
-        var noteIDs = ["RECOMMEND", "TIME"]
-        if !freeSkipped { noteIDs.append("FREE") }
-        for id in noteIDs {
-            let base = baseByID[id] ?? nil
-            let outcome = outcomeByID[id]
-            if base != nil {
-                notes.append(outcome?.diagnostic ?? "\(id) 후보 없음")
-            } else if base == nil {
-                notes.append("\(id) 초기 실패(\(initialOutcomeByID[id]?.reason ?? "응답 없음"))")
+        for item in outcomes {
+            if let outcome = optionByID[item.id] {
+                notes.append(outcome.diagnostic)
+            } else if let fetchOutcome = item.outcome {
+                notes.append("\(item.id) 초기 실패(\(fetchOutcome.reason ?? "응답 없음"))")
             }
         }
-        if freeSkipped { notes.append("추천·최단 모두 무료 → 무료 도로 생략") }
-
-        // 옵션이 만들어진 후보만으로 동일 경로를 합친다.
-        let optionCandidates: [(id: String, base: RouteData, option: RouteOption)] = availableBases.compactMap { item in
-            guard let outcome = outcomeByID[item.id], let option = outcome.option else { return nil }
-            return (item.id, item.base, option)
-        }
+        let optionCandidates: [(id: String, engine: RouteEngine, base: RouteData, option: RouteOption)] =
+            available.compactMap { item in
+                guard let option = optionByID[item.id]?.option else { return nil }
+                var labeled = option
+                labeled.provider = item.engine
+                labeled.label += " · " + item.engine.label
+                return (item.id, item.engine, item.base, labeled)
+            }
         guard !optionCandidates.isEmpty else {
             return .failed(reason: "경로 후보 없음",
                            detail: "초기 경로는 있으나 후보 구성 실패 · " + notes.joined(separator: " · "))
         }
-
-        // 동일한 경로(형상 검증 통과 · 거리 차 100m 이내 · 시간 차 30초 이내)끼리 합치고,
-        // 어떤 후보들이 동일한지 안내 문구로 남긴다. 조금이라도 다르면 그대로 보여 준다.
+        // 100% 같은 후보는 하나로 합쳐 표시하고 동일 안내를 남긴다.
         let grouped = identicalRouteGroups(optionCandidates.map { (id: $0.id, base: $0.base) }) { first, second in
             let a = optionCandidates[first].option
             let b = optionCandidates[second].option
-            // Preserve separately displayed candidates if the final reroutes or
-            // verification status differ, or FREE is not actually verified free.
             guard a.tollFare == b.tollFare, a.autoWaypointNote == b.autoWaypointNote,
                   abs(a.distanceMeters - b.distanceMeters) <= identicalDistanceToleranceM,
                   abs(a.durationSeconds - b.durationSeconds) <= identicalDurationToleranceSec,
@@ -2972,11 +2901,7 @@ enum KakaoRecommendedRoutePlanner {
             }
             return RouteGeometrySupport.isFaithful(geometry(a), geometry(b))
         }
-        var options: [RouteOption] = []
-        for index in grouped.representativeIndices {
-            options.append(optionCandidates[index].option)
-        }
-        // 기본 선택은 소요 시간이 더 짧은 쪽. 같으면 먼저 들어온 후보.
+        let options = grouped.representativeIndices.map { optionCandidates[$0].option }
         let defaultID = options.reduce(options[0]) { best, item in
             item.durationSeconds < best.durationSeconds ? item : best
         }.id
@@ -3860,8 +3785,8 @@ enum KakaoRecommendedRoutePlanner {
     /// '추천 (큰길 우선)'이 아니라 '최적경로'로 표시한다(0.8.27). 카카오 표기는 유지.
     private static func candidateLabel(for priority: String) -> String {
         switch priority {
-        case "RECOMMEND": return naverContext != nil ? "최적경로" : "추천 (큰길 우선)"
-        case "TIME": return "최단 시간"
+        case "RECOMMEND": return "추천 (큰길 우선)"
+        case "OPTIMAL": return "최적경로"
         case "FREE": return "무료 도로"
         default: return priority
         }
@@ -3870,9 +3795,9 @@ enum KakaoRecommendedRoutePlanner {
     /// 동일 경로 안내 문구에 쓸 짧은 후보 이름.
     private static func noticeLabel(for priority: String) -> String {
         switch priority {
-        case "RECOMMEND": return naverContext != nil ? "최적경로" : "추천(큰길 우선)"
-        case "TIME": return "최단 시간"
-        case "FREE": return "무료 도로"
+        case "RECOMMEND": return "카카오 추천"
+        case "OPTIMAL": return "네이버 최적경로"
+        case "FREE": return "네이버 무료 도로"
         default: return priority
         }
     }
