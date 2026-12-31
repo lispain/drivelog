@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/e9bdadb56c4e8138925a06472e97f2aa2a63f211/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/47c914047519de521f6e272c63900fd2d9a1e540/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/e9bdadb56c4e8138925a06472e97f2aa2a63f211/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/47c914047519de521f6e272c63900fd2d9a1e540/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.33",
+          "date": "2026-12-31T06:52:50Z",
+          "size": 38366304,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 260 · 47c9140\n• Fix NAVER route detail maneuver icons and verify all guide codes (0.8.33, build 260)",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52916987590/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.32",
           "date": "2026-12-31T06:17:04Z",
