@@ -32,6 +32,11 @@ jobs:
           swiftc TeslaBLELogger/RouteGeometrySupport.swift Tests/RouteGeometrySmoke.swift -o "$RUNNER_TEMP/route-geometry-smoke"
           "$RUNNER_TEMP/route-geometry-smoke"
 
+      - name: Verify route comparison viewport
+        run: |
+          swiftc TeslaBLELogger/RouteViewportFit.swift Tests/RouteViewportSmoke.swift -o "$RUNNER_TEMP/route-viewport-smoke"
+          "$RUNNER_TEMP/route-viewport-smoke"
+
       - name: Verify selected alert chime
         run: |
           swiftc TeslaBLELogger/OverSpeedChime.swift Tests/OverSpeedChimeSmoke.swift -o "$RUNNER_TEMP/overspeed-chime-smoke"

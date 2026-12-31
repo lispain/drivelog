@@ -1,5 +1,11 @@
 # Drive Log acceptance criteria
 
+## Current task: route comparison map viewport (2026-12-31 KST)
+- Base test 4f58fc2 (0.8.30/257); target test 0.8.31/258.
+- All displayed paths, pins and final destination must fit the actual visible map with symmetric padding and centered geometry on sheet opening, map load and size changes. SDK-internal camera events must not disable fitting; genuine user gestures must cancel automatic retries. Explicit full-route reset remains available.
+- Check projected on-screen bounds after fit; bounded correction only, no route-planning, vehicle control, BLE, provider requests or main changes. No actual route data in tests.
+- Gates: synthetic viewport regression, native CI, published IPA/feed verification, physical iPhone preview (pending), sequential self-review (independent reviewer unavailable).
+
 Copy/update the task-specific section for every meaningful task. Use **PENDING**, **PASS**, **FAIL**, **BLOCKED**, or **N/A** (with reason). A claim of PASS requires evidence. Do not mark an unavailable real-device test as PASS.
 
 ## Current task: branch-driven automatic waypoint selection (2026-12-31 KST)

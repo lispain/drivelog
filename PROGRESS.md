@@ -1,5 +1,9 @@
 # Drive Log progress
 
+## 2026-12-31 KST — Route popup viewport (0.8.31/258)
+- Base 4f58fc2. Naver fit now waits for actual SDK viewport, refits after load/resize, distinguishes gesture from SDK camera changes, checks projected bounds and applies bounded correction. Layer menu has full-route reset.
+- Tests added for clipping, centering, resize, zoom, invalid bounds; native CI and real iPhone visual check pending. main and route planning untouched.
+
 ## 2026-12-31 KST — branch-driven automatic waypoint selection (0.8.27)
 - Base test 5c8caac (0.8.26/253). Removed 10km gate, distance-based pin counts and wanted fill; pin count now derives from divergent branch count/length with safety cap 10 (longest branches first, uncovered = unverified). Identical routes: no pins at any distance. Long divergent segments filled at ~15km spacing.
 - Shape/time verification mismatch on RECOMMEND/TIME/FREE now adds a detour pin at the largest deviation and re-verifies (max 6 attempts), generalizing the FREE toll-detour logic; partial pins + unverified label retained on failure. FREE toll verification kept; FREE gap fill removed.

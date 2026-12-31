@@ -16,6 +16,7 @@ struct DriveRouteMapView: View {
 
     @AppStorage("driveRouteMapStyle") private var style = "hybrid"
     @State private var naverFailed = false
+    @State private var recenterRequest = 0
     private var key: String { naverClientID.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var useNaver: Bool {
         #if canImport(NMapsMap)
@@ -30,7 +31,7 @@ struct DriveRouteMapView: View {
             #if canImport(NMapsMap)
             if useNaver {
                 NaverRouteMap(candidates: candidates, selectedID: selectedID, destination: destination,
-                              clientID: key, style: style) { naverFailed = true }
+                              clientID: key, style: style, recenterRequest: recenterRequest) { naverFailed = true }
                     .id(key)
             } else {
                 kakaoMap
@@ -40,6 +41,9 @@ struct DriveRouteMapView: View {
             #endif
             if !key.isEmpty {
                 Menu {
+                    if useNaver {
+                        Button("전체 경로 보기") { recenterRequest += 1 }
+                    }
                     Button("네이버 하이브리드") { style = "hybrid"; naverFailed = false }
                     Button("네이버 위성") { style = "satellite"; naverFailed = false }
                     Button("네이버 일반") { style = "basic"; naverFailed = false }
@@ -81,6 +85,7 @@ private struct NaverRouteMap: UIViewRepresentable {
     var destination: CLLocationCoordinate2D
     var clientID: String
     var style: String
+    var recenterRequest: Int
     var onFailure: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -111,6 +116,9 @@ private struct NaverRouteMap: UIViewRepresentable {
 
     static func dismantleUIView(_ view: MapContainer, coordinator: Coordinator) {
         coordinator.active = false
+        view.cancelFit()
+        view.map.removeCameraDelegate(delegate: coordinator)
+        view.map.removeLoadDelegate(delegate: coordinator)
         coordinator.clear()
         if NMFAuthManager.shared().delegate === coordinator {
             NMFAuthManager.shared().delegate = nil
@@ -119,43 +127,126 @@ private struct NaverRouteMap: UIViewRepresentable {
 
     final class MapContainer: UIView {
         let map = NMFMapView(frame: .zero)
-        /// 전체 경로(세 후보+핀+목적지) 맞춤용 좌표. 한 번 쓰고 버리지 않는다:
-        /// 팝업이 열리는 동안 지도 크기가 여러 번 바뀌므로, 최종 크기가 될 때까지
-        /// 크기 변화마다 다시 맞춰 전체 경로가 가운데에 오게 한다.
-        var fitPoints: [NMGLatLng] = []
-        /// 사용자가 직접 지도를 움직였으면 강제로 되돌리지 않는다.
-        var userMovedMap = false
-        private var lastFitSize: CGSize = .zero
+        private var routeBounds: NMGLatLngBounds?
+        private var userMovedMap = false
+        private var lastSize: CGSize = .zero
+        private var generation = 0
+        private var fitWork: DispatchWorkItem?
+        private var didApplyNativeFit = false
+
         override init(frame: CGRect) {
             super.init(frame: frame)
+            clipsToBounds = true
             map.frame = bounds
             map.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            // The entire clipped map rectangle is visible; no asymmetric content inset.
+            map.contentInset = .zero
             addSubview(map)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
         override func layoutSubviews() {
             super.layoutSubviews()
-            fitToRouteIfNeeded()
+            // Fit against the actual SDK view, not a provisional sheet frame.
+            map.frame = bounds
+            map.layoutIfNeeded()
+            let size = map.bounds.size
+            if abs(size.width - lastSize.width) > 1 || abs(size.height - lastSize.height) > 1 {
+                lastSize = size
+                refitToRoute()
+            }
         }
-        /// 후보 선택이 바뀌었을 때 전체 경로를 다시 가운데에 맞춘다(사용자가 움직인 뒤에는 제외).
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { refitToRoute() } else { cancelFit() }
+        }
+
+        func setRoute(_ points: [NMGLatLng]) {
+            if let south = points.map(\.lat).min(), let north = points.map(\.lat).max(),
+               let west = points.map(\.lng).min(), let east = points.map(\.lng).max() {
+                routeBounds = NMGLatLngBounds(southWest: NMGLatLng(lat: south, lng: west),
+                                              northEast: NMGLatLng(lat: north, lng: east))
+            } else {
+                routeBounds = nil
+            }
+            userMovedMap = false
+            refitToRoute()
+        }
+
+        func userDidMoveMap() {
+            userMovedMap = true
+            cancelFit()
+        }
+
+        func resetRouteView() {
+            userMovedMap = false
+            refitToRoute()
+        }
+
+        func cancelFit() {
+            generation += 1
+            fitWork?.cancel()
+            fitWork = nil
+        }
+
+        /// Debounce sheet layout, then validate screen-space bounds. A first map
+        /// load can occur after layout; the load delegate starts a fresh fit.
         func refitToRoute() {
-            guard !userMovedMap else { return }
-            lastFitSize = .zero
-            setNeedsLayout()
-            layoutIfNeeded()
+            guard !userMovedMap, routeBounds != nil, window != nil else { return }
+            cancelFit()
+            didApplyNativeFit = false
+            let token = generation
+            scheduleFit(token: token, delay: 0.15, attempt: 0)
         }
-        private func fitToRouteIfNeeded() {
-            guard !fitPoints.isEmpty, !userMovedMap,
-                  bounds.width > 100, bounds.height > 100,
-                  abs(bounds.width - lastFitSize.width) > 1
-                    || abs(bounds.height - lastFitSize.height) > 1 else { return }
-            lastFitSize = bounds.size
-            let fit = NMGLatLngBounds(latLngs: fitPoints)
-            map.moveCamera(NMFCameraUpdate(fit: fit, padding: 44))
+
+        private func scheduleFit(token: Int, delay: TimeInterval, attempt: Int) {
+            let work = DispatchWorkItem { [weak self] in
+                self?.fitToRoute(token: token, attempt: attempt)
+            }
+            fitWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
+        private func fitToRoute(token: Int, attempt: Int) {
+            guard token == generation, !userMovedMap, window != nil,
+                  let routeBounds, attempt < 6 else { return }
+            let viewport = map.bounds
+            let ready = viewport.width > 100 && viewport.height > 100
+                && abs(map.mapWidth - Double(viewport.width)) < 2
+                && abs(map.mapHeight - Double(viewport.height)) < 2
+            guard ready else {
+                scheduleFit(token: token, delay: 0.25, attempt: attempt + 1)
+                return
+            }
+            // The first move uses the SDK's native bounds fit. Later attempts
+            // verify its result and explicitly correct target and zoom if needed.
+            if !didApplyNativeFit {
+                didApplyNativeFit = true
+                map.moveCamera(NMFCameraUpdate(fit: routeBounds, padding: RouteViewportFit.padding))
+                scheduleFit(token: token, delay: 0.30, attempt: attempt + 1)
+                return
+            }
+            let shown = map.projection.viewBounds(from: routeBounds)
+            if !RouteViewportFit.needsCorrection(shown, in: viewport) { return }
+            if let delta = RouteViewportFit.zoomDelta(shown, in: viewport),
+               shown.midX.isFinite, shown.midY.isFinite {
+                let center = map.projection.latlng(from: CGPoint(x: shown.midX, y: shown.midY))
+                let zoom = min(map.maxZoomLevel, max(map.minZoomLevel, map.cameraPosition.zoom + delta))
+                if CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: center.lat, longitude: center.lng)),
+                   zoom.isFinite {
+                    map.moveCamera(NMFCameraUpdate(position: NMFCameraPosition(center, zoom: zoom)))
+                } else {
+                    map.moveCamera(NMFCameraUpdate(fit: routeBounds, padding: RouteViewportFit.padding))
+                }
+            } else {
+                map.moveCamera(NMFCameraUpdate(fit: routeBounds, padding: RouteViewportFit.padding))
+            }
+            scheduleFit(token: token, delay: 0.30, attempt: attempt + 1)
         }
     }
 
-    @MainActor final class Coordinator: NSObject, NMFAuthManagerDelegate, NMFMapViewCameraDelegate {
+    @MainActor final class Coordinator: NSObject, NMFAuthManagerDelegate, NMFMapViewCameraDelegate, NMFMapViewLoadDelegate {
         weak var container: MapContainer?
         private var cameraDelegateAdded = false
         static var configuredID = ""
@@ -165,6 +256,7 @@ private struct NaverRouteMap: UIViewRepresentable {
         private var markers: [NMFMarker] = []
         private var geometrySignature: Int?
         private var selectedSignature: String?
+        private var lastRecenterRequest = 0
         init(_ parent: NaverRouteMap) { self.parent = parent }
 
         nonisolated func authorized(_ state: NMFAuthState, error: (any Error)?) {
@@ -182,11 +274,16 @@ private struct NaverRouteMap: UIViewRepresentable {
             markers.removeAll()
         }
 
-        /// 개발자 호출이 아닌 카메라 이동(사용자 제스처 등)은 사용자가 지도를 움직인 것으로 본다.
+        // SDK layout/content-padding/location changes are not user gestures.
         func mapView(_ mapView: NMFMapView, cameraIsChangingByReason reason: Int) {
-            if reason != NMFMapChangedByDeveloper {
-                container?.userMovedMap = true
+            if reason == NMFMapChangedByGesture || reason == NMFMapChangedByControl {
+                container?.userDidMoveMap()
             }
+        }
+
+        func mapViewDidFinishLoadingMap(_ mapView: NMFMapView) {
+            guard active else { return }
+            container?.refitToRoute()
         }
 
         func update(_ view: MapContainer) {
@@ -194,10 +291,18 @@ private struct NaverRouteMap: UIViewRepresentable {
             if !cameraDelegateAdded {
                 cameraDelegateAdded = true
                 view.map.addCameraDelegate(delegate: self)
+                view.map.addLoadDelegate(delegate: self)
             }
             let map = view.map
             let type: NMFMapType = parent.style == "satellite" ? .satellite : (parent.style == "basic" ? .basic : .hybrid)
-            if map.mapType != type { map.mapType = type }
+            if map.mapType != type {
+                map.mapType = type
+                view.refitToRoute()
+            }
+            if lastRecenterRequest != parent.recenterRequest {
+                lastRecenterRequest = parent.recenterRequest
+                view.resetRouteView()
+            }
             var hash = Hasher()
             hash.combine(parent.destination.latitude)
             hash.combine(parent.destination.longitude)
@@ -239,10 +344,9 @@ private struct NaverRouteMap: UIViewRepresentable {
             }
             pin(parent.destination, color: .systemRed, symbol: "flag.fill", size: 34, on: map)
             if geometryChanged {
-                view.fitPoints = (parent.candidates.flatMap { $0.points + $0.autoWaypoints } + [parent.destination])
+                let points = (parent.candidates.flatMap { $0.points + $0.autoWaypoints } + [parent.destination])
                     .filter { CLLocationCoordinate2DIsValid($0) }.map(Self.coordinate)
-                view.userMovedMap = false
-                view.refitToRoute()
+                view.setRoute(points)
             } else {
                 // 후보 선택만 바뀐 경우에도 전체 경로가 가운데에 유지되게 다시 맞춘다.
                 view.refitToRoute()
