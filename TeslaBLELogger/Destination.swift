@@ -2661,6 +2661,8 @@ enum KakaoRecommendedRoutePlanner {
         /// - 무료 도로(FREE): 검증 재경로에서 확인한 요금(0이면 유료 도로 없음).
         /// - 추천·최단 시간: 검증 재경로 요금(응답에 없으면 초기 경로 요금). 응답에 없으면 nil.
         var tollFare: Int? = nil
+        /// Which waypoint list produced the displayed polyline (not the vehicle send list).
+        var tollPreviewBasis: TollPreviewRouteBasis = .validated
     }
 
     /// 경로 후보별 고정 색: 카카오 추천경로=노란색(#FFD60A), 네이버 추천경로=초록색(#03C75A),
@@ -3187,7 +3189,8 @@ enum KakaoRecommendedRoutePlanner {
                                            totalCap: totalCap, autoSwitchKm: autoSwitchKm,
                                            branchRequirementCount: branchRequirementCount,
                                            tollFare: priority == "FREE" ? nil : base.tollFare,
-                                           note: "일부 분기 핀 · 전체 경로 재검증 미완료") {
+                                           note: "일부 분기 핀 · 전체 경로 재검증 미완료",
+                                           tollPreviewBasis: .original) {
             let evidence = partial.summary.proximityChecked ? "재경로 핀 근접 확인" : "선택 경로 형상 기준"
             let details = failureNotes.joined(separator: " / ")
             return OptionOutcome(option: built,
@@ -3217,7 +3220,8 @@ enum KakaoRecommendedRoutePlanner {
                                              displayRoute: RouteData, priority: String,
                                              manualWaypoints: [StopDraft], totalCap: Int,
                                              autoSwitchKm: Double, branchRequirementCount: Int,
-                                             tollFare: Int?, note: String? = nil) -> RouteOption? {
+                                             tollFare: Int?, note: String? = nil,
+                                             tollPreviewBasis: TollPreviewRouteBasis = .validated) -> RouteOption? {
         guard !chosen.isEmpty else { return nil }
         let slots = max(0, totalCap - manualWaypoints.count)
         guard chosen.count <= slots else { return nil }
@@ -3297,7 +3301,8 @@ enum KakaoRecommendedRoutePlanner {
             autoSwitchHint: hint,
             autoWaypointNote: note,
             perStopSwitchKm: perStopSwitchKm,
-            tollFare: tollFare)
+            tollFare: tollFare,
+            tollPreviewBasis: tollPreviewBasis)
     }
 
     /// 자동 경유지를 넣지 못했을 때 보여 줄 후보(초기 카카오 경로선 그대로, 경유지는 수동 경유지만).
@@ -4221,8 +4226,10 @@ struct RouteCompareSheet: View {
         tollPreviewRequests += 1
         let result = await KakaoTollPreview.shared.estimate(nativeKey: nativeAppKey,
             origin: origin, destination: pending.finalStop.place,
-            stops: option.mergedWaypoints, selected: option.polyline,
-            free: option.isFreeRoad, allowAlternative: option.provider == .naver,
+            stops: option.tollPreviewBasis.waypoints(original: pending.manualWaypoints,
+                                                        merged: option.mergedWaypoints),
+            selected: option.polyline,
+            free: option.isFreeRoad, allowAlternative: !option.isFreeRoad,
             baselineWon: option.tollFare)
         guard !Task.isCancelled, key == selectedTollKey else { return }
         switch result {
@@ -4241,7 +4248,8 @@ struct RouteCompareSheet: View {
         let baseline = selectedOption.tollFare.map { "약 \(Self.commaWon($0))원" } ?? "미확인"
         let now = Date()
         return VStack(alignment: .leading, spacing: 3) {
-            Text("\(selectedOption.provider.label) 경로 통행료: \(baseline)")
+            Text("\(selectedOption.provider.label) 경로 통행료: \(baseline)" +
+                 (selectedOption.tollPreviewBasis == .original ? " (지도 기준)" : ""))
             if let result = configuredTolls[key] {
                 let policy = result.policy(at: now)
                 if result.standardWon == 0 && result.electricWon == 0 && selectedOption.tollFare == 0 {

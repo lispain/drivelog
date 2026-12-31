@@ -354,6 +354,16 @@ enum RouteGeometrySupport {
     }
 }
 
+/// The map may show the original provider route when the auto-pin requery
+/// cannot reproduce it. Pricing must use the stops that produced that map,
+/// not the still-unverified stops proposed for the vehicle.
+enum TollPreviewRouteBasis: Equatable {
+    case original, validated
+    func waypoints<Stop>(original: [Stop], merged: [Stop]) -> [Stop] {
+        self == .original ? original : merged
+    }
+}
+
 /// Policy estimate is separate from an SDK quote and never a payment record.
 /// Source: Toll Road Act enforcement decree art. 8; national expressways only,
 /// 2027 rate is 20% for eligible registered EV electronic payment.
@@ -384,8 +394,8 @@ enum NationalEVTollPolicy {
 
     static func gateEstimate(_ gate: Gate, at date: Date) -> Int? {
         guard is2027(date), gate.verifiedNational, gate.standardWon > 0,
-              gate.standardWon <= 10_000_000, gate.sdkEVWon >= 0,
-              gate.sdkEVWon <= gate.standardWon else { return nil }
+              gate.standardWon <= 10_000_000, gate.sdkEVWon > 0,
+              gate.sdkEVWon < gate.standardWon else { return nil }
         // A positive SDK EV adjustment consistent with the old or current national
         // rate corroborates the gate match, not eligibility alone.
         let standard = Double(gate.standardWon), electric = Double(gate.sdkEVWon)

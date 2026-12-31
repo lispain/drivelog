@@ -130,7 +130,7 @@ final class KakaoTollPreview {
         default: mayRetryAlternative = false
         }
         if mayRetryAlternative, allowAlternative, !free, activeRequest == nil, !Task.isCancelled {
-            priority = 1 // time-priority candidate only; not equivalent to NAVER traoptimal.
+            priority = 1 // Time-priority alternative; exact selected geometry must still match.
             ev = await request(sdk: sdk, origin: origin, destination: destination,
                 stops: stops, selected: geometry, free: free, priority: priority, fuel: fuel)
         }

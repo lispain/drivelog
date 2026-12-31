@@ -36,6 +36,24 @@ struct RouteGeometrySmoke {
         assert(correct.currentWon == 3_520 && !correct.suspectedOldRate, "current SDK not discounted twice")
         let ineligible = NationalEVTollPolicy.Gate(standardWon: 4_400, sdkEVWon: 4_400, verifiedNational: true)
         assert(NationalEVTollPolicy.gateEstimate(ineligible, at: t2027) == nil, "no inferred discount")
+        let tinyUnchanged = NationalEVTollPolicy.Gate(standardWon: 50, sdkEVWon: 50, verifiedNational: true)
+        let tinyZero = NationalEVTollPolicy.Gate(standardWon: 10, sdkEVWon: 0, verifiedNational: true)
+        assert(NationalEVTollPolicy.gateEstimate(tinyUnchanged, at: t2027) == nil, "tolerance does not prove unchanged discount")
+        assert(NationalEVTollPolicy.gateEstimate(tinyZero, at: t2027) == nil, "zero SDK charge is not positive discount corroboration")
+        assert(NationalEVTollPolicy.gateEstimate(.init(standardWon: 1800, sdkEVWon: 1260, verifiedNational: true), at: t2027) == 1440, "2027 verified national example: Yangju mainline")
+        assert(TollPreviewRouteBasis.original.waypoints(original: ["manual A", "manual B"], merged: ["manual A", "auto P", "manual B"]) == ["manual A", "manual B"], "unverified pins never change displayed original route's quote")
+        assert(TollPreviewRouteBasis.validated.waypoints(original: ["manual A", "manual B"], merged: ["manual A", "auto P", "manual B"]) == ["manual A", "auto P", "manual B"], "validated display keeps its exact waypoint sequence")
+        assert(TollPreviewRouteBasis.original.waypoints(original: [String](), merged: ["auto P"]).isEmpty, "original route with no manual stops ignores unverified automatic stops")
+        struct ShippedCatalog: Decodable { let gates: [NationalEVTollPolicy.CatalogGate] }
+        let catalog = try! JSONDecoder().decode(ShippedCatalog.self, from: Data(contentsOf: URL(fileURLWithPath: "TeslaBLELogger/NationalTollGates.json"))).gates
+        for name in ["고양", "통일로", "양주", "송추", "별내", "불암산"] {
+            let row = catalog.first { $0.name == name && $0.routeNo == "100" }!
+            assert(NationalEVTollPolicy.verifiedNationalGate(name: name, roadName: "수도권제1순환고속도로", lat: row.lat, lon: row.lon, catalog: catalog), "correct north ring station: " + name)
+            assert(!NationalEVTollPolicy.verifiedNationalGate(name: name, roadName: "무안광주고속도로", lat: row.lat, lon: row.lon, catalog: catalog), "wrong old road must not match: " + name)
+        }
+        let southwest = catalog.first { $0.name == "동함평" && $0.routeNo == "600" }!
+        assert(NationalEVTollPolicy.verifiedNationalGate(name: southwest.name, roadName: "무안광주고속도로", lat: southwest.lat, lon: southwest.lon, catalog: catalog), "actual route 600 remains intact")
+        assert(!NationalEVTollPolicy.verifiedNationalGate(name: southwest.name, roadName: "수도권제1순환고속도로", lat: southwest.lat, lon: southwest.lon, catalog: catalog), "no blanket 600 alias")
         let fixture = NationalEVTollPolicy.CatalogGate(name: "합성 A", routeNo: "001", routeName: "합성선A", lat: 37.0, lon:127.0)
         assert(NationalEVTollPolicy.verifiedNationalGate(name: "합성 A TG", roadName: "합성고속도로", lat: 37.0004, lon:127.0, catalog:[fixture]), "gate and road identity")
         assert(!NationalEVTollPolicy.verifiedNationalGate(name:"합성 B TG", roadName:"합성고속도로",lat:37.0004,lon:127.0,catalog:[fixture]), "different gate")

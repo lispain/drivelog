@@ -1,5 +1,11 @@
 # Drive Log acceptance criteria
 
+## Current task: 표시 경로 기준 통행료 조회 (2027-01-01 KST)
+- Base a501510 (0.8.40/267), target test 0.8.41/268. 실기기에서 추천경로 지도는 원래 후보인데 미검증 자동 핀을 포함해 SDK 요금을 조회해 경로 불일치. 원래 후보 표시인 경우 최초 수동 경유지로만 요금을 조회, 실제 검증 재경로 표시인 경우 검증에 사용한 경유지 유지. 차량용 경유지·순서·전송과 지도 경로는 변경 금지.
+- 카카오/네이버 유료 후보는 기존 호출 상한 내 다른 우선순위로 한 번 더 대조. 동일 형상·일반 요금·요금소 및 감면 검증 기준을 완화하지 않음. 지도 기준 예상과 실제 차량 경로 불확실성을 구분.
+- 운영사 확인으로 공식 위치 후보 데이터의 잘못된 북부 수도권제1순환선 6개 행만 수정. 실제 무안광주선 행 유지, 미확인 호원 좌표 추가하지 않음. SDK 감소 요금이 양수이며 일반 요금보다 작은 경우만 감면 근거 인정.
+- 회귀 검사: 원래/재검증 경유지 선택, 미검증 후보의 원래 수동 순서, 실제 묶음 데이터 6개와 무안광주선 대조, 동일/0원 소액 예외. 기존 경로 검증, 실제 iOS CI/IPA/SideStore, 실기기 검증 별도. test만, main/Waypoint/BLE/차량 안내·전송 무변경.
+
 ## Current task: 전기차 통행료 2027 검증 개선 (2027-01-01 KST)
 - Base 61a5820 (0.8.38/265), target test 0.8.40/267 (266 SDK 오류 코드 Optional 처리 보완). Actual user observed identical-route SDK EV 30% discount while 2027 national expressway rate is 20%, and another candidate was unavailable. Treat SDK amount as quote, not verified current tariff.
 - Make toll-only SDK initialization independent of map choice using the SDK's existing init state and key; no guidance start/stop/change or vehicle commands. Explain unavailable reasons, allow bounded retry after temporary initialization/cancellation; no guessing for mismatched routes.
