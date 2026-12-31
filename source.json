@@ -14,7 +14,7 @@
           "date": "2026-12-31T04:44:46Z",
           "size": 38352144,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 254 · f268708\n• Assisted Driving badge steering icon with green border, green background tone when FSD engaged",
+          "localizedDescription": "테스트 · 빌드 254 · f268708\n• Assisted Driving 배지 핸들 아이콘·초록 테두리, FSD 인게이지 시 배경 초록 톤",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52902518841/DriveLog-unsigned.ipa"
         },
         {
