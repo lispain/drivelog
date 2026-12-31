@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/47c914047519de521f6e272c63900fd2d9a1e540/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8d7c64f490a6d1756a0e6fc730b4c4b8a04e3fcb/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/47c914047519de521f6e272c63900fd2d9a1e540/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8d7c64f490a6d1756a0e6fc730b4c4b8a04e3fcb/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.34",
+          "date": "2026-12-31T07:50:39Z",
+          "size": 38369209,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 261 · 8d7c64f\n• Improve serial BLE read pacing and bounded primary recovery (0.8.34/261)",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52925351800/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.33",
           "date": "2026-12-31T06:52:50Z",
