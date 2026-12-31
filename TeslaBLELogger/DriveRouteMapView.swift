@@ -119,7 +119,13 @@ private struct NaverRouteMap: UIViewRepresentable {
 
     final class MapContainer: UIView {
         let map = NMFMapView(frame: .zero)
+        /// 전체 경로(세 후보+핀+목적지) 맞춤용 좌표. 한 번 쓰고 버리지 않는다:
+        /// 팝업이 열리는 동안 지도 크기가 여러 번 바뀌므로, 최종 크기가 될 때까지
+        /// 크기 변화마다 다시 맞춰 전체 경로가 가운데에 오게 한다.
         var fitPoints: [NMGLatLng] = []
+        /// 사용자가 직접 지도를 움직였으면 강제로 되돌리지 않는다.
+        var userMovedMap = false
+        private var lastFitSize: CGSize = .zero
         override init(frame: CGRect) {
             super.init(frame: frame)
             map.frame = bounds
@@ -129,15 +135,29 @@ private struct NaverRouteMap: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
         override func layoutSubviews() {
             super.layoutSubviews()
-            if !fitPoints.isEmpty, bounds.width > 100, bounds.height > 100 {
-                let fit = NMGLatLngBounds(latLngs: fitPoints)
-                fitPoints = []
-                map.moveCamera(NMFCameraUpdate(fit: fit, padding: 38))
-            }
+            fitToRouteIfNeeded()
+        }
+        /// 후보 선택이 바뀌었을 때 전체 경로를 다시 가운데에 맞춘다(사용자가 움직인 뒤에는 제외).
+        func refitToRoute() {
+            guard !userMovedMap else { return }
+            lastFitSize = .zero
+            setNeedsLayout()
+            layoutIfNeeded()
+        }
+        private func fitToRouteIfNeeded() {
+            guard !fitPoints.isEmpty, !userMovedMap,
+                  bounds.width > 100, bounds.height > 100,
+                  abs(bounds.width - lastFitSize.width) > 1
+                    || abs(bounds.height - lastFitSize.height) > 1 else { return }
+            lastFitSize = bounds.size
+            let fit = NMGLatLngBounds(latLngs: fitPoints)
+            map.moveCamera(NMFCameraUpdate(fit: fit, padding: 44))
         }
     }
 
-    @MainActor final class Coordinator: NSObject, NMFAuthManagerDelegate {
+    @MainActor final class Coordinator: NSObject, NMFAuthManagerDelegate, NMFMapViewCameraDelegate {
+        weak var container: MapContainer?
+        private var cameraDelegateAdded = false
         static var configuredID = ""
         var parent: NaverRouteMap
         var active = false
@@ -162,7 +182,19 @@ private struct NaverRouteMap: UIViewRepresentable {
             markers.removeAll()
         }
 
+        /// 개발자 호출이 아닌 카메라 이동(사용자 제스처 등)은 사용자가 지도를 움직인 것으로 본다.
+        func mapView(_ mapView: NMFMapView, cameraIsChangingByReason reason: Int) {
+            if reason != NMFMapChangedByDeveloper {
+                container?.userMovedMap = true
+            }
+        }
+
         func update(_ view: MapContainer) {
+            container = view
+            if !cameraDelegateAdded {
+                cameraDelegateAdded = true
+                view.map.addCameraDelegate(delegate: self)
+            }
             let map = view.map
             let type: NMFMapType = parent.style == "satellite" ? .satellite : (parent.style == "basic" ? .basic : .hybrid)
             if map.mapType != type { map.mapType = type }
@@ -189,9 +221,10 @@ private struct NaverRouteMap: UIViewRepresentable {
                 guard coordinates.count >= 2, let path = NMFPath(points: coordinates) else { continue }
                 let isSelected = option.id == selected?.id
                 path.color = KakaoRecommendedRoutePlanner.fixedUIColor(for: option.id)
-                path.width = isSelected ? 7 : 3
-                path.outlineWidth = isSelected ? 1 : 0
-                path.outlineColor = .white
+                path.width = isSelected ? 8 : 4
+                // 위성 지도 위에서도 노랑·초록·보라 선이 묻히지 않게 어두운 외곽선을 두른다.
+                path.outlineWidth = isSelected ? 2 : 1
+                path.outlineColor = UIColor.black.withAlphaComponent(0.55)
                 path.zIndex = isSelected ? 2 : 1
                 path.mapView = map
                 paths.append(path)
@@ -208,7 +241,11 @@ private struct NaverRouteMap: UIViewRepresentable {
             if geometryChanged {
                 view.fitPoints = (parent.candidates.flatMap { $0.points + $0.autoWaypoints } + [parent.destination])
                     .filter { CLLocationCoordinate2DIsValid($0) }.map(Self.coordinate)
-                view.setNeedsLayout()
+                view.userMovedMap = false
+                view.refitToRoute()
+            } else {
+                // 후보 선택만 바뀐 경우에도 전체 경로가 가운데에 유지되게 다시 맞춘다.
+                view.refitToRoute()
             }
         }
 

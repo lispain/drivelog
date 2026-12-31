@@ -2662,22 +2662,23 @@ enum KakaoRecommendedRoutePlanner {
         var tollFare: Int? = nil
     }
 
-    /// 경로 후보별 고정 색(0.7.187): 카카오 추천경로=파랑(#0A84FF), 네이버 추천경로=연보라(#BF5AF2), 네이버 무료 도로=민트(#30D1C7).
-    /// 그 밖의 id(출퇴근 미리보기 등)는 파랑이다. 카드를 탭해 선택이 바뀌어도 색이 뒤바뀌지 않는다.
+    /// 경로 후보별 고정 색: 카카오 추천경로=노란색(#FFD60A), 네이버 추천경로=초록색(#03C75A),
+    /// 네이버 무료 도로=보라색(#BF5AF2). 그 밖의 id(출퇴근 미리보기 등)는 카카오 노란색이다.
+    /// 카드를 탭해 선택이 바뀌어도 색이 뒤바뀌지 않는다.
     static func fixedColor(for id: String) -> Color {
         switch id {
-        case "OPTIMAL": return Color(red: 0.749, green: 0.353, blue: 0.949) // #BF5AF2 연보라
-        case "FREE": return Color(red: 0.188, green: 0.820, blue: 0.780) // #30D1C7 민트
-        default: return Color(red: 0.039, green: 0.518, blue: 1.0)       // #0A84FF 파랑 (추천·기본)
+        case "OPTIMAL": return Color(red: 0.012, green: 0.780, blue: 0.353) // #03C75A 네이버 초록
+        case "FREE": return Color(red: 0.749, green: 0.353, blue: 0.949)    // #BF5AF2 보라
+        default: return Color(red: 1.0, green: 0.839, blue: 0.039)          // #FFD60A 카카오 노랑
         }
     }
 
-    /// fixedColor(for:)와 같은 색을 지도(KNSDK) 선에 쓴다.
+    /// fixedColor(for:)와 같은 색을 지도 선에 쓴다.
     static func fixedUIColor(for id: String) -> UIColor {
         switch id {
-        case "OPTIMAL": return UIColor(red: 0.749, green: 0.353, blue: 0.949, alpha: 1)
-        case "FREE": return UIColor(red: 0.188, green: 0.820, blue: 0.780, alpha: 1)
-        default: return UIColor(red: 0.039, green: 0.518, blue: 1.0, alpha: 1)
+        case "OPTIMAL": return UIColor(red: 0.012, green: 0.780, blue: 0.353, alpha: 1)
+        case "FREE": return UIColor(red: 0.749, green: 0.353, blue: 0.949, alpha: 1)
+        default: return UIColor(red: 1.0, green: 0.839, blue: 0.039, alpha: 1)
         }
     }
 
@@ -4051,7 +4052,7 @@ struct RouteCandidateOverlay: Identifiable {
 }
 
 /// 카카오 추천경로(추천·최단 시간·무료 도로)를 지도에서 비교·선택하는 팝업.
-/// 후보마다 고정 색이 있다(추천=파랑, 네이버 추천경로=연보라, 네이버 무료 도로=민트). 선택한 후보의 경로는
+/// 후보마다 고정 색이 있다(카카오=노랑, 네이버=초록, 무료=보라). 선택한 후보의 경로는
 /// 두껍고 선명하게, 다른 후보는 같은 색의 얇은 반투명 선으로 함께 보여 준다.
 /// 주황 핀은 선택한 경로의 자동 경유지, 빨강 핀은 최종 목적지다.
 struct RouteCompareSheet: View {
@@ -4270,7 +4271,7 @@ struct RouteCompareSheet: View {
         return "주황 핀: 자동 경유지 \(option.autoWaypoints.count)곳\(hint)\(note)"
     }
 
-    /// 후보가 2~3개일 때 나란히 놓는 선택 카드. 후보마다 고정 색(파랑·연보라·민트)이 있다.
+    /// 후보가 2~3개일 때 나란히 놓는 선택 카드. 후보마다 고정 색(카카오 노랑·네이버 초록·무료 보라)이 있다.
     /// 선택된 카드는 그 색의 굵은 테두리(2)와 연한 같은 색 배경, 미선택 카드는 같은 색의 얇은 테두리(1).
     /// 후보가 3개면 폭이 좁아 글자를 조금 줄인다(compact).
     private func optionCard(_ option: KakaoRecommendedRoutePlanner.RouteOption, compact: Bool = false) -> some View {
@@ -4403,6 +4404,10 @@ struct RouteCompareMapView: UIViewRepresentable {
         private var retryCount = 0
         private var retryScheduled = false
         private var appliedKey = ""
+        /// 전체 경로를 마지막으로 맞춘 기하 키와 지도 크기. 팝업이 열리는 동안 크기가
+        /// 바뀌면 다시 맞추고, 후보 선택만 바뀌면 지도를 강제로 되돌리지 않는다.
+        private var fittedGeometryKey = ""
+        private var fittedSize: CGSize = .zero
         /// 팝업에서 KNSDK 초기화를 요청한 뒤 응답을 기다리는 중인지(중복 initialize 호출 방지).
         private var initRequested = false
         /// 팝업에서 요청한 KNSDK 초기화가 성공했는지(이후 같은 initialize를 다시 부르지 않는다).
@@ -4571,26 +4576,34 @@ struct RouteCompareMapView: UIViewRepresentable {
             #if canImport(KNSDK)
             guard let map = mapView, let sdk = KNSDK.sharedInstance() else { return }
             let key = routeKey()
-            guard key != appliedKey else { return }
+            let geometry = geometryKey()
+            let size = container?.bounds.size ?? .zero
+            let needsRedraw = key != appliedKey
+            let needsFit = geometry != fittedGeometryKey
+                || abs(size.width - fittedSize.width) > 1
+                || abs(size.height - fittedSize.height) > 1
+            guard needsRedraw || needsFit else { return }
             appliedKey = key
-
-            KNMapClearOverlays(map)
-            KNMapHideUserLocation(map)
 
             let selected = parent.selected
             let selectedID = selected?.id ?? ""
 
-            // 후보별 KATEC 좌표는 한 번만 변환해 두고, 맞춤 범위는 후보 경로 전체와 목적지로만
-            // 잡는다. 핀(주황·파란 점)은 범위에서 빼서 선택을 바꿔도 지도가 튀지 않게 한다.
+            // 후보별 KATEC 좌표는 한 번만 변환해 두고, 맞춤 범위는 세 후보 경로 전체와
+            // 핀·목적지를 모두 포함한다.
             var pointsByID: [String: [FloatPoint]] = [:]
             var boundsPoints: [FloatPoint] = []
             for candidate in parent.candidates {
                 let points = candidate.points.map { katecPoint(sdk, $0) }
                 pointsByID[candidate.id] = points
                 boundsPoints.append(contentsOf: points)
+                boundsPoints.append(contentsOf: candidate.autoWaypoints.map { katecPoint(sdk, $0) })
             }
 
-            // 비선택 후보: 후보별 고정 색(추천=파랑, 최단=연보라, 무료=민트)으로 얇게(3.0)·반투명(0.60) 먼저 그려 아래에 둔다.
+            if needsRedraw {
+            KNMapClearOverlays(map)
+            KNMapHideUserLocation(map)
+
+            // 비선택 후보: 후보별 고정 색(카카오 노랑, 네이버 초록, 무료 보라)으로 얇게(4.0)·반투명(0.75) 먼저 그려 아래에 둔다.
             // 선택이 바뀌어도 같은 후보는 같은 색으로 남는다(0.7.187).
             let unselected = parent.candidates.filter { $0.id != selectedID }
             for candidate in unselected {
@@ -4600,13 +4613,13 @@ struct RouteCompareMapView: UIViewRepresentable {
                 for point in points {
                     KNMapPolylineAddPoint(line, point)
                 }
-                line.lineColor = KakaoRecommendedRoutePlanner.fixedUIColor(for: candidate.id).withAlphaComponent(0.60)
-                line.lineWidth = 3.0
+                line.lineColor = KakaoRecommendedRoutePlanner.fixedUIColor(for: candidate.id).withAlphaComponent(0.75)
+                line.lineWidth = 4.0
                 line.priority = 5
                 KNMapAddPolyline(map, line)
             }
 
-            // 선택한 후보: 그 후보의 고정 색 그대로, 두껍게(7.5)·불투명(1.0)·높은 zIndex로 맨 위에 그린다.
+            // 선택한 후보: 그 후보의 고정 색 그대로, 두껍게(8.0)·불투명(1.0)·높은 zIndex로 맨 위에 그린다.
             if let selected {
                 let routePoints = pointsByID[selected.id] ?? []
                 if routePoints.count > 1 {
@@ -4615,7 +4628,7 @@ struct RouteCompareMapView: UIViewRepresentable {
                         KNMapPolylineAddPoint(line, point)
                     }
                     line.lineColor = KakaoRecommendedRoutePlanner.fixedUIColor(for: selected.id)
-                    line.lineWidth = 7.5
+                    line.lineWidth = 8.0
                     line.priority = 10
                     KNMapAddPolyline(map, line)
                 }
@@ -4645,8 +4658,11 @@ struct RouteCompareMapView: UIViewRepresentable {
             destinationMarker.icon = Self.destinationIcon()
             destinationMarker.priority = 21
             KNMapAddMarker(map, destinationMarker)
+            }
 
-            guard let first = boundsPoints.first else { return }
+            guard needsFit, let first = boundsPoints.first else { return }
+            fittedGeometryKey = geometry
+            fittedSize = size
             var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
             for point in boundsPoints {
                 minX = min(minX, point.x); maxX = max(maxX, point.x)
@@ -4734,6 +4750,16 @@ struct RouteCompareMapView: UIViewRepresentable {
             }
         }
         #endif
+
+        /// 선택 후보를 뺀 기하 키. 경로 자체가 바뀔 때만 전체 맞춤을 다시 한다.
+        private func geometryKey() -> String {
+            let parts = parent.candidates.map { candidate -> String in
+                let first = candidate.points.first.map { "\($0.latitude),\($0.longitude)" } ?? ""
+                let last = candidate.points.last.map { "\($0.latitude),\($0.longitude)" } ?? ""
+                return "\(candidate.id):\(candidate.points.count)|\(first)|\(last)"
+            }.joined(separator: "||")
+            return "\(parts)#\(parent.destination.latitude),\(parent.destination.longitude)"
+        }
 
         /// 선택 후보·후보 경로·핀이 바뀐 경우에만 다시 그리도록 짧은 키를 만든다.
         private func routeKey() -> String {
