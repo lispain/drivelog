@@ -14,7 +14,7 @@
           "date": "2026-12-31T06:52:50Z",
           "size": 38366304,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 260 · 47c9140\n• Fix NAVER route detail maneuver icons and verify all guide codes (0.8.33, build 260)",
+          "localizedDescription": "테스트 · 빌드 260 · 47c9140\n• 네이버 경로 상세 안내 코드와 카카오 코드 분리: 좌·우회전, 유턴 및 직진 아이콘 수정\n• 회전교차로·로터리 출구, 지하차도·고가도로 진입과 옆길, 고속도로 진출입·합류 안내 개선\n• 모르는 안내 코드는 임의 방향 대신 중립 아이콘 표시\n• 네이버 공식 분기 코드 전체 회귀 테스트 및 iOS 빌드 통과",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52916987590/DriveLog-unsigned.ipa"
         },
         {
