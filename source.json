@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/a5015106b4dce68850f6ba6c708a362dba75d5e4/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/93ee06581451867e7757ed716d20e20ab50ed151/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/a5015106b4dce68850f6ba6c708a362dba75d5e4/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/93ee06581451867e7757ed716d20e20ab50ed151/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.41",
+          "date": "2026-12-31T23:27:23Z",
+          "size": 38567488,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 268 · 93ee065\n• 지도 표시 경로 기준 전기차 통행료 조회 및 요금소 검증 보완 (0.8.41)",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53054567442/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.40",
           "date": "2026-12-31T22:34:00Z",
