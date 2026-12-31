@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8d7c64f490a6d1756a0e6fc730b4c4b8a04e3fcb/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c40315fcff11edae95718963ffe582eed2bce544/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8d7c64f490a6d1756a0e6fc730b4c4b8a04e3fcb/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c40315fcff11edae95718963ffe582eed2bce544/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.35",
+          "date": "2026-12-31T08:10:21Z",
+          "size": 38376008,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 262 · c40315f\n• Prefetch shared automatic route detail and ETA cache (0.8.35/262)",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52926740095/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.34",
           "date": "2026-12-31T07:50:39Z",
