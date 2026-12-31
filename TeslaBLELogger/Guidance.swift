@@ -608,15 +608,18 @@ final class RouteGuideService: ObservableObject {
                 destLat: Double, destLon: Double, apiKey: String, dataGoKrKey: String = "",
                 exDataKey: String = "", course: Double? = nil,
                 sessionKey: String? = nil, suppressStartGuide: Bool = false,
-                detailPlan: AppModel.AutoSwitchDetailPlan? = nil) {
+                detailPlan: AppModel.AutoSwitchDetailPlan? = nil,
+                naver: NaverMapsCredentials? = nil) {
         guard !detailOnly || detailPlan != nil else { return }
-        guard !apiKey.isEmpty else {
+        // 경로 상세는 선택한 제공자 키만 있으면 된다(네이버 선택 시 카카오 키 불필요, 0.8.30).
+        let detailProvider = detailPlan?.provider
+        let hasDetailKey = detailProvider == .naver ? (naver?.ready == true) : !apiKey.isEmpty
+        guard detailOnly ? hasDetailKey : !apiKey.isEmpty else {
             if detailOnly {
                 if detailPlanID != detailPlan?.id || guide != nil { clear() }
                 detailPlanID = detailPlan?.id
-                if detailState != "카카오 REST API 키가 필요해요" {
-                    detailState = "카카오 REST API 키가 필요해요"
-                }
+                let message = detailProvider == .naver ? "네이버 API 키가 필요해요" : "카카오 REST API 키가 필요해요"
+                if detailState != message { detailState = message }
             }
             return
         }
@@ -711,7 +714,8 @@ final class RouteGuideService: ObservableObject {
             fetchLon = lon
             fetchRoute(lat: lat, lon: lon, destinationName: destinationName, destLat: destLat,
                        destLon: destLon, apiKey: apiKey, dataGoKrKey: dataGoKrKey,
-                       exDataKey: exDataKey, originAngle: angle, key: key, detailPlan: detailPlan)
+                       exDataKey: exDataKey, originAngle: angle, key: key, detailPlan: detailPlan,
+                       naver: naver)
         }
         publish(lat: lat, lon: lon, resync: positionResync)
     }
@@ -754,7 +758,8 @@ final class RouteGuideService: ObservableObject {
     private func fetchRoute(lat: Double, lon: Double, destinationName: String, destLat: Double,
                             destLon: Double, apiKey: String, dataGoKrKey: String,
                             exDataKey: String, originAngle: Int?, key: String,
-                            detailPlan: AppModel.AutoSwitchDetailPlan?) {
+                            detailPlan: AppModel.AutoSwitchDetailPlan?,
+                            naver: NaverMapsCredentials? = nil) {
         requestedKey = key
         fetchGeneration += 1
         let generation = fetchGeneration
@@ -764,7 +769,8 @@ final class RouteGuideService: ObservableObject {
             if let detailPlan, detailOnly {
                 parsed = await Self.requestFullDetail(lat: lat, lon: lon,
                     stops: detailPlan.waypoints + [detailPlan.destination],
-                    apiKey: apiKey, priority: detailPlan.priority, originAngle: originAngle)
+                    apiKey: apiKey, priority: detailPlan.priority, originAngle: originAngle,
+                    provider: detailPlan.provider, naver: naver)
             } else {
                 parsed = await Self.requestRoute(lat: lat, lon: lon, destLat: destLat,
                     destLon: destLon, apiKey: apiKey, originAngle: originAngle)
@@ -817,7 +823,13 @@ final class RouteGuideService: ObservableObject {
     nonisolated private static func requestRoute(lat: Double, lon: Double, destLat: Double, destLon: Double,
                                                  apiKey: String, originAngle: Int? = nil,
                                                  waypoints: [DestinationPlace] = [],
-                                                 priority: String = "RECOMMEND") async -> ParsedRoute? {
+                                                 priority: String = "RECOMMEND",
+                                                 provider: RouteEngine = .kakao,
+                                                 naver: NaverMapsCredentials? = nil) async -> ParsedRoute? {
+        if provider == .naver {
+            return await requestNaverRoute(lat: lat, lon: lon, destLat: destLat, destLon: destLon,
+                                           waypoints: waypoints, priority: priority, naver: naver)
+        }
         var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
         // origin 형식 3 `${x},${y},angle=${deg}` — 출발지 초기 진행 방향(0=북, 시계방향, 0~360).
         // 각도가 없으면 기존 형식(`${x},${y}`) 그대로 보낸다.
@@ -916,11 +928,58 @@ final class RouteGuideService: ObservableObject {
                            remainingM: remaining, durationSec: duration)
     }
 
+    /// 네이버 경로 상세(0.8.30). ETA와 같은 제공자로 조회해 두 화면 경로가 어긋나지 않게 한다.
+    nonisolated private static func requestNaverRoute(lat: Double, lon: Double, destLat: Double, destLon: Double,
+                                                      waypoints: [DestinationPlace], priority: String,
+                                                      naver: NaverMapsCredentials?) async -> ParsedRoute? {
+        guard let naver, naver.ready else { return nil }
+        let options = RouteDetailSupport.requestOptions(priority: priority)
+        let final = DestinationPlace(name: "", roadAddress: "", lotAddress: "",
+                                     latitude: destLat, longitude: destLon)
+        guard let route = try? await NaverMapsService.direction(
+            originLat: lat, originLon: lon, waypoints: waypoints, final: final,
+            credentials: naver, priority: options.priority, avoid: options.avoid) else { return nil }
+        var polyline = RoutePolyline()
+        var alongByIndex: [Double] = []
+        var running = 0.0
+        var last: RoutePoint?
+        for pair in route.path where pair.count == 2 {
+            let point = RoutePoint(lat: pair[1], lon: pair[0])
+            if let last {
+                running += GeoMath.distanceM(lat1: last.lat, lon1: last.lon, lat2: point.lat, lon2: point.lon)
+            }
+            last = point
+            polyline.append(point)
+            alongByIndex.append(running)
+        }
+        polyline.rebuild()
+        guard !polyline.isEmpty else { return nil }
+        var steps: [RoutePlannedStep] = []
+        for guide in route.guide ?? [] where alongByIndex.indices.contains(guide.pointIndex) {
+            let pair = route.path[guide.pointIndex]
+            var step = RoutePlannedStep(name: "", guidance: guide.instructions ?? "",
+                                        guideType: guide.type, latitude: pair[1], longitude: pair[0])
+            step.alongM = alongByIndex[guide.pointIndex]
+            steps.append(step)
+        }
+        var roadSegments: [RouteRoadSegment] = []
+        for section in route.section ?? [] where alongByIndex.indices.contains(section.pointIndex) {
+            let endIndex = min(alongByIndex.count - 1, section.pointIndex + max(0, section.pointCount - 1))
+            roadSegments.append(RouteRoadSegment(name: section.name,
+                startAlongM: alongByIndex[section.pointIndex], endAlongM: alongByIndex[endIndex]))
+        }
+        return ParsedRoute(polyline: polyline, steps: steps, restPoints: [],
+                           roadSegments: roadSegments,
+                           remainingM: route.summary.distance,
+                           durationSec: route.summary.duration / 1000)
+    }
+
     /// 남은 정차지를 순서대로 모두 포함한다. 5개를 초과하는 경유지는
     /// 여러 요청으로 나누고 누적거리를 연결한다. 어느 구간이 실패해도 반쪽 경로를 표시하지 않는다.
     nonisolated private static func requestFullDetail(lat: Double, lon: Double,
         stops: [DestinationPlace], apiKey: String, priority: String,
-        originAngle: Int?) async -> ParsedRoute? {
+        originAngle: Int?, provider: RouteEngine = .kakao,
+        naver: NaverMapsCredentials? = nil) async -> ParsedRoute? {
         guard !stops.isEmpty else { return nil }
         var origin = (lat: lat, lon: lon)
         var combined = RoutePolyline()
@@ -935,7 +994,8 @@ final class RouteGuideService: ObservableObject {
                   let leg = await requestRoute(lat: origin.lat, lon: origin.lon,
                     destLat: end.latitude, destLon: end.longitude, apiKey: apiKey,
                     originAngle: index == 0 ? originAngle : nil,
-                    waypoints: Array(chunk.dropLast()), priority: priority),
+                    waypoints: Array(chunk.dropLast()), priority: priority,
+                    provider: provider, naver: naver),
                   !Task.isCancelled else { return nil }
             if let previous = combined.points.last, let first = leg.polyline.points.first {
                 let gap = GeoMath.distanceM(lat1: previous.lat, lon1: previous.lon,

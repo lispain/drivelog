@@ -986,7 +986,8 @@ struct DashboardView: View {
             destinationName: plan.destination.name,
             destLat: plan.destination.latitude, destLon: plan.destination.longitude,
             apiKey: model.kakaoKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey,
-            course: recent?.course ?? recentPhoneCourse, detailPlan: plan)
+            course: recent?.course ?? recentPhoneCourse, detailPlan: plan,
+            naver: model.naverCredentials)
     }
 
     // MARK: 경로 상세 (분기 지점 · 휴게소 · 충전기)

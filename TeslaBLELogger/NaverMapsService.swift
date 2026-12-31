@@ -29,7 +29,11 @@ enum NaverMapsService {
             let pointCount: Int
             let name: String
         }
-        struct Guide: Decodable { let pointIndex: Int }
+        struct Guide: Decodable {
+            let pointIndex: Int
+            let type: Int?
+            let instructions: String?
+        }
         let summary: Summary
         let path: [[Double]]
         let section: [Section]?

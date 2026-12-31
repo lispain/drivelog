@@ -2848,6 +2848,7 @@ enum KakaoRecommendedRoutePlanner {
                     let outcome = await $naverContext.withValue(item.engine == .naver ? naver : nil) {
                         await option(for: item.base, priority: item.id,
                                      others: othersFor(item.id, base: item.base),
+                                     hasComparison: available.count > 1,
                                      originLat: originLat, originLon: originLon,
                                      manualWaypoints: manualWaypoints, final: final,
                                      apiKey: key, autoSwitchKm: autoSwitchKm,
@@ -2930,7 +2931,7 @@ enum KakaoRecommendedRoutePlanner {
     /// - 전체 재검증에 실패하더라도 안전한 분기 핀만 남겨 원본 경로와 미검증 안내를 표시할 수 있다.
     ///   안전한 핀이 없으면 자동 경유지 없이 지도 확인 팝업을 띄운다(자동 전송 금지).
     private static func option(for base: RouteData?, priority: String,
-                               others: [RouteData],
+                               others: [RouteData], hasComparison: Bool = true,
                                originLat: Double, originLon: Double,
                                manualWaypoints: [StopDraft], final: StopDraft,
                                apiKey: String,
@@ -2965,6 +2966,13 @@ enum KakaoRecommendedRoutePlanner {
                     diagnostic: "\(priority) 갈라진 구간에 안전 지점 없음 · 목적지만 전송 팝업")
             }
             candidateNote = "갈라진 구간 후보 \(candidateSets.first?.count ?? 0)곳"
+        } else if !hasComparison {
+            // 비교할 다른 후보가 없음(조회 실패·키 없음): 동일 경로로 단정하지 않는다(0.8.30).
+            return OptionOutcome(
+                option: plainOption(base: base, priority: priority,
+                                    manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                    note: priority == "FREE" ? "비교 불가 · 자동 경유지 없음 · 미검증 · 무료 경로 미확인" : "비교 불가 · 자동 경유지 없음 · 미검증"),
+                diagnostic: "\(priority) 비교 불가(\(String(format: "%.1fkm", base.distanceM / 1000))) · 자동 경유지 없음 · 미검증")
         } else {
             // 동일 경로: 거리와 무관하게 자동 경유지 없이 확정한다(0.8.27 최종 기준).
             return OptionOutcome(
@@ -3886,26 +3894,51 @@ enum KakaoRecommendedRoutePlanner {
         guard !key.isEmpty else {
             return FetchOutcome.fail("REST API 키 없음")
         }
-        var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
-        var items = [
-            URLQueryItem(name: "origin", value: "\(originLon),\(originLat)"),
-            URLQueryItem(name: "destination", value: "\(final.longitude),\(final.latitude)"),
-            URLQueryItem(name: "priority", value: priority),
-            URLQueryItem(name: "summary", value: "false"),
-        ]
-        if !waypoints.isEmpty {
-            items.append(URLQueryItem(
-                name: "waypoints",
-                value: waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: "|")))
+        // 경유지 5개 초과(자동 최대 10곳+수동)는 다중 경유지 API(최대 30개, 0.8.30).
+        // 응답 형식은 일반 길찾기와 같아 아래 파싱을 그대로 쓴다.
+        var request: URLRequest
+        if waypoints.count > 5 {
+            guard waypoints.count <= 30 else {
+                return FetchOutcome.fail("카카오 경유지 최대 30곳")
+            }
+            var body: [String: Any] = [
+                "origin": ["x": originLon, "y": originLat],
+                "destination": ["x": final.longitude, "y": final.latitude],
+                "waypoints": waypoints.map { ["name": $0.name, "x": $0.longitude, "y": $0.latitude] },
+                "priority": priority,
+                "summary": false,
+            ]
+            if let avoid, !avoid.isEmpty { body["avoid"] = [avoid] }
+            guard let url = URL(string: "https://apis-navi.kakaomobility.com/v1/waypoints/directions"),
+                  let payload = try? JSONSerialization.data(withJSONObject: body) else {
+                return FetchOutcome.fail("요청 주소 생성 실패")
+            }
+            request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = payload
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else {
+            var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
+            var items = [
+                URLQueryItem(name: "origin", value: "\(originLon),\(originLat)"),
+                URLQueryItem(name: "destination", value: "\(final.longitude),\(final.latitude)"),
+                URLQueryItem(name: "priority", value: priority),
+                URLQueryItem(name: "summary", value: "false"),
+            ]
+            if !waypoints.isEmpty {
+                items.append(URLQueryItem(
+                    name: "waypoints",
+                    value: waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: "|")))
+            }
+            if let avoid, !avoid.isEmpty {
+                items.append(URLQueryItem(name: "avoid", value: avoid))
+            }
+            components.queryItems = items
+            guard let url = components.url else {
+                return FetchOutcome.fail("요청 주소 생성 실패")
+            }
+            request = URLRequest(url: url)
         }
-        if let avoid, !avoid.isEmpty {
-            items.append(URLQueryItem(name: "avoid", value: avoid))
-        }
-        components.queryItems = items
-        guard let url = components.url else {
-            return FetchOutcome.fail("요청 주소 생성 실패")
-        }
-        var request = URLRequest(url: url)
         request.setValue("KakaoAK \(key)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = routeFetchTimeoutSec
 

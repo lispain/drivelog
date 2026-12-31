@@ -289,16 +289,19 @@ final class AppModel: ObservableObject {
         var destination: DestinationPlace
         var waypoints: [DestinationPlace]
         var priority: String
+        /// 선택한 경로 제공자. 경로 상세도 ETA와 같은 제공자로 조회한다(0.8.30).
+        var provider: RouteEngine
     }
 
     var autoSwitchDetailPlan: AutoSwitchDetailPlan? {
         guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count - 1,
               let final = routeStops.last else { return nil }
+        let provider = routeProvider ?? routeEngine
         return AutoSwitchDetailPlan(
-            id: "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(routePriority)",
+            id: "\(routeGroupId.uuidString)#\(routeIndex)#\(routeStops.count)#\(routePriority)#\(provider.rawValue)",
             destination: final.place,
             waypoints: routeStops[routeIndex..<(routeStops.count - 1)].map(\.place),
-            priority: routePriority)
+            priority: routePriority, provider: provider)
     }
 
     // MARK: 자동 전환 경로 누적 거리·시간 (0.7.182)
