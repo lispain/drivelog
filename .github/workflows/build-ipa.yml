@@ -37,6 +37,11 @@ jobs:
           swiftc TeslaBLELogger/RouteViewportFit.swift Tests/RouteViewportSmoke.swift -o "$RUNNER_TEMP/route-viewport-smoke"
           "$RUNNER_TEMP/route-viewport-smoke"
 
+      - name: Verify NAVER route guide maneuver codes
+        run: |
+          swiftc TeslaBLELogger/NaverGuideManeuver.swift Tests/NaverGuideManeuverSmoke.swift -o "$RUNNER_TEMP/naver-guide-smoke"
+          "$RUNNER_TEMP/naver-guide-smoke"
+
       - name: Verify selected alert chime
         run: |
           swiftc TeslaBLELogger/OverSpeedChime.swift Tests/OverSpeedChimeSmoke.swift -o "$RUNNER_TEMP/overspeed-chime-smoke"

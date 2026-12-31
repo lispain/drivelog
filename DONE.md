@@ -1,5 +1,11 @@
 # Drive Log acceptance criteria
 
+## Current task: provider-specific route guidance icons (2026-12-31 KST)
+- Base test e9bdadb (0.8.32/259); target test 0.8.33/260. Naver Directions 5/15 guide types must not enter Kakao REST/KNRGCode mapping. Source: https://api.ncloud-docs.com/docs/application-maps-directions5 and https://api.ncloud-docs.com/docs/application-maps-directions15.
+- Normalize every documented Naver maneuver into an explicit shared display symbol before creating a route step; preserve it through full-detail concatenation, timeline, current/next guidance and render keys. Keep Kakao SDK and REST behavior unchanged. Unknown/missing Naver code: neutral symbol instead of guessed direction; preserve provider instructions.
+- Include meaningful grade-separated/merge/road transition/roundabout guidance even when the text lacks old Kakao keywords. Preserve prior straight/arrival/waypoint filtering.
+- Gates: all documented code families and collisions tested, native build/IPA/feed verified; physical iPhone visual test pending; sequential self-review (independent QA unavailable). Main, vehicle commands, BLE and route selection untouched.
+
 ## Current task: route comparison map viewport (2026-12-31 KST)
 - Base test 4f58fc2 (0.8.30/257); target test 0.8.32/259 (258 failed smoke compile; CoreGraphics import added).
 - All displayed paths, pins and final destination must fit the actual visible map with symmetric padding and centered geometry on sheet opening, map load and size changes. SDK-internal camera events must not disable fitting; genuine user gestures must cancel automatic retries. Explicit full-route reset remains available.

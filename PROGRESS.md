@@ -1,5 +1,9 @@
 # Drive Log progress
 
+## 2026-12-31 KST — NAVER route guide icons (0.8.33/260)
+- Base e9bdadb. Naver Directions 5/15 uses separate numeric type semantics; raw Naver types previously reached Kakao's icon mapping, causing wrong arrows and roundabouts. Map all published Naver type codes to explicit shared symbols; propagate symbols across concatenated route, route detail and guide publishing. Unknown codes get a neutral icon. Include grade-separated entries, ramps and merges without relying on Kakao text keyword filter.
+- All published code families covered by synthetic smoke fixture. Existing Kakao SDK/REST logic, route requests, ETA, vehicle commands and main unchanged. Native CI and physical iPhone visual verification pending.
+
 ## 2026-12-31 KST — Route popup viewport (0.8.32/259)
 - Base 4f58fc2. Naver fit now waits for actual SDK viewport, refits after load/resize, distinguishes gesture from SDK camera changes, checks projected bounds and applies bounded correction. Layer menu has full-route reset.
 - Tests added for clipping, centering, resize, zoom, invalid bounds; native CI and real iPhone visual check pending. main and route planning untouched.

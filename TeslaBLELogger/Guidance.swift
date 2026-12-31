@@ -258,6 +258,10 @@ struct RoutePlannedStep {
     var longitude: Double
     /// 경로 시작부터 이 지점까지의 거리(m).
     var alongM: Double = 0
+    /// 제공자별로 이미 해석된 아이콘. 네이버 type은 카카오 guideType으로 전달하지 않는다.
+    var symbol: String? = nil
+    /// 네이버는 공식 코드 기준으로 상세 목록 포함 여부도 결정한다.
+    var includeInTimeline: Bool? = nil
 }
 
 extension RouteGuide {
@@ -957,9 +961,14 @@ final class RouteGuideService: ObservableObject {
         var steps: [RoutePlannedStep] = []
         for guide in route.guide ?? [] where alongByIndex.indices.contains(guide.pointIndex) {
             let pair = route.path[guide.pointIndex]
-            var step = RoutePlannedStep(name: "", guidance: guide.instructions ?? "",
-                                        guideType: guide.type, latitude: pair[1], longitude: pair[0])
+            let maneuver = NaverGuideManeuver.resolve(guide.type)
+            let instructions = guide.instructions?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var step = RoutePlannedStep(name: "",
+                                        guidance: instructions.isEmpty ? maneuver.fallbackText : instructions,
+                                        guideType: nil, latitude: pair[1], longitude: pair[0])
             step.alongM = alongByIndex[guide.pointIndex]
+            step.symbol = maneuver.symbol(uturn: TurnSymbol.uturn, roundabout: TurnSymbol.roundabout(hour:))
+            step.includeInTimeline = maneuver.includeInTimeline
             steps.append(step)
         }
         var roadSegments: [RouteRoadSegment] = []
@@ -1040,7 +1049,7 @@ final class RouteGuideService: ObservableObject {
             upcoming.append(RouteStep(id: index, name: step.name, guidance: step.guidance,
                                       guideType: step.guideType,
                                       distanceM: remaining, latitude: step.latitude,
-                                      longitude: step.longitude))
+                                      longitude: step.longitude, symbol: step.symbol))
             if !detailOnly && upcoming.count >= 40 { break }
         }
 
@@ -1065,8 +1074,8 @@ final class RouteGuideService: ObservableObject {
         let second = upcoming.dropFirst().first
         // 안내 문구·거리(10m 단위)·남은 거리(100m 단위)가 그대로면 다시 그리지 않는다.
         let key = [
-            next.map { "\($0.name)|\($0.guidance)|\($0.guideType.map(String.init) ?? "-")|\(Int($0.distanceM / 10))" } ?? "-",
-            second.map { "\($0.guidance)|\($0.guideType.map(String.init) ?? "-")|\(Int($0.distanceM / 10))" } ?? "-",
+            next.map { "\($0.name)|\($0.guidance)|\($0.guideType.map(String.init) ?? "-")|\($0.symbol ?? "-")|\(Int($0.distanceM / 10))" } ?? "-",
+            second.map { "\($0.guidance)|\($0.guideType.map(String.init) ?? "-")|\($0.symbol ?? "-")|\(Int($0.distanceM / 10))" } ?? "-",
             "\(Int(remaining / 100))",
             "\(upcoming.count)",
             "\(polyline.points.count)",
@@ -1098,7 +1107,9 @@ final class RouteGuideService: ObservableObject {
             upcomingSteps: upcoming,
             restAreas: detailOnly ? areas : Array(areas.prefix(30)),
             restInfoNote: restNote,
-            routePoints: polyline.points)
+            routePoints: polyline.points,
+            nextSymbol: next?.symbol,
+            secondSymbol: second?.symbol)
         // 카카오내비 SDK 경로 안내 중이면 TBT·남은 거리·도착 시간·주요 회전 목록을 SDK 값으로 덮어쓴다.
         // REST 길찾기는 휴게소·충전기와 안전운행 경로선(routePoints)을 채우는 용도로만 쓰고,
         // SDK 경로가 시작된 뒤에는 REST 재탐색 결과가 화면 안내를 덮지 못한다(0.7.117).
@@ -1171,6 +1182,7 @@ final class RouteGuideService: ObservableObject {
 
     /// 안내 목록에 올릴 만한 지점인지. 출발·도착과 '직진'뿐인 지점은 뺀다.
     private static func isMeaningful(_ step: RoutePlannedStep) -> Bool {
+        if let included = step.includeInTimeline { return included }
         let name = step.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let guidance = step.guidance.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty && guidance.isEmpty { return false }
