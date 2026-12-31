@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/4feef4cc43c49d8b60db083a0b4fbf1540a243d3/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/61a58209cbb896adce67514c1e4b917fb0140ddf/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/4feef4cc43c49d8b60db083a0b4fbf1540a243d3/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/61a58209cbb896adce67514c1e4b917fb0140ddf/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.38",
+          "date": "2026-12-31T21:46:50Z",
+          "size": 38524819,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 265 · 61a5820\n• 요금소 GPS 날짜 누락 처리 및 iOS 빌드 오류 수정 (0.8.38/265)\n• 저장 경로 표시 및 전기차 예상 통행료·요금소 안내 개선 (0.8.37/264)",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53042490797/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.36",
           "date": "2026-12-31T14:43:29Z",
