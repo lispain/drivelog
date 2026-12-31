@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8db657f3460c264df38bdda2c29e3be5546d2bdc/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/f268708e9464697583194745cc30c0ffc3e76053/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8db657f3460c264df38bdda2c29e3be5546d2bdc/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/f268708e9464697583194745cc30c0ffc3e76053/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.27",
+          "date": "2026-12-31T04:44:46Z",
+          "size": 38352144,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 254 · f268708\n• Assisted Driving badge steering icon with green border, green background tone when FSD engaged",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52902518841/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.26",
           "date": "2026-12-31T04:27:39Z",
