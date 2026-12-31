@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/f268708e9464697583194745cc30c0ffc3e76053/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/d2b505a3b82487a22d2a723d6d46b80e92875ff4/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/f268708e9464697583194745cc30c0ffc3e76053/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/d2b505a3b82487a22d2a723d6d46b80e92875ff4/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.28",
+          "date": "2026-12-31T05:01:29Z",
+          "size": 38352141,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 255 · d2b505a\n• 상세 변경사항이 등록되지 않았어요. 해당 빌드의 GitHub 커밋 이력을 참고해 주세요.",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52904555842/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.27",
           "date": "2026-12-31T04:44:46Z",
