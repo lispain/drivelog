@@ -3856,10 +3856,11 @@ enum KakaoRecommendedRoutePlanner {
         priority == "TIME" ? "TIME" : "RECOMMEND"
     }
 
-    /// 팝업 카드에 보여 줄 후보 이름.
+    /// 팝업 카드에 보여 줄 후보 이름. 네이버 RECOMMEND는 traoptimal(실시간 최적)이라
+    /// '추천 (큰길 우선)'이 아니라 '최적경로'로 표시한다(0.8.27). 카카오 표기는 유지.
     private static func candidateLabel(for priority: String) -> String {
         switch priority {
-        case "RECOMMEND": return "추천 (큰길 우선)"
+        case "RECOMMEND": return naverContext != nil ? "최적경로" : "추천 (큰길 우선)"
         case "TIME": return "최단 시간"
         case "FREE": return "무료 도로"
         default: return priority
@@ -3869,7 +3870,7 @@ enum KakaoRecommendedRoutePlanner {
     /// 동일 경로 안내 문구에 쓸 짧은 후보 이름.
     private static func noticeLabel(for priority: String) -> String {
         switch priority {
-        case "RECOMMEND": return "추천(큰길 우선)"
+        case "RECOMMEND": return naverContext != nil ? "최적경로" : "추천(큰길 우선)"
         case "TIME": return "최단 시간"
         case "FREE": return "무료 도로"
         default: return priority

@@ -462,7 +462,7 @@ final class AppModel: ObservableObject {
         let preferred = selected ?? routeEngine
         let naver = naverCredentials
         let keyAtStart = key
-        let priorityLabel = Self.finalETAPriorityLabel(priority)
+        let priorityLabel = Self.finalETAPriorityLabel(priority, provider: selected ?? preferred)
         finalETATask?.cancel()
         finalETATask = Task { [weak self] in
             let outcome = await KakaoRecommendedRoutePlanner.previewRoute(
@@ -1668,11 +1668,11 @@ final class AppModel: ObservableObject {
     }
 
     /// 최종 목적지 ETA 진단 로그에 표시할 경로 조건 이름(0.7.190).
-    private static func finalETAPriorityLabel(_ priority: String) -> String {
+    private static func finalETAPriorityLabel(_ priority: String, provider: RouteEngine) -> String {
         switch priority {
         case "TIME": return "최단 시간"
         case "FREE": return "무료 도로"
-        default: return "큰길 우선"
+        default: return provider == .naver ? "최적경로" : "큰길 우선"
         }
     }
 
