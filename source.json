@@ -14,7 +14,7 @@
           "date": "2026-12-31T07:50:39Z",
           "size": 38369209,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 261 · 8d7c64f\n• Improve serial BLE read pacing and bounded primary recovery (0.8.34/261)",
+          "localizedDescription": "테스트 · 빌드 261 · 8d7c64f\n• 주행 BLE 요청 간격 완화 및 빠른 재시도\n• 실제 응답 시간에 따른 타임아웃 자동 조절\n• 충전·위치 보조 조회 우선순위 조정, 정상 압축 유지\n• BLE 응답 시간/실패 진단 개선 (FSD 미확인 표시 유지)",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-52925351800/DriveLog-unsigned.ipa"
         },
         {
