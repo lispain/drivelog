@@ -527,6 +527,15 @@ struct DashboardView: View {
     var body: some View {
         ZStack {
             DriveTheme.background.ignoresSafeArea()
+            // FSD 인게이지 시 배경 초록 톤(0.8.28): 정적 그라데이션만, 애니메이션 없음.
+            if model.isAssistedDriving {
+                LinearGradient(colors: [DriveTheme.green.opacity(0.16),
+                                        DriveTheme.green.opacity(0.05),
+                                        Color.clear],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
             dashboardContent
         }
         .environment(\.colorScheme, .dark)

@@ -288,15 +288,22 @@ struct AssistedDrivingBadge: View {
     private var tint: Color { isUnknown ? DriveTheme.orange : DriveTheme.green }
 
     var body: some View {
-        Text(isUnknown ? "FSD 미확인" : "Assisted Driving")
-            .font(.system(size: 19 * CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale)), weight: .semibold))
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-            .padding(.horizontal, 8 * CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale)))
-            .padding(.vertical, 2 * CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale)))
-            .background(tint.opacity(0.12), in: Capsule())
-            .accessibilityLabel(isUnknown ? "FSD 현재 상태 미확인" : "Assisted Driving")
+        let clamped = CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale))
+        HStack(spacing: 5 * clamped) {
+            Image(systemName: "steeringwheel")
+                .font(.system(size: 17 * clamped, weight: .semibold))
+            Text(isUnknown ? "FSD 미확인" : "Assisted Driving")
+                .font(.system(size: 19 * clamped, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 10 * clamped)
+        .padding(.vertical, 4 * clamped)
+        .background(tint.opacity(0.12), in: Capsule())
+        .overlay(Capsule().stroke(tint.opacity(0.9), lineWidth: 1.5 * clamped))
+        .shadow(color: tint.opacity(0.55), radius: 6 * clamped)
+        .accessibilityLabel(isUnknown ? "FSD 현재 상태 미확인" : "Assisted Driving")
     }
 }
 
