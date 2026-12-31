@@ -193,6 +193,25 @@ enum RouteGeometrySupport {
         return matches(base, candidate) && matches(candidate, base)
     }
 
+    /// Stricter same-path comparison for toll quotes from different providers.
+    /// Nearest-distance shape alone can confuse reverse order and loops; compare
+    /// normalized progress and reject material length/endpoint differences.
+    static func orderedTollGeometryMatches(_ base: [Point], _ candidate: [Point]) -> Bool {
+        guard let a0 = base.first, let a1 = base.last,
+              let b0 = candidate.first, let b1 = candidate.last,
+              a1.alongM > a0.alongM, b1.alongM > b0.alongM else { return false }
+        let aLength = a1.alongM - a0.alongM, bLength = b1.alongM - b0.alongM
+        guard abs(aLength - bLength) <= max(75, min(180, aLength * 0.005)),
+              isFaithful(base, candidate) else { return false }
+        let step = max(40.0, aLength / 2000)
+        for p in sampled(base, step: step) {
+            let fraction = (p.alongM - a0.alongM) / aLength
+            guard let q = point(at: b0.alongM + fraction * bLength, in: candidate),
+                  let separation = distances(from: [p], to: [q]).first, separation <= 120 else { return false }
+        }
+        return true
+    }
+
     struct BranchCandidate {
         let alongM: Double
         let score: Double

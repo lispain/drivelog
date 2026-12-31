@@ -25,6 +25,15 @@ struct RouteGeometrySmoke {
         assert(RouteGeometrySupport.isFaithful(sparse, dense), "same geometry with different sampling")
         assert(RouteGeometrySupport.isFaithful(dense, sparse), "same geometry both directions")
 
+        assert(RouteGeometrySupport.orderedTollGeometryMatches(sparse, dense),
+               "same ordered route can reuse configured toll estimate")
+        let reversed = [point(1000, 0, 0), point(0, 0, 1000)]
+        assert(!RouteGeometrySupport.orderedTollGeometryMatches(sparse, reversed),
+               "reverse route must not inherit toll estimate")
+        let doubled = [point(0, 0, 0), point(1000, 0, 1000), point(0, 0, 2000), point(1000, 0, 3000)]
+        assert(!RouteGeometrySupport.orderedTollGeometryMatches(sparse, doubled),
+               "extra traversal on same line is not the selected toll route")
+
         let interpolated = RouteGeometrySupport.sampled(sparse, step: 60)
         assert(interpolated.first?.alongM == 0 && interpolated.last?.alongM == 1000, "sample endpoints")
         assert(interpolated.contains { $0.alongM == 480 }, "interpolate sparse route")

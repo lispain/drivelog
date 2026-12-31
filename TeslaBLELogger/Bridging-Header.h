@@ -90,3 +90,10 @@ static inline void KNSetGPSBackgroundUpdate(KNSDK *sdk, BOOL enabled) {
 }
 
 
+
+/// Read-only route query on a temporary KNTrip; never starts or replaces guidance.
+/// Use the SDK's declared Objective-C selector rather than relying on Swift naming.
+static inline void KNPreviewRoute(KNTrip * _Nonnull trip, SInt32 avoid,
+    void (^ _Nonnull completion)(KNError * _Nullable, NSArray<KNRoute *> * _Nullable)) {
+    [trip routeWithPriority:KNRoutePriority_Recommand avoidOptions:avoid completion:completion];
+}

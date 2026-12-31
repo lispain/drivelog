@@ -589,6 +589,15 @@ struct DashboardView: View {
         .onChange(of: routePanelExpanded) { _ in
             refreshFinalRouteDetail()
         }
+        .onChange(of: model.routeQueueVisible) { visible in
+            // A suspended stored queue must not leave its old shared guide or
+            // expanded overlay painted above an idle dashboard.
+            if !visible, latestDestination().map({ model.isRouteQueueRecordSuppressed(groupID: $0.groupId) })
+                ?? (model.hasRouteStops && !model.routeQueueVisible) {
+                routePanelExpanded = false
+                if routeGuide.guide != nil { routeGuide.clear() }
+            }
+        }
         .onChange(of: model.autoSwitchDetailPlan) { _ in
             // 자동 전환하면 남은 경유지로 즉시 다시 조회한다. 예전 경로는 표시하지 않는다.
             detailTimelineCache.key = ""
@@ -743,7 +752,7 @@ struct DashboardView: View {
                     // 없앤 상태줄 높이(24pt)만큼을 카드 아래에 그대로 비워 둔다(0.8.25).
                     // 간격 10 + 자리 24 + 간격 10 = 예전 10 + 상태줄 24 + 10 이라
                     // 속도계·배터리·구간 카드·차선/단속/Assisted Driving 배지의 화면 Y는 예전 그대로다.
-                    DashboardStatusLineSpacer()
+                    liveTollGateStrip
                     // 경로 상세는 아래 [속도계·배터리·하단 카드]를 밀어내지 않고
                     // 그 위로 겹쳐 펼친다. 아래 UI는 제자리에 고정된다.
                     ZStack(alignment: .top) {
@@ -757,7 +766,9 @@ struct DashboardView: View {
                             }
                             footer
                         }
-                        if routePanelExpanded {
+                        if routePanelExpanded,
+                           latestDestination().map({ !model.isRouteQueueRecordSuppressed(groupID: $0.groupId) })
+                                ?? !(model.hasRouteStops && !model.routeQueueVisible) {
                             if let plan = model.autoSwitchDetailPlan {
                                 // 현재 경유지 안내를 최종 경로 상세의 대체 값으로 쓰지 않는다.
                                 let guide = finalDetailGuide.detailPlanID == plan.id ? finalDetailGuide.guide : nil
@@ -798,6 +809,42 @@ struct DashboardView: View {
         }
     }
 
+    /// Passive tollgate hint in the existing 24pt space; does not shift the
+    /// speedometer, cover driving controls, or imply actual Hi-pass payment.
+    @ViewBuilder
+    private var liveTollGateStrip: some View {
+        if let gate = kakaoSafety.sdkGuide?.nextTollGate,
+           (!model.hasRouteStops || model.routeQueueVisible),
+           (model.isDrivingContinuity || model.lastSample.map { model.isBLESampleFresh && $0.gear.isDriving } == true),
+           (gate.isJustPassed || gate.distanceM <= 1_000) {
+            HStack(spacing: 6) {
+                Image(systemName: "creditcard")
+                    .foregroundStyle(DriveTheme.orange)
+                Text(gate.name.isEmpty ? "요금소" : gate.name)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(gate.isJustPassed ? "통과" : distanceText(max(0, gate.distanceM)))
+                    .foregroundStyle(DriveTheme.textSecondary)
+                Spacer(minLength: 4)
+                Text(gate.expectedWon.map { "예상 \($0.formatted(.number.locale(Locale(identifier: "ko_KR"))))원" } ?? "예상 요금 미확인")
+                    .foregroundStyle(DriveTheme.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(DriveTheme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: DashboardMetrics.statusLineHeight)
+            .frame(maxWidth: .infinity)
+            .background(DriveTheme.cardRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .combine)
+        } else {
+            DashboardStatusLineSpacer()
+        }
+    }
+
     // MARK: 상단 상태
 
     // 0.8.25: 맨 윗줄 상태줄과 기록 시작/중지 버튼은 화면에서 없앴다(기록 시작/중지는
@@ -807,42 +854,49 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var destinationCard: some View {
-        // 도착 래치·접힘 상태에서는 차가 옛 목적지를 다시 실어 와도 카드로 되살리지 않는다.
-        if let latest = latestDestination(),
-           guidanceArrivedGroupId == latest.groupId.uuidString
-            || guidanceHeldGroupId == latest.groupId.uuidString {
-            if model.lastSample == nil, routeGuide.guide == nil,
-               let plan = model.activeRoutePlanSummary {
-                // 0.7.182: 앱 재시작 직후·BLE 샘플 도착 전에는 저장된 경유 경로를 바로 보여 준다.
+        let latest = latestDestination()
+        let suppressedQueue = latest.map { model.isRouteQueueRecordSuppressed(groupID: $0.groupId) }
+            ?? (model.hasRouteStops && !model.routeQueueVisible)
+        let heldOrEnded = latest.map {
+            let group = $0.groupId.uuidString
+            return guidanceArrivedGroupId == group || guidanceHeldGroupId == group || guidanceEndedGroupId == group
+        } ?? false
+        // Never resurrect the same old queue from a reconnect snapshot or
+        // bypass the hold/arrival latch via the saved plan fallback.
+        if heldOrEnded {
+            if let plan = model.activeRoutePlanSummary {
+                // A newly requested queue can be live even before its first
+                // send record replaces an old group's latch. The model gates it
+                // against the queue's own group (held/arrived queues return nil).
                 activeRoutePlanCard(plan)
             } else {
                 emptyDestinationCard
             }
-        } else if let guide = routeGuide.guide,
-                  latestDestination().map({ guideMatchesLatest(guide, $0) }) ?? true {
+        } else if !suppressedQueue, let guide = routeGuide.guide,
+                  latest.map({ guideMatchesLatest(guide, $0) }) ?? true {
             guideDestinationCard(sdkAppliedGuide(guide))
-        } else if let sample = model.displaySample, let destination = sample.routeDestination {
-            // 차가 아직 옛 목적지(경유지 등)를 들고 있는데 앱 최신 전송이 다른 곳이면,
-            // 옛 목적지를 잠깐 다시 띄우지 않고 최신 전송 목적지를 보여 준다.
-            if let latest = latestDestination(),
+        } else if let sample = model.lastSample,
+                  (model.isBLESampleFresh && sample.driveStateFresh) ||
+                    (!suppressedQueue && model.isDrivingContinuity && (model.routeQueueVisible || sample.gear.isDriving)),
+                  let destination = sample.routeDestination,
+                  !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !suppressedQueue, let latest,
                !destinationMatches(car: destination, record: latest) {
                 routeDestinationCard(latest.placeName, sample: sample)
             } else {
-                // 안내를 접어 둔 상태(주차 5분·도착)여도 차가 아직 목적지를 들고 있으면 그 목적지를
-                // 카드로 보여 준다. 안내를 다시 켜는 것은 차가 달리기 시작할 때다.
+                // A fresh vehicle target may be unrelated to the old queue.
+                // Display what Tesla actually reports rather than its stale saved route.
                 routeDestinationCard(destination, sample: sample)
             }
-        } else if routeGuide.guide == nil, let plan = model.activeRoutePlanSummary {
-            // 0.7.182: 앱 재시작 직후·BLE 연결 대기 중(샘플 없음·차 목적지 없음)에도
-            // 저장된 경유 경로가 있으면 지금 정차지와 최종 목적지를 바로 보여 준다.
+        } else if let plan = model.activeRoutePlanSummary {
             activeRoutePlanCard(plan)
         } else {
             emptyDestinationCard
         }
     }
 
-    /// 저장된 경유 경로 요약 카드(0.7.182). 앱 재시작 직후·BLE 연결 대기 중에
-    /// 첫 BLE 샘플·경로 안내가 도착하기 전까지 상단 목적지 자리를 채운다.
+    /// Active queue placeholder while live guidance is being prepared. An
+    /// inactive persisted queue remains accessible in the destination tab only.
     private func activeRoutePlanCard(_ plan: AppModel.ActiveRoutePlanSummary) -> some View {
         HStack(alignment: .center, spacing: 12) {
             ZStack {
@@ -1990,6 +2044,8 @@ struct DashboardView: View {
         }
         if guidanceHeldGroupId == groupId { return }
         if gear?.isDriving == true { return }
+        if model.routeQueueVisible, model.isDrivingContinuity,
+           model.lastSample?.gear.isDriving == true || model.recentPhoneDrivingSpeedKmh != nil { return }
         // 카카오내비 SDK 경로 안내(KNTrip)가 살아 있으면 주행 중으로 보고
         // 목적지 안내를 오래된 것으로 접지 않는다(0.7.119).
         if KakaoSafetyService.shared.sdkGuide != nil { return }
@@ -2148,7 +2204,9 @@ struct DashboardView: View {
         guard let destination = latestDestination() else { return nil }
         // 도착 래치·접힌 그룹은 폰 GPS 콜백으로도 안내를 되살리지 않는다.
         guard guidanceArrivedGroupId != destination.groupId.uuidString,
-              guidanceHeldGroupId != destination.groupId.uuidString else { return nil }
+              guidanceHeldGroupId != destination.groupId.uuidString,
+              guidanceEndedGroupId != destination.groupId.uuidString,
+              !model.isRouteQueueRecordSuppressed(groupID: destination.groupId) else { return nil }
         // 차량 BLE 연결이 확인되지 않은 상태(앱 재실행 직후 lastSample == nil, 또는
         // 샘플이 신선하지 않고 주행 연속도 아닌 '연결 대기 중'). 이때는 이번 앱 실행에서
         // 사용자가 실제로 새로 보낸 목적지(sessionSentGroupIds)만 차량 연결 전에도 안내한다.

@@ -1,5 +1,12 @@
 # Drive Log acceptance criteria
 
+## Current task: 미연결 상태의 저장 경로 카드 보호 (2026-12-31 KST)
+- Base 4feef4c (0.8.36/263), target test 0.8.37/264. 이전에 저장한 자동 전환 경로는 실제 차량 안내/최근 주행 연속에 대한 증거가 없으면 대시보드와 최종 상세에서 숨김. 취소 없이 보존, 현재 앱에서 명시적으로 설정한 경로와 실제 주행 중 일시 BLE 공백 유지. 도착·종료·접힘 래치 우회 방지.
+- 주행 확인 전 저장 경로의 불필요 재탐색·자동 재전송/전환 방지; 일단 차량 목적지 일치 확인 시 정상 복귀. 차계부·휴게소 실제 정차·BLE 수집 및 main은 변경하지 않는다.
+- Synthetic policy gates, full CI, IPA and source validation; actual drive verification pending.
+- 추가 승인 (23:55 KST): 카카오 공식 SDK 전기차/하이패스 설정을 사용해 독립 경로 조회에서 선택 경로와 형상이 일치할 때만 예상 통행료 표시. 일반차/전기차 동일 경로 비교로 SDK 차이만 표현; 차이 없는 경우 할인 여부 미확인. 네이버 경로를 카카오 대체 경로로 바꾸지 않는다. 실제 주행에서는 현재 SDK 경로의 요금소별 위치·예상 요금만 수동 조작 없이 표시, 실제 결제금액 아님. 모호하거나 누락되면 미확인/숨김, 차량 안내 세션과 차계부 수정 금지.
+
+
 ## Current task: 경유지 최소화·휴게소 정규화 및 실제 방문 (2026-12-31 KST)
 - Base c40315f (0.8.35/262), test only. Target 0.8.36/263; Korean commit/release notes, no main/Waypoint, no work-logbook or BLE read changes.
 - Minimize generated pins using bounded provider revalidation; never delete manual/real stops, retain last verified route and explicit uncertainty. No Tesla exact-route guarantee.

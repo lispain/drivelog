@@ -104,6 +104,30 @@ enum RouteDetailSupport {
         return aligned
     }
 
+    struct QueueActivity: Equatable {
+        var showsRoute: Bool
+        var allowsAutomation: Bool
+    }
+
+    /// A saved queue is not evidence of a live journey. Its settings/history
+    /// remain available for manual cancellation while dashboard/automation wait.
+    static func queueActivity(held: Bool, arrived: Bool, ended: Bool, parkedLong: Bool,
+                              recentlyRequested: Bool, matchingVehicle: Bool, conflictingVehicle: Bool,
+                              confirmedContinuity: Bool, restoredTravelContinuity: Bool,
+                              confirmedArrivedRestStop: Bool = false) -> QueueActivity {
+        if ended || parkedLong { return QueueActivity(showsRoute: false, allowsAutomation: false) }
+        if held || arrived {
+            // Rest stop arrival is a real waypoint, not the journey's final
+            // destination. Keep the dashboard folded until its next send succeeds.
+            return QueueActivity(showsRoute: false,
+                allowsAutomation: arrived && confirmedArrivedRestStop && !conflictingVehicle)
+        }
+        if conflictingVehicle { return QueueActivity(showsRoute: false, allowsAutomation: false) }
+        let active = recentlyRequested || matchingVehicle || confirmedContinuity
+        return QueueActivity(showsRoute: active || restoredTravelContinuity,
+                             allowsAutomation: active)
+    }
+
     static func requestOptions(priority: String) -> (priority: String, avoid: String?) {
         switch priority {
         case "FREE": return ("RECOMMEND", "toll")
@@ -224,4 +248,123 @@ enum RestAreaSupport {
 
     static func knownConnectorType(_ type: Int) -> Bool { (1...10).contains(type) }
     static func mayRetry(attempts: Int, maximum: Int = 3) -> Bool { attempts < maximum }
+}
+
+
+/// Kakao SDK route estimate, not a payment record.
+struct RouteTollGate: Equatable, Identifiable {
+    let id: String
+    let name: String
+    /// Route distance remaining, or distance since the gate when isJustPassed is true.
+    let distanceM: Double
+    let expectedWon: Int?
+    let isJustPassed: Bool
+}
+
+/// Pure, route-relative selection. Uses the SDK's remaining distance from each gate,
+/// not a nearest-coordinate search that can pick a gate on another carriageway.
+struct LiveTollSupport {
+    struct Gate: Equatable {
+        let id: String
+        let name: String
+        let remainM: Double
+        let expectedWon: Int?
+    }
+
+    struct Snapshot: Equatable {
+        var upcoming: [RouteTollGate] = []
+        var nearest: RouteTollGate?
+    }
+
+    private var previousRemain: Double?
+    private var previousAt: Date?
+    private var passed: Set<String> = []
+    private var approached: Set<String> = []
+    private var lastPassed: (gate: Gate, at: Date)?
+
+    /// The SDK header does not distinguish an unpriced/ticket-entry zero from a
+    /// genuinely zero-price passage. Do not claim free passage on that basis.
+    static func expectedFare(_ value: Int) -> Int? { value > 0 ? value : nil }
+
+    static func isFresh(_ sourceAt: Date, now: Date) -> Bool {
+        let age = now.timeIntervalSince(sourceAt)
+        return age >= -2 && age <= 5
+    }
+
+    static func validRemaining(_ value: Double, total: Double) -> Bool {
+        value.isFinite && total.isFinite && total > 0 && value >= 0 && value <= total + 20
+    }
+
+    /// Duplicate SDK highway listings for the same nearby route node get one
+    /// record. Contradictory estimates are not added or silently overwritten.
+    static func deduplicated(_ input: [Gate]) -> [Gate] {
+        var result: [Gate] = []
+        for gate in input.sorted(by: { $0.remainM > $1.remainM }) {
+            if let matching = result.lastIndex(where: {
+                $0.name == gate.name && abs($0.remainM - gate.remainM) <= 20
+            }) {
+                let old = result[matching]
+                result[matching] = Gate(id: old.id, name: old.name, remainM: old.remainM,
+                    expectedWon: old.expectedWon == gate.expectedWon ? old.expectedWon : nil)
+            } else { result.append(gate) }
+        }
+        return result
+    }
+
+    mutating func update(gates: [Gate], hereRemainM: Double, totalM: Double,
+                         observedAt: Date, now: Date) -> Snapshot {
+        guard Self.validRemaining(hereRemainM, total: totalM), Self.isFresh(observedAt, now: now) else {
+            resetObservation()
+            return Snapshot()
+        }
+        // Crossing requires two consecutive recent projected positions around the
+        // same gate. Starting just beyond it, a large jump or a GPS gap is not a pass.
+        if let prior = previousRemain, let previousAt {
+            let dt = observedAt.timeIntervalSince(previousAt)
+            let advance = prior - hereRemainM
+            if dt > 0, dt <= 5, advance > 0, advance <= 250 {
+                for gate in gates where !passed.contains(gate.id) {
+                    let before = prior - gate.remainM
+                    let after = hereRemainM - gate.remainM
+                    if approached.contains(gate.id), before >= -8, before <= 125, after < -8, after >= -125 {
+                        passed.insert(gate.id)
+                        lastPassed = (gate, observedAt)
+                    }
+                }
+            }
+        }
+        if previousAt.map({ observedAt > $0 }) ?? true {
+            previousRemain = hereRemainM
+            previousAt = observedAt
+            for gate in gates where !passed.contains(gate.id) {
+                let distance = hereRemainM - gate.remainM
+                if distance >= 0, distance <= 125 { approached.insert(gate.id) }
+            }
+        }
+        var upcoming: [RouteTollGate] = []
+        for gate in gates where !passed.contains(gate.id) {
+            let distance = hereRemainM - gate.remainM
+            guard distance >= 0 else { continue }
+            upcoming.append(RouteTollGate(id: gate.id, name: gate.name, distanceM: distance,
+                expectedWon: gate.expectedWon, isJustPassed: false))
+        }
+        let recent = lastPassed.flatMap { item -> RouteTollGate? in
+            let distance = item.gate.remainM - hereRemainM
+            let elapsed = now.timeIntervalSince(item.at)
+            guard elapsed >= 0, elapsed <= 5, distance >= -8, distance <= 150 else { return nil }
+            return RouteTollGate(id: item.gate.id, name: item.gate.name, distanceM: max(0, distance),
+                expectedWon: item.gate.expectedWon, isJustPassed: true)
+        }
+        if recent == nil { lastPassed = nil }
+        return Snapshot(upcoming: upcoming, nearest: recent ?? upcoming.first)
+    }
+
+    mutating func resetObservation() {
+        previousRemain = nil
+        previousAt = nil
+        lastPassed = nil
+        approached = []
+        // Retain crossed IDs for this route so jitter/stale GPS cannot replay a gate.
+        // A new route receives a fresh LiveTollSupport instance.
+    }
 }

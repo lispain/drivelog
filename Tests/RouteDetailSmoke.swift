@@ -3,6 +3,7 @@ import Foundation
 @main
 struct RouteDetailSmoke {
     static func main() {
+        LiveTollSmoke.run()
         for count in 0...25 {
             let stops = Array(0..<count)
             let groups = RouteDetailSupport.chunks(stops)
@@ -100,6 +101,30 @@ struct RouteDetailSmoke {
         precondition(RouteDetailSupport.restVisitEvidence(distanceM: 40, accuracyM: 10,
             parked: true, speedKmh: 0, sampleAge: 1))
         RestAreaSmoke.run()
+        // Persistence alone, BLE reconnect, or unrelated GPS movement do not
+        // activate the route queue. Idle restored paths never auto-send.
+        func queue(_ held: Bool = false, _ arrived: Bool = false, _ ended: Bool = false,
+                   _ parkedLong: Bool = false, _ requested: Bool = false, _ matching: Bool = false,
+                   _ conflict: Bool = false, _ continuity: Bool = false,
+                   _ restoredTravel: Bool = false, _ arrivedRest: Bool = false) -> RouteDetailSupport.QueueActivity {
+            RouteDetailSupport.queueActivity(held: held, arrived: arrived, ended: ended,
+                parkedLong: parkedLong, recentlyRequested: requested, matchingVehicle: matching,
+                conflictingVehicle: conflict, confirmedContinuity: continuity,
+                restoredTravelContinuity: restoredTravel, confirmedArrivedRestStop: arrivedRest)
+        }
+        precondition(queue() == .init(showsRoute: false, allowsAutomation: false))
+        precondition(queue(false,false,false,false,true) == .init(showsRoute: true, allowsAutomation: true))
+        precondition(queue(false,false,false,false,false,true) == .init(showsRoute: true, allowsAutomation: true))
+        precondition(queue(false,false,false,false,false,false,false,true) == .init(showsRoute: true, allowsAutomation: true))
+        precondition(queue(false,false,false,false,false,false,false,false,true) == .init(showsRoute: true, allowsAutomation: false),
+            "Recent matching driving snapshot + travel can show but not re-send a restored queue")
+        precondition(queue(false,false,false,false,false,false,true,true) == .init(showsRoute: false, allowsAutomation: false))
+        precondition(queue(true,false,false,false,true,true,false,true) == .init(showsRoute: false, allowsAutomation: false))
+        precondition(queue(false,false,false,true,true,true) == .init(showsRoute: false, allowsAutomation: false))
+        precondition(queue(false,false,true,false,true,true) == .init(showsRoute: false, allowsAutomation: false))
+        precondition(queue(true,true,false,false,false,false,false,false,false,true) == .init(showsRoute: false, allowsAutomation: true),
+            "Confirmed real rest visit can hand off without resurrecting held dashboard")
+        precondition(queue(true,true,false,true,false,false,false,false,false,true) == .init(showsRoute: false, allowsAutomation: false))
         print("Route detail smoke tests passed")
     }
 }
@@ -144,5 +169,56 @@ struct RestAreaSmoke {
         precondition(RestAreaSupport.mayRetry(attempts: 2))
         precondition(!RestAreaSupport.mayRetry(attempts: 3))
         print("Rest-area identity, route suffix and charger status policy passed")
+    }
+}
+
+struct LiveTollSmoke {
+    static func run() {
+        typealias Gate = LiveTollSupport.Gate
+        let now = Date(timeIntervalSince1970: 100)
+        let a = Gate(id: "a", name: "합성 A", remainM: 500, expectedWon: 1200)
+        let b = Gate(id: "b", name: "합성 B", remainM: 100, expectedWon: nil)
+        let duplicate = Gate(id: "a2", name: a.name, remainM: 495, expectedWon: 1200)
+        let other = Gate(id: "c", name: a.name, remainM: 840, expectedWon: 100)
+        precondition(LiveTollSupport.deduplicated([a, b, duplicate, other]).count == 3)
+        let conflict = Gate(id: "a3", name: a.name, remainM: 495, expectedWon: 1800)
+        precondition(LiveTollSupport.deduplicated([a, conflict]).first?.expectedWon == nil)
+        precondition(LiveTollSupport.expectedFare(0) == nil && LiveTollSupport.expectedFare(-1) == nil)
+        var tracker = LiveTollSupport()
+        let first = tracker.update(gates: [a,b], hereRemainM: 540, totalM: 1000,
+                                   observedAt: now, now: now)
+        precondition(first.nearest?.id == "a" && first.nearest?.distanceM == 40 && first.nearest?.expectedWon == 1200)
+        let later = now.addingTimeInterval(1)
+        let passed = tracker.update(gates: [a,b], hereRemainM: 480, totalM: 1000,
+                                    observedAt: later, now: later)
+        precondition(passed.nearest?.id == "a" && passed.nearest?.isJustPassed == true)
+        precondition(passed.upcoming.first?.id == "b")
+        let jitterTime = now.addingTimeInterval(2)
+        let jitter = tracker.update(gates: [a,b], hereRemainM: 510, totalM: 1000,
+                                    observedAt: jitterTime, now: jitterTime)
+        precondition(!jitter.upcoming.contains { $0.id == "a" })
+        let expired = now.addingTimeInterval(7)
+        let next = tracker.update(gates: [a,b], hereRemainM: 420, totalM: 1000,
+                                  observedAt: expired, now: expired)
+        precondition(next.nearest?.id == "b" && next.nearest?.expectedWon == nil)
+        precondition(tracker.update(gates: [a,b], hereRemainM: 400, totalM: 1000,
+                                    observedAt: now, now: expired).nearest == nil)
+        var slow = LiveTollSupport()
+        _ = slow.update(gates: [a], hereRemainM: 503, totalM: 1000, observedAt: now, now: now)
+        _ = slow.update(gates: [a], hereRemainM: 496, totalM: 1000, observedAt: later, now: later)
+        let gradual = slow.update(gates: [a], hereRemainM: 490, totalM: 1000,
+                                  observedAt: jitterTime, now: jitterTime)
+        precondition(gradual.nearest?.isJustPassed == true)
+        var jump = LiveTollSupport()
+        _ = jump.update(gates: [a], hereRemainM: 540, totalM: 1000, observedAt: now, now: now)
+        precondition(jump.update(gates: [a], hereRemainM: 470, totalM: 1000,
+                                 observedAt: expired, now: expired).nearest == nil)
+        var newRoute = LiveTollSupport()
+        let startedBeyond = newRoute.update(gates: [a,b], hereRemainM: 470, totalM: 1000,
+                                             observedAt: now, now: now)
+        precondition(startedBeyond.nearest?.id == "b" && startedBeyond.nearest?.isJustPassed == false)
+        precondition(newRoute.update(gates: [a,b], hereRemainM: -1, totalM: 1000,
+                                     observedAt: now, now: now).nearest == nil)
+        print("SDK toll gates direction, dedup, passage, unknown-fare and stale policies passed")
     }
 }

@@ -218,6 +218,20 @@ final class AppModel: ObservableObject {
     /// 현재 정차지 전송이 성공했는지. 실패하면 자동 재시도하고,
     /// 성공 전에는 다음 목적지로 넘어가지 않는다.
     private var routeCurrentSent = false
+    /// Persisted data is a queue, not live guidance. Runtime evidence controls UI,
+    /// prefetch and automatic progression without deleting the recoverable queue.
+    @Published private(set) var routeQueueVisible = false
+    private var routeQueueAutomationAllowed = false
+    private var routeUserRequestedAt: Date?
+    private var routeLastMatchingVehicleAt: Date?
+    private var routeLastMatchingWasDriving = false
+    /// Current-run acknowledged route travel, independent of Tesla's display name.
+    private var routeAcknowledgedTravelAt: Date?
+    private var routeWasRestored = false
+    private var routeParkedSince: Date?
+    private var restoredDrivingSnapshotAt: Date?
+    /// Never re-send a restored unacknowledged stop on reconnect alone.
+    private var restoredPendingUnsent = false
     /// 전송 세대. 새 경로를 보내거나 취소하면 올라가서, 늦게 끝난 옛 전송
     /// (경유지 재시도 등)이 새 목적지 기록·상태를 덮지 못하게 한다.
     private var routeGeneration = 0
@@ -240,6 +254,116 @@ final class AppModel: ObservableObject {
     /// 진행 중인 경유 경로(정차지 목록)가 남아 있는지(0.8.9 — 차 목적지 자동 수신 때 정리 판단).
     var hasRouteStops: Bool { !routeStops.isEmpty }
 
+    /// Used by Dashboard to prevent the generic old SendRecord/guide fallback
+    /// from bypassing the active queue's suspension.
+    func isRouteQueueRecordSuppressed(groupID: UUID) -> Bool {
+        !routeStops.isEmpty && groupID == routeGroupId && !routeQueueVisible
+    }
+
+    private func routeTargetMatches(_ raw: String?, stop: StopDraft) -> Bool {
+        let car = PlaceNameNormalizer.normalized(raw ?? "")
+        guard !car.isEmpty else { return false }
+        let names = [stop.place.name, stop.place.roadAddress, stop.place.lotAddress, stop.clientName]
+            .map { PlaceNameNormalizer.normalized($0) }.filter { !$0.isEmpty }
+        // Use a narrower evidence threshold than UI display matching. Generic
+        // district words alone are insufficient to resume an old automatic queue.
+        return names.contains(where: { text in
+            text == car || (min(text.count, car.count) >= 3 && (text.contains(car) || car.contains(text)))
+        })
+    }
+
+    private func routeVehicleMatches(_ raw: String?) -> Bool {
+        guard routeStops.indices.contains(routeIndex) else { return false }
+        if routeTargetMatches(raw, stop: routeStops[routeIndex]) { return true }
+        // Batch sends already include the final destination in the vehicle route.
+        return isBatchRoute && routeStops.last.map { routeTargetMatches(raw, stop: $0) } == true
+    }
+
+    private func refreshRouteActivity(now: Date = Date()) {
+        guard routeStops.indices.contains(routeIndex) else {
+            routeQueueAutomationAllowed = false
+            if routeQueueVisible { routeQueueVisible = false }
+            return
+        }
+        func recent(_ date: Date?, seconds: TimeInterval) -> Bool {
+            guard let date else { return false }
+            let age = now.timeIntervalSince(date)
+            return age >= 0 && age <= seconds
+        }
+        let defaults = UserDefaults.standard
+        let group = routeGroupId.uuidString
+        let held = defaults.string(forKey: "guidanceHeldGroupId") == group
+        let arrived = defaults.string(forKey: "guidanceArrivedGroupId") == group
+        let ended = defaults.string(forKey: "guidanceEndedGroupId") == group
+        let sample = lastSample
+        let known = sample.map { $0.driveStateFresh && recent($0.date, seconds: Self.sampleFreshSeconds) } ?? false
+        let moving = known && sample.map { $0.gearFresh && $0.gear.isDriving } == true
+        let parked = known && sample.map { $0.gearFresh && $0.gear == .park } == true
+        let matching = known && routeVehicleMatches(sample?.routeDestination)
+        if parked, routeParkedSince == nil { routeParkedSince = sample?.date }
+        if moving { routeParkedSince = nil; restoredDrivingSnapshotAt = nil }
+        if matching, let sample {
+            routeLastMatchingVehicleAt = sample.date
+            if moving || parked { routeLastMatchingWasDriving = moving }
+        } else if parked {
+            // A real Park sample breaks the earlier driving continuity.
+            routeLastMatchingWasDriving = false
+        }
+        let parkedLong = routeParkedSince.map { now.timeIntervalSince($0) >= 300 } ?? false
+        let requested = recent(routeUserRequestedAt, seconds: 300)
+        let matchedRecently = recent(routeLastMatchingVehicleAt, seconds: 300)
+        // Tesla may label a generated pin with an unexpected nearby address.
+        // Preserve an acknowledged current-run active journey while actually
+        // driving; UI's existing mismatch/adoption logic can settle its name.
+        // A previously hidden/stale queue cannot earn this trust from motion alone.
+        if moving, sessionSentGroupIds.contains(routeGroupId),
+           (requested || routeQueueVisible || recent(routeAcknowledgedTravelAt, seconds: 300)),
+           routeCurrentSent || recent(routeAcknowledgedTravelAt, seconds: 300) {
+            routeAcknowledgedTravelAt = sample?.date
+        }
+        let acknowledgedContinuity = recent(routeAcknowledgedTravelAt, seconds: 300)
+            && (moving || (!known && routeParkedSince == nil) || parked)
+        let sendGrace = (requested || matchedRecently)
+            && (recent(lastRouteSendAttemptAt, seconds: 30) || recent(routeUserRequestedAt, seconds: 30))
+        let realRest = routeRestFacilities[routeStops[routeIndex].id] != nil
+        let missingVehicleTarget = (sample?.routeDestination ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let restArrival = arrived && realRest && routeCurrentSent && parked
+            && (missingVehicleTarget || matching) && recent(routeLastMatchingVehicleAt, seconds: 60)
+        // Empty fresh route data after a brief grace is not a continuing journey.
+        // Allow a real rest visit to finish after Tesla clears the reached target.
+        let conflict = known && !matching && !sendGrace && !restArrival && !acknowledgedContinuity
+            && (!missingVehicleTarget || (!requested && !recent(routeLastMatchingVehicleAt, seconds: 10)))
+        let continuity = acknowledgedContinuity ||
+            (matchedRecently && routeLastMatchingWasDriving && !parked && !conflict)
+        let restoredTravel = !known && recent(restoredDrivingSnapshotAt, seconds: Self.drivingGapMaxSeconds)
+            && recentPhoneDrivingSpeedKmh != nil
+        let activity = RouteDetailSupport.queueActivity(held: held, arrived: arrived, ended: ended,
+            parkedLong: parkedLong, recentlyRequested: requested, matchingVehicle: matching,
+            conflictingVehicle: conflict, confirmedContinuity: continuity,
+            restoredTravelContinuity: restoredTravel, confirmedArrivedRestStop: restArrival)
+        // A restored parked queue can show a confirmed live target, but ordinary
+        // early-radius handoff must wait for actual driving/current-run intent.
+        routeQueueAutomationAllowed = activity.allowsAutomation &&
+            (!routeWasRestored || requested || continuity || moving || restArrival || (realRest && matching && parked))
+        if routeQueueVisible != activity.showsRoute {
+            routeQueueVisible = activity.showsRoute
+            if !routeQueueVisible { clearFinalDestinationETA() }
+        }
+    }
+
+    private func resetRouteRuntimeEvidence() {
+        routeUserRequestedAt = nil
+        routeLastMatchingVehicleAt = nil
+        routeLastMatchingWasDriving = false
+        routeAcknowledgedTravelAt = nil
+        routeWasRestored = false
+        routeParkedSince = nil
+        restoredDrivingSnapshotAt = nil
+        restoredPendingUnsent = false
+        routeQueueAutomationAllowed = false
+        if routeQueueVisible { routeQueueVisible = false }
+    }
+
     // MARK: 최종 목적지 ETA · 저장 경로 요약 · 폰 GPS fallback (0.7.182)
 
     /// 진행 중인 경유 경로 요약(앱 재시작 직후·BLE 샘플 도착 전 빈 화면 방지).
@@ -255,7 +379,7 @@ final class AppModel: ObservableObject {
 
     /// 진행 중인 경유 경로가 있으면 지금 정차지·최종 목적지 요약을 돌려준다.
     var activeRoutePlanSummary: ActiveRoutePlanSummary? {
-        guard hasActiveRoute, routeIndex < routeStops.count - 1 else { return nil }
+        guard routeQueueVisible, hasActiveRoute, routeIndex < routeStops.count - 1 else { return nil }
         return ActiveRoutePlanSummary(
             currentName: routeStops[routeIndex].place.name,
             finalName: routeStops.last?.place.name ?? "",
@@ -278,7 +402,7 @@ final class AppModel: ObservableObject {
     /// 자동 전환 경로에서 최종 목적지가 아직 남아 있을 때의 하단 바 요약(0.8.5).
     /// 하단 바에는 최종 목적지 이름·단계 배지(`2/3`)를, 펼친 상세 패널에는 지금 향하는 정차지 이름을 보여 준다.
     var activeRouteBarInfo: ActiveRouteBarInfo? {
-        guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count,
+        guard routeQueueVisible, hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count,
               let final = routeStops.last else { return nil }
         let current = routeStops[routeIndex].place
         return ActiveRouteBarInfo(finalName: final.place.name,
@@ -323,7 +447,7 @@ final class AppModel: ObservableObject {
     /// 자동 전환 경로의 출발 이후 경과 시간(초).
     /// 정차지 자동 전환·재전송으로 끊기지 않고 경로 시작부터 이어진다. 자동 전환이 꺼졌거나 경로가 없으면 nil.
     var autoSwitchRouteElapsedSeconds: Double? {
-        guard routeAutoSwitch, !routeStops.isEmpty, let start = routeStartedAt else { return nil }
+        guard routeQueueVisible, routeAutoSwitch, !routeStops.isEmpty, let start = routeStartedAt else { return nil }
         return max(0, Date().timeIntervalSince(start))
     }
 
@@ -331,7 +455,7 @@ final class AppModel: ObservableObject {
     /// 차량 누적거리(odometer) 차이를 우선 쓰고, 없으면 위치 이동 합을 쓴다.
     /// 자동 전환이 꺼졌거나 경로가 없으면 nil.
     var autoSwitchRouteDrivenKm: Double? {
-        guard routeAutoSwitch, !routeStops.isEmpty, routeStartedAt != nil else { return nil }
+        guard routeQueueVisible, routeAutoSwitch, !routeStops.isEmpty, routeStartedAt != nil else { return nil }
         if let startOdo = routeStartOdometerKm,
            let currentOdo = displaySample?.odometerKm, currentOdo >= startOdo {
             return max(0, currentOdo - startOdo, routeTrackedKm)
@@ -341,7 +465,7 @@ final class AppModel: ObservableObject {
 
     /// 자동 전환 경로 중 위치 이동을 누적한다(누적거리를 못 받을 때 fallback).
     private func accumulateRouteTrackedDistance(lat: Double, lon: Double) {
-        guard routeAutoSwitch, !routeStops.isEmpty else {
+        guard routeQueueVisible, routeAutoSwitch, !routeStops.isEmpty else {
             routeLastPosition = nil
             return
         }
@@ -358,7 +482,7 @@ final class AppModel: ObservableObject {
     /// 지금 정차지→다음→…→최종 목적지 직선거리 합에 도로 보정 1.25배를 곱한다.
     /// 자동 전환이 꺼져 있거나 이미 최종 목적지(또는 경로 없음)면 nil.
     var autoSwitchAfterCurrentDistanceM: Double? {
-        guard hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count - 1 else { return nil }
+        guard routeQueueVisible, hasActiveRoute, routeAutoSwitch, routeIndex < routeStops.count - 1 else { return nil }
         var total = 0.0
         for index in routeIndex..<(routeStops.count - 1) {
             let a = routeStops[index].place
@@ -376,7 +500,7 @@ final class AppModel: ObservableObject {
     ///   남은 구간 직선거리×1.25 추정치를 더해 fallback한다.
     /// 자동 전환이 아니거나 최종 목적지면 nil.
     func autoSwitchFinalRemaining(guideDurationSec: Double, guideRemainingM: Double) -> (seconds: Double, meters: Double)? {
-        guard hasActiveRoute, routeAutoSwitch else { return nil }
+        guard routeQueueVisible, hasActiveRoute, routeAutoSwitch else { return nil }
         if let eta = currentFinalDestinationETA() {
             let remaining = max(0, eta.etaDate.timeIntervalSinceNow)
             let ratio = eta.durationSeconds > 0 ? min(1.0, remaining / eta.durationSeconds) : 0
@@ -421,7 +545,7 @@ final class AppModel: ObservableObject {
     /// Correlate a response to the exact selected route, remaining stop
     /// index, priority, and provider policy (selected vs legacy/manual).
     private var currentFinalETARequestKey: String? {
-        guard hasActiveRoute, routeAutoSwitch else { return nil }
+        guard routeQueueVisible, hasActiveRoute, routeAutoSwitch else { return nil }
         let preferred = routeProvider ?? routeEngine
         let selection = routeProvider == nil ? "legacy" : "selected"
         return "\(routeGroupId.uuidString)#\(routePlanRevision)#\(routeIndex)#\(routeStops.count)#\(routePriority)#\(preferred.rawValue)#\(selection)"
@@ -515,7 +639,7 @@ final class AppModel: ObservableObject {
     /// 걷기·정차 속도(<8km/h)는 기존처럼 제외해 0.7.120 보호 규칙을 지킨다.
     var hasPhoneDrivingFallback: Bool {
         guard recentPhoneDrivingSpeedKmh != nil else { return false }
-        return isLogging || isRecordingTrip || hasActiveRoute || !routeStops.isEmpty
+        return isLogging || isRecordingTrip || routeQueueVisible
     }
 
     // MARK: 마지막 정상 주행 표시 상태 복원 (0.7.182)
@@ -565,7 +689,7 @@ final class AppModel: ObservableObject {
     var isShowingStaleDisplay: Bool {
         if isDrivingContinuity { return false }
         if lastSample != nil { return isLogging || isRecordingTrip || hasActivePiPRoute }
-        return restoredDisplaySnapshot != nil || !routeStops.isEmpty
+        return restoredDisplaySnapshot != nil || routeQueueVisible
     }
 
     private func loadDisplaySnapshot() {
@@ -614,7 +738,7 @@ final class AppModel: ObservableObject {
     ///   주행가능 거리에서 역산한다. 구간 거리는 직선거리 × 1.25(도로 보정) 추정이다.
     /// 경로가 없으면 빈 배열(호출 쪽이 차량 값 하나로 최종 목적지만 표시).
     func arrivalBatteryStops(sample: VehicleSample) -> [(label: String, percent: Int, isEstimate: Bool)] {
-        guard routeIndex < routeStops.count,
+        guard routeQueueVisible, routeIndex < routeStops.count,
               let current = sample.batteryPercent else { return [] }
         let remaining = Array(routeStops[routeIndex...])
         guard remaining.count > 1 else { return [] }
@@ -676,11 +800,11 @@ final class AppModel: ObservableObject {
     /// 앱 길안내(경로)가 살아 있음, 또는 목적지 전송 직후 길찾기 준비 중이면 true.
     /// 경로가 없으면 주행 중이어도 PiP를 띄우지 않는다.
     var hasActivePiPRoute: Bool {
-        if hasActiveRoute || isSendingDestination { return true }
-        if !routeStops.isEmpty && !routeCurrentSent { return true }
-        if RouteGuideService.shared.guide != nil { return true }
+        if routeQueueVisible && (hasActiveRoute || isSendingDestination || !routeCurrentSent) { return true }
+        if routeStops.isEmpty, isSendingDestination { return true }
+        if RouteGuideService.shared.guide != nil && (routeStops.isEmpty || routeQueueVisible) { return true }
         // 샘플마다 전체 전송 기록을 훑지 않고 캐시된 최신 전송 기록을 본다(0.8.8).
-        if let latest = latestSendRecord,
+        if let latest = latestSendRecord, !isRouteQueueRecordSuppressed(groupID: latest.groupId),
            Date().timeIntervalSince(latest.sentAt) < 60 { return true }
         return false
     }
@@ -804,6 +928,7 @@ final class AppModel: ObservableObject {
             routePlanRevision = 0
             routeRestFacilities = [:]
             restParkingCandidate = nil
+            resetRouteRuntimeEvidence()
         }
         // Includes cancellation, replacement, final stop, and every index advance.
         if finalETAKey != currentFinalETARequestKey { clearFinalDestinationETA() }
@@ -863,6 +988,23 @@ final class AppModel: ObservableObject {
         routeRestFacilities = (state.restFacilities ?? [:]).filter { savedStopIDs.contains($0.key) }
         restParkingCandidate = nil
         routeCurrentSent = state.currentSent
+        resetRouteRuntimeEvidence()
+        routeWasRestored = true
+        restoredPendingUnsent = !state.currentSent
+        // Only a recently saved, matching *driving* vehicle sample paired with
+        // recent real travel can support temporary display before BLE confirmation.
+        if let snapshot = restoredDisplaySnapshot,
+           snapshot.gear.isDriving,
+           routeVehicleMatches(snapshot.routeDestination),
+           Date().timeIntervalSince(snapshot.savedAt) >= 0,
+           Date().timeIntervalSince(snapshot.savedAt) <= Self.drivingGapMaxSeconds {
+            restoredDrivingSnapshotAt = snapshot.savedAt
+        }
+        if defaults.string(forKey: "guidanceGroupId") == state.groupId.uuidString {
+            let parked = defaults.double(forKey: "guidanceParkedAt")
+            if parked > 0 { routeParkedSince = Date(timeIntervalSince1970: parked) }
+        }
+        refreshRouteActivity()
         // 0.7.182: 경로 시작 시각·시작 누적거리도 복원해 재시작 후에도 이번 구간·주행 시간이 이어진다.
         routeStartedAt = state.startedAt ?? state.savedAt
         routeStartOdometerKm = state.startOdometerKm
@@ -881,9 +1023,7 @@ final class AppModel: ObservableObject {
         startLiveTicker()
         syncPiPRouteActive()
         appendLog("진단: 저장된 경유 경로 복원 · \(routeIndex + 1)/\(routeStops.count) · 자동전환=\(routeAutoSwitch) · 경로조건=\(routePriority) · 현재전송됨=\(routeCurrentSent)")
-        if let location = locationManager.lastLocation {
-            checkAutoSwitch(location: location, source: "복원")
-        }
+        // Do not run auto-switch from a cached location during restoration.
     }
 
     /// 이름·주소가 모두 비었거나 좌표가 0,0인 목적지는 보내지 않는다.
@@ -1047,6 +1187,7 @@ final class AppModel: ObservableObject {
             }
             let wasDrivingGear = self.lastSample?.gear.isDriving ?? false
             self.lastSample = sample
+            self.refreshRouteActivity(now: Date())
             // 새 BLE 샘플이 왔으니 복원 상태는 비우고 마지막 정상 상태를 갱신한다(0.7.182).
             if self.restoredDisplaySnapshot != nil { self.restoredDisplaySnapshot = nil }
             self.saveDisplaySnapshot(from: sample)
@@ -1176,6 +1317,7 @@ final class AppModel: ObservableObject {
                         self.updateOverSpeedWarning()
                     }
                 }
+                self.refreshRouteActivity()
                 self.checkAutoSwitch(location: location, source: "폰GPS")
             }
         }
@@ -1329,6 +1471,7 @@ final class AppModel: ObservableObject {
                     if !Task.isCancelled { self?.liveTickerTask = nil }
                     return
                 }
+                self.refreshRouteActivity()
                 // 위치 콜백이 끊겨도 1초마다 마지막 폰 위치로 자동 전환을 다시 판정한다.
                 if let location = self.lastPhoneLocation,
                    Date().timeIntervalSince(location.timestamp) < 30 {
@@ -1588,7 +1731,7 @@ final class AppModel: ObservableObject {
         let parkedSample = lastSample?.gear == .park
         let naviForeground = appInForeground && selectedTab == 2
         // 활성 경로 안내: 경유 경로 진행·전송 재시도·앱 길안내(REST/SDK) 살아 있음·카카오 목적지 안내 중.
-        let routeGuidance = hasActivePiPRoute || hasActiveRoute || !routeStops.isEmpty
+        let routeGuidance = hasActivePiPRoute || routeQueueVisible
             || KakaoSafetyService.shared.hasActiveTripDestination
         // 앱이 백그라운드로 내려가도 위치 업데이트를 유지해야 하는 상태.
         let keepInBackground = isLogging || isRecordingTrip || gearDriving || routeGuidance
@@ -1640,6 +1783,8 @@ final class AppModel: ObservableObject {
             routeAutoSwitchMetersPerStop = nil
         }
         routeGroupId = UUID()
+        resetRouteRuntimeEvidence()
+        routeUserRequestedAt = Date()
         routePlanRevision = 0
         routeRestFacilities = [:]
         restParkingCandidate = nil
@@ -1647,6 +1792,7 @@ final class AppModel: ObservableObject {
         routeCurrentSent = false
         // 자동 전환 경로의 주행 거리·시간은 정차지 전환과 무관하게 경로 시작부터 이어진다(0.7.182).
         routeStartedAt = Date()
+        refreshRouteActivity()
         routeStartOdometerKm = displaySample?.odometerKm
         routeTrackedKm = 0
         routeLastPosition = nil
@@ -1787,13 +1933,20 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    func sendNextStop() {
+    func sendNextStop(manual: Bool = true) {
         // 전송 중에 자동 전환과 버튼이 겹쳐 두 번 보내면 routeIndex가 건너뛰어
         // 엉뚱한 목적지가 나가므로, 보내는 중이면 무시한다.
         guard hasActiveRoute, !isSendingDestination else { return }
+        if manual {
+            routeUserRequestedAt = Date()
+            routeWasRestored = false
+            restoredPendingUnsent = false
+        } else if !routeQueueAutomationAllowed { return }
         routeIndex += 1
         restParkingCandidate = nil
+        restoredPendingUnsent = false
         resetRouteRetryState()
+        refreshRouteActivity()
         if isBatchRoute {
             // 일괄 전송 모드: 차에는 이미 경유지+최종 목적지가 모두 들어가 있다.
             // BLE 재전송 없이 앱 안내와 상태만 다음 정차지로 바로 넘긴다.
@@ -2042,7 +2195,7 @@ final class AppModel: ObservableObject {
     /// 어느 한쪽이 멈춰도(BLE 공백, 백그라운드 위치 정지) 판정이 이어진다.
     /// 일괄 전송 모드(자동 전환 꺼짐)에서는 BLE 재전송 없이 앱 안내만 다음 정차지로 넘긴다.
     private func checkAutoSwitch(location: CLLocation, source: String) {
-        guard hasActiveRoute else { return }
+        guard hasActiveRoute, routeQueueAutomationAllowed else { return }
         let current = routeStops[routeIndex]
         let meters = location.distance(from: CLLocation(
             latitude: current.place.latitude, longitude: current.place.longitude))
@@ -2072,7 +2225,7 @@ final class AppModel: ObservableObject {
             }
             guard let candidate = restParkingCandidate, now.timeIntervalSince(candidate.since) >= 5 else { return }
             service.onLog?("휴게소 정차 확인 · 다음 목적지 자동 전송")
-            sendNextStop()
+            sendNextStop(manual: false)
             return
         }
         // 정확도가 너무 낮으면 엉뚱한 위치로 조기 전환할 수 있어 건너뛴다.
@@ -2093,12 +2246,12 @@ final class AppModel: ObservableObject {
                                                             accuracyM: location.horizontalAccuracy,
                                                             radiusM: radius) else { return }
             service.onLog?("분기 경유지 근접 확인 (\(Int(meters))m · \(source)), 다음 목적지 자동 전송")
-            sendNextStop()
+            sendNextStop(manual: false)
             return
         }
         if meters <= threshold {
             service.onLog?("경유지 \(Self.kmText(threshold)) 이내 (\(Int(meters))m · \(source)), 다음 목적지 자동 전송")
-            sendNextStop()
+            sendNextStop(manual: false)
         }
     }
 
@@ -2184,7 +2337,8 @@ final class AppModel: ObservableObject {
     ///   25초 타임아웃을 반복하지 않고 연결이 돌아올 때까지 보류한다.
     /// - 같은 정차지는 최대 2회까지만 자동 재시도하고, 실패 후에는 20초 이상 기다린다.
     private func retryUnsentRouteStopIfNeeded() {
-        guard !routeStops.isEmpty, routeIndex < routeStops.count,
+        guard routeQueueAutomationAllowed, !restoredPendingUnsent,
+              !routeStops.isEmpty, routeIndex < routeStops.count,
               !routeCurrentSent, !isSendingDestination else { return }
         let key = currentRouteRetryKey
         if routeRetryKey != key {

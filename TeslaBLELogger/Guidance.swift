@@ -216,6 +216,10 @@ struct RouteGuide {
     /// nil이면 nextGuideType·문구로 고른다.
     var nextSymbol: String? = nil
     var secondSymbol: String? = nil
+    /// 현재 SDK 주경로에 한정된 예상 통행료(REST 상세 경로에 합성하지 않는다).
+    var tollGates: [RouteTollGate] = []
+    var nextTollGate: RouteTollGate? = nil
+    var expectedTollWon: Int? = nil
 
     /// 파란 박스를 펼쳤을 때 보여 줄 분기점 + 휴게소 통합 목록 (가까운 순).
     var timeline: [RouteTimelineItem] {
@@ -452,6 +456,9 @@ extension RouteGuide {
         merged.secondDistanceM = sdk.secondDistanceM
         merged.remainingM = sdk.remainingM
         merged.durationSec = sdk.remainingSec
+        merged.tollGates = sdk.tollGates
+        merged.nextTollGate = sdk.nextTollGate
+        merged.expectedTollWon = sdk.expectedTollWon
         if !sdk.upcomingSteps.isEmpty { merged.upcomingSteps = sdk.upcomingSteps }
         return merged
     }
@@ -608,6 +615,12 @@ final class RouteGuideService: ObservableObject {
         guard let sdk else {
             guard sdkActive else { return }
             sdkActive = false
+            if var current = guide {
+                current.tollGates = []
+                current.nextTollGate = nil
+                current.expectedTollWon = nil
+                guide = current
+            }
             // SDK 경로 안내가 끝났다(안전운행 복귀·도착·여정 생성 실패). REST 폴백 값이 있으면 다시 보여 준다.
             if let position = lastPosition, !polyline.isEmpty {
                 publish(lat: position.lat, lon: position.lon)
@@ -633,7 +646,9 @@ final class RouteGuideService: ObservableObject {
                 secondDistanceM: sdk.secondDistanceM,
                 upcomingSteps: sdk.upcomingSteps,
                 nextSymbol: sdk.nextSymbol,
-                secondSymbol: sdk.secondSymbol)
+                secondSymbol: sdk.secondSymbol,
+                tollGates: sdk.tollGates, nextTollGate: sdk.nextTollGate,
+                expectedTollWon: sdk.expectedTollWon)
         }
     }
 

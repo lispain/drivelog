@@ -1617,7 +1617,8 @@ struct DestinationView: View {
                                                     defaultOptionID: plan.defaultOptionID,
                                                     manualWaypoints: manualWaypoints,
                                                     finalStop: finalStop, purpose: routePurpose,
-                                                    identicalNotice: plan.identicalNotice)
+                                                    identicalNotice: plan.identicalNotice,
+                                                    origin: origin.coordinate)
             }
         }
     }
@@ -4024,6 +4025,8 @@ struct PendingRoutePlan: Identifiable {
     var purpose: TripPurpose
     /// 동일한 경로라 합쳐진 후보가 있을 때의 안내 문구(0.7.183).
     var identicalNotice: String? = nil
+    /// Exact original origin used when planning the selected candidate.
+    var origin: CLLocationCoordinate2D? = nil
     /// 후보 id로 경로를 찾는다.
     func option(id: String) -> KakaoRecommendedRoutePlanner.RouteOption? {
         options.first { $0.id == id }
@@ -4064,7 +4067,11 @@ struct RouteCompareSheet: View {
     /// 차량 미연결 상태에서 전송 버튼을 눌렀을 때 버튼 위에 보여 줄 안내 배너.
     @State private var sendNotice: String?
     @State private var sendNoticeSeq = 0
+    @State private var configuredTolls: [String: KakaoTollEstimate] = [:]
+    @State private var unavailableTollKeys = Set<String>()
+    @State private var tollPreviewRequests = 0
 
+    private var selectedTollKey: String { "\(pending.id.uuidString)#\(selectedOption.id)" }
     private var selectedOption: KakaoRecommendedRoutePlanner.RouteOption {
         if let selectedID, let picked = pending.option(id: selectedID) { return picked }
         return pending.defaultOption
@@ -4116,6 +4123,7 @@ struct RouteCompareSheet: View {
                         .foregroundStyle(DriveTheme.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                selectedTollSummary
                 if let notice = pending.identicalNotice {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
@@ -4193,6 +4201,67 @@ struct RouteCompareSheet: View {
         .padding(18)
         .background(DriveTheme.background)
         .environment(\.colorScheme, .dark)
+        .task(id: selectedTollKey) { await loadSelectedToll() }
+    }
+
+    @MainActor
+    private func loadSelectedToll() async {
+        let key = selectedTollKey
+        let option = selectedOption
+        guard configuredTolls[key] == nil, !unavailableTollKeys.contains(key) else { return }
+        // Debounce rapid candidate changes, at most three selections (six SDK queries).
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled, key == selectedTollKey else { return }
+        guard tollPreviewRequests < 3, let origin = pending.origin else {
+            unavailableTollKeys.insert(key); return
+        }
+        tollPreviewRequests += 1
+        let result = await KakaoTollPreview.shared.estimate(origin: origin,
+            destination: pending.finalStop.place,
+            stops: option.mergedWaypoints, selected: option.polyline,
+            free: option.isFreeRoad)
+        guard !Task.isCancelled, key == selectedTollKey else { return }
+        if let result { configuredTolls[key] = result }
+        else { unavailableTollKeys.insert(key) }
+    }
+
+    private var selectedTollSummary: some View {
+        let key = selectedTollKey
+        let baseline = selectedOption.tollFare.map { "약 \(Self.commaWon($0))원" } ?? "미확인"
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("\(selectedOption.provider.label) 경로 통행료: \(baseline)")
+            if let result = configuredTolls[key] {
+                Text("카카오 SDK 전기차·하이패스 예상: \(Self.commaWon(result.electricWon))원")
+                if let standard = result.standardWon {
+                    if let difference = result.configuredDifference {
+                        Text("동일 경로 일반 설정 \(Self.commaWon(standard))원 · SDK 차이 \(Self.commaWon(difference))원")
+                    } else {
+                        Text("일반 설정 \(Self.commaWon(standard))원 · 할인 반영 미확인")
+                    }
+                } else {
+                    Text("동일 경로 일반 요금·할인 반영 미확인")
+                }
+                if !result.gates.isEmpty {
+                    let shown = Array(result.gates.prefix(3))
+                    Text(shown.map { gate in
+                        let name = gate.name.isEmpty ? "요금소" : gate.name
+                        guard gate.electricWon > 0 else { return "\(name) 요금 미확인" }
+                        if let standard = gate.standardWon, standard > 0 {
+                            return "\(name) \(Self.commaWon(gate.electricWon))원(일반 \(Self.commaWon(standard))원)"
+                        }
+                        return "\(name) \(Self.commaWon(gate.electricWon))원"
+                    }.joined(separator: " · ") + (result.gates.count > shown.count ? " 외 \(result.gates.count - shown.count)곳" : ""))
+                    .lineLimit(2)
+                }
+            } else if unavailableTollKeys.contains(key) {
+                Text("동일 경로 전기차 예상 요금 미확인")
+            } else {
+                Text("동일 경로 전기차 예상 요금 조회 중…")
+            }
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(DriveTheme.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// 차량 미연결 안내 배너를 3초 동안 보여 준다(0.7.179).

@@ -312,6 +312,10 @@ struct SdkRouteGuide: Equatable {
     var remainingSec: Double
     /// 경로 상세용 주요 회전구간 목록(가까운 순). RouteStep.symbol에 KNRGCode 아이콘.
     var upcomingSteps: [RouteStep]
+    /// 현재 SDK 주경로의 요금소와 남은 예상 통행료. 실제 하이패스 결제 기록이 아니다.
+    var tollGates: [RouteTollGate] = []
+    var nextTollGate: RouteTollGate? = nil
+    var expectedTollWon: Int? = nil
 }
 
 // MARK: - 카카오내비 KNSDK 안전운행 안내
@@ -513,6 +517,20 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     private static let tripRetryInterval: TimeInterval = 15
     /// 0.8.11: 경로 상세를 만들 때 본 SDK 경로(routesOnGuide) 구조 서명. 바뀔 때만 진단 로그를 남긴다.
     private var lastRouteLegSignature = ""
+    // 요금소 목록은 현재 SDK 주경로 객체가 바뀔 때만 추출한다. 경로 위 누적 위치
+    // 차이만 계산하며 별도 길찾기/네트워크 요청이나 BLE 차량 명령은 하지 않는다.
+    private var tollRoute: KNRoute?
+    private var tollRouteTrip: KNTrip?
+    private var tollRouteGeneration = 0
+    private var tollGateCache: [LiveTollSupport.Gate] = []
+    private var tollCatalogueAvailable = false
+    private var tollCatalogueAttemptAt = Date.distantPast
+    private var tollCatalogueAttempts = 0
+    private var tollTracker = LiveTollSupport()
+    private var tollRouteSuspended = false
+    private var tollLastObservedAt: Date?
+    private var tollEarliestObservation: Date?
+    private var tollExpiryTask: Task<Void, Never>?
 
     /// 추천경로 확인 팝업이 KNSDK를 먼저 초기화한 경우, 같은 키로 다시 initialize하지 않도록 기록한다.
     func noteInitializedExternally(key: String) {
@@ -1193,6 +1211,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         // 새 여정이 시작되면 앱 목적지와 다른지 보고, 내비 뷰 내부 변경이면 팝업을 띄운다(0.7.118).
         Task { @MainActor in
             self.resetEndGuideFallback()
+            self.resetTollRoute()
             self.inspectNaviTripChange()
             self.publishSdkGuide()
         }
@@ -1204,10 +1223,19 @@ final class KakaoSafetyService: NSObject, ObservableObject,
 
     nonisolated func guidanceOut(ofRoute aGuidance: KNGuidance) {
         forwardToNaviView { $0.guidanceOut(ofRoute: aGuidance) }
+        Task { @MainActor in
+            guard aGuidance.trip === self.currentTrip else { return }
+            self.resetTollRoute(suspended: true)
+        }
     }
 
     nonisolated func guidanceRouteUnchanged(_ aGuidance: KNGuidance) {
         forwardToNaviView { $0.guidanceRouteUnchanged(aGuidance) }
+        Task { @MainActor in
+            guard aGuidance.trip === self.currentTrip else { return }
+            if self.tollRouteSuspended { self.resetTollRoute() }
+            self.publishSdkGuide()
+        }
     }
 
     nonisolated func guidance(_ aGuidance: KNGuidance, routeUnchangedWithError aError: KNError) {
@@ -1222,6 +1250,8 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         // 재탐색·대안경로 선택 등으로 경로가 바뀌면 TBT·남은 거리·도착 시간도 새 경로로 다시 뽑는다(0.7.117).
         // 내비 뷰 내부 동작(충전기 버튼·경유지 추가 등)으로 목적지·경유지가 바뀌었는지도 본다(0.7.118).
         Task { @MainActor in
+            // 동일 객체 내용 갱신도 경로 변경 콜백에서는 새 요금소로 다시 읽는다.
+            self.resetTollRoute()
             self.inspectNaviTripChange()
             self.publishSdkGuide()
         }
@@ -1298,6 +1328,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         // 새 경로 수신(최초 경로·재탐색) 뒤 주요 회전 목록·거리를 다시 뽑는다(0.7.117).
         // 내비 뷰 내부 동작으로 목적지·경유지가 바뀌었는지도 본다(0.7.118).
         Task { @MainActor in
+            // 대안경로 갱신만으로 지금 주경로의 통과 기록을 지우지 않는다.
             self.inspectNaviTripChange()
             self.publishSdkGuide()
         }
@@ -1376,9 +1407,152 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     private func clearRouteGuideDisplay() {
         if junctionImage != nil { junctionImage = nil }
         if !laneInfos.isEmpty { laneInfos = [] }
+        resetTollRoute()
     }
 
     // MARK: 카카오내비 SDK 실시간 경로 안내 발행 (0.7.117)
+
+    /// 새 여정/재탐색/이탈 때 이전 경로의 요금소를 즉시 지운다.
+    private func resetTollRoute(suspended: Bool = false) {
+        if let last = tollLastObservedAt { tollEarliestObservation = last }
+        tollRoute = nil
+        tollRouteTrip = nil
+        tollRouteGeneration += 1
+        tollGateCache = []
+        tollCatalogueAvailable = false
+        tollCatalogueAttemptAt = .distantPast
+        tollCatalogueAttempts = 0
+        tollTracker = LiveTollSupport()
+        tollRouteSuspended = suspended
+        tollLastObservedAt = nil
+        tollExpiryTask?.cancel()
+        tollExpiryTask = nil
+        clearTollEstimate()
+    }
+
+    private func clearTollEstimate() {
+        guard var current = sdkGuide,
+              !current.tollGates.isEmpty || current.nextTollGate != nil || current.expectedTollWon != nil else { return }
+        current.tollGates = []
+        current.nextTollGate = nil
+        current.expectedTollWon = nil
+        sdkGuide = current
+    }
+
+    /// GPS가 끊겨 콜백 자체가 안 와도 옛 요금을 계속 보여 주지 않는다.
+    /// 경로당 최대 하나의 가벼운 만료 작업만 쓰며 위치 조회는 하지 않는다.
+    private func ensureTollExpiryTask() {
+        guard tollExpiryTask == nil else { return }
+        let generation = tollRouteGeneration
+        tollExpiryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, self.tollRouteGeneration == generation else { return }
+                guard let stamp = self.tollLastObservedAt,
+                      LiveTollSupport.isFresh(stamp, now: Date()) else {
+                    self.tollTracker.resetObservation()
+                    self.clearTollEstimate()
+                    self.tollExpiryTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    /// KNRoute.highwayRGList() → KNHighwayRG_TG.tollFare. KNSDK 1.12.22의
+    /// 공식 헤더가 정의하는 현재 주경로의 위치와 통행료를 그대로 읽는다.
+    private func liveTollEstimate(guidance: KNGuidance, trip: KNTrip,
+                                  locationGuide: KNGuide_Location?, route: KNRoute?) -> (LiveTollSupport.Snapshot, Int?) {
+        let empty = (LiveTollSupport.Snapshot(), Optional<Int>.none)
+        guard !tollRouteSuspended, guidance.guideState.rawValue == 1,
+              let route, let locationGuide, locationGuide.gpsOrigin.valid,
+              !locationGuide.isSimulationJump else {
+            tollTracker.resetObservation()
+            return empty
+        }
+        // 서로 다른 KNRoute에서 만들어진 KNLocation끼리의 거리 연산은 부정확하다.
+        // 명시적 주경로 위치가 있으면 그것만 사용하고, 경로가 하나일 때만 location을 쓴다.
+        guard let here = locationGuide.locationForPrimaryRoute
+                ?? ((guidance.routesOnGuide?.count == 1) ? locationGuide.location : nil) else {
+            tollTracker.resetObservation()
+            return empty
+        }
+        let observedAt = locationGuide.gpsOrigin.timestamp
+        let now = Date()
+        guard LiveTollSupport.isFresh(observedAt, now: now) else {
+            tollTracker.resetObservation()
+            return empty
+        }
+        let rawPos = locationGuide.gpsOrigin.pos
+        let dx = Double(rawPos.x) - Double(here.pos.x), dy = Double(rawPos.y) - Double(here.pos.y)
+        // 요금소 거리 자체는 직선 거리가 아니다. 이 검사만 GPS가 SDK 주경로와
+        // 너무 벌어진 때(이탈/잘못 매칭)를 숨기는 보조 가드로 사용한다.
+        guard dx.isFinite, dy.isFinite, dx * dx + dy * dy <= 80 * 80 else {
+            tollTracker.resetObservation()
+            return empty
+        }
+        if tollRoute !== route || tollRouteTrip !== trip {
+            // 기존 추적 위치를 새 경로에 재사용하지 않는다. 첫 관측이 과거 경로의
+            // 마지막 GPS와 같으면 다음 신선한 위치 안내를 기다린다.
+            if tollRoute != nil || tollRouteTrip != nil {
+                resetTollRoute()
+            }
+            tollRoute = route
+            tollRouteTrip = trip
+        }
+        if let boundary = tollEarliestObservation {
+            guard observedAt > boundary else { return empty }
+            tollEarliestObservation = nil
+        }
+        if !tollCatalogueAvailable, tollCatalogueAttempts < 3,
+           now.timeIntervalSince(tollCatalogueAttemptAt) >= 10 {
+            tollCatalogueAttemptAt = now
+            tollCatalogueAttempts += 1
+            if let groups = route.highwayRGList() {
+                let total = Double(route.totalDist)
+                var gates: [LiveTollSupport.Gate] = []
+                var malformed = false
+                for group in groups {
+                    for element in group {
+                        guard let gate = element as? KNHighwayRG_TG else { continue }
+                        let remain = Double(route.remainDist(from: gate.location))
+                        guard LiveTollSupport.validRemaining(remain, total: total) else {
+                            malformed = true
+                            continue
+                        }
+                        let label = (gate.nodeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        gates.append(.init(id: "toll-\(tollRouteGeneration)-\(gates.count)",
+                            name: label.isEmpty ? "요금소" : label, remainM: remain,
+                            expectedWon: LiveTollSupport.expectedFare(Int(gate.tollFare))))
+                    }
+                }
+                tollGateCache = LiveTollSupport.deduplicated(gates)
+                tollCatalogueAvailable = !malformed
+            }
+        }
+        guard tollCatalogueAvailable else {
+            tollTracker.resetObservation()
+            return empty
+        }
+        let total = Double(route.totalDist)
+        let remain = Double(route.remainDist(from: here))
+        guard LiveTollSupport.validRemaining(remain, total: total) else {
+            tollTracker.resetObservation()
+            return empty
+        }
+        let snapshot = tollTracker.update(gates: tollGateCache, hereRemainM: remain,
+                                          totalM: total, observedAt: observedAt, now: now)
+        tollLastObservedAt = observedAt
+        // remainCost는 주경로의 남은 요금이다. 페리 요금이 섞일 수 있는 경로에서는
+        // 이를 통행료로 표시하지 않는다. 0도 불확실한 경우 요금 없음으로 단정하지 않는다.
+        let cost = Int(route.remainCost(from: here))
+        let expected: Int? = route.containsFerryRoute ? nil : (
+            cost > 0 ? cost : (cost == 0 && route.totalCost == 0 && tollGateCache.isEmpty ? 0 : nil))
+        if snapshot.nearest != nil || !snapshot.upcoming.isEmpty || expected != nil {
+            ensureTollExpiryTask()
+        }
+        return (snapshot, expected)
+    }
 
     /// KNSDK 경로 주행(KNTrip) 안내 중일 때 TBT·남은 거리·도착 시간·주요 회전 목록을 뽑아 발행한다.
     /// 내비 모드(KNNaviView)가 그리는 값과 같은 `KNGuidance.routeGuide`·`locationGuide`·`trip`에서 읽어,
@@ -1387,6 +1561,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     /// 아무것도 발행하지 않고 nil을 유지해 REST 길찾기 안내가 폴백으로 쓰이게 한다.
     private func publishSdkGuide() {
         guard isGuiding, tripKeyActive != nil else {
+            if tollRoute != nil || tollRouteSuspended || tollExpiryTask != nil { resetTollRoute() }
             if sdkGuide != nil { sdkGuide = nil }
             return
         }
@@ -1395,10 +1570,10 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         guard tripMakingKey == nil,
               let guidance = KNSDK.sharedInstance()?.sharedGuidance(),
               let trip = guidance.trip, trip === currentTrip,
-              let routeGuide = guidance.routeGuide else { return }
+              let routeGuide = guidance.routeGuide else { tollTracker.resetObservation(); clearTollEstimate(); return }
         let locationGuide = guidance.locationGuide
         // 위치 안내가 아직 없으면(경로 준비 직전)은 REST 폴백을 그대로 둔다.
-        guard let here = locationGuide?.location ?? locationGuide?.locationForPrimaryRoute else { return }
+        guard let here = locationGuide?.location ?? locationGuide?.locationForPrimaryRoute else { tollTracker.resetObservation(); clearTollEstimate(); return }
         let route = guidance.routesOnGuide?.first
         let cur = routeGuide.curDirection
         let next = routeGuide.nextDirection
@@ -1564,6 +1739,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             baseDistance = max(baseDistance + legRemaining, steps.last?.distanceM ?? 0)
         }
 
+        let (toll, expectedToll) = liveTollEstimate(guidance: guidance, trip: trip, locationGuide: locationGuide, route: route)
         let draft = SdkRouteGuide(
             destinationName: tripDestination?.name ?? trip.goal.name,
             nextGuidance: curText,
@@ -1575,7 +1751,8 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             secondDistanceM: secondDistance,
             remainingM: remainingM,
             remainingSec: remainingSec,
-            upcomingSteps: steps)
+            upcomingSteps: steps,
+            tollGates: toll.upcoming, nextTollGate: toll.nearest, expectedTollWon: expectedToll)
         if sdkGuide != draft { sdkGuide = draft }
     }
 
