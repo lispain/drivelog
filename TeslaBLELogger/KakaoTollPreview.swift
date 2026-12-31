@@ -228,7 +228,7 @@ final class KakaoTollPreview {
                 Task { @MainActor in
                     guard self.initializationToken == token else { return }
                     self.initializationToken = nil
-                    if let error { self.lastInitializationError = Int(error.code) }
+                    if let error { self.lastInitializationError = Int(error.code) ?? -1 }
                     else { KakaoSafetyService.shared.noteInitializedExternally(key: key) }
                 }
             }
@@ -279,7 +279,7 @@ final class KakaoTollPreview {
                         self.activeRequest = nil; finish(.failure(.cancelled)); return
                     }
                     guard error == nil, let trip else {
-                        self.activeRequest = nil; finish(.failure(.tripError(error.map { Int($0.code) } ?? -1))); return
+                        self.activeRequest = nil; finish(.failure(.tripError(error.flatMap { Int($0.code) } ?? -1))); return
                     }
                     trip.routeConfig = KNRouteConfiguration(carType: carType, fuel: fuel, useHipass: true)
                     trip.useMultiRoute = true
@@ -289,7 +289,7 @@ final class KakaoTollPreview {
                             guard self.activeRequest == token else { finish(.failure(.cancelled)); return }
                             self.activeRequest = nil
                             guard !resumed, self.cancelledRequest != token else { finish(.failure(.cancelled)); return }
-                            if let error { finish(.failure(.routeError(Int(error.code)))); return }
+                            if let error { finish(.failure(.routeError(Int(error.code) ?? -1))); return }
                             guard let routes, !routes.isEmpty else { finish(.failure(.emptyRoutes)); return }
                             var matches: [Quote] = []
                             var failures: [TollPreviewFailure] = []

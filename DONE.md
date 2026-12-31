@@ -1,7 +1,7 @@
 # Drive Log acceptance criteria
 
 ## Current task: 전기차 통행료 2027 검증 개선 (2027-01-01 KST)
-- Base 61a5820 (0.8.38/265), target test 0.8.39/266. Actual user observed identical-route SDK EV 30% discount while 2027 national expressway rate is 20%, and another candidate was unavailable. Treat SDK amount as quote, not verified current tariff.
+- Base 61a5820 (0.8.38/265), target test 0.8.40/267 (266 SDK 오류 코드 Optional 처리 보완). Actual user observed identical-route SDK EV 30% discount while 2027 national expressway rate is 20%, and another candidate was unavailable. Treat SDK amount as quote, not verified current tariff.
 - Make toll-only SDK initialization independent of map choice using the SDK's existing init state and key; no guidance start/stop/change or vehicle commands. Explain unavailable reasons, allow bounded retry after temporary initialization/cancellation; no guessing for mismatched routes.
 - Match complete selected path and both fuel quotes; verify original/merged waypoints and gate order. On 2027 national expressways only calculate law-based estimate when official tollgate identity, road evidence, and positive charge coverage reconcile. Unknown or mixed charge => no exact current total. No blanket multiplier to aggregate SDK/REST toll. Keep live SDK amount labeled as rate-unverified.
 - Synthetic tests for historical 30%, current 20%, unknown/mixed/zero, duplicates and dates; actual iOS build, IPA and source-test verification. Actual SDK on-device semantics and outside-verified eligibility remain unproven. No main/Waypoint/logbook/BLE/current guidance changes.
