@@ -3785,7 +3785,7 @@ enum KakaoRecommendedRoutePlanner {
     /// '카카오 추천경로'로 표시한다(0.8.27).
     private static func candidateLabel(for priority: String) -> String {
         switch priority {
-        case "RECOMMEND": return "카카오 추천경로"
+        case "RECOMMEND": return "추천경로"
         case "OPTIMAL": return "최적경로"
         case "FREE": return "무료 도로"
         default: return priority
