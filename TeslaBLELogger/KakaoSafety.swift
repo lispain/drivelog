@@ -391,6 +391,9 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     private var currentRoadType: KNRoadType?
     /// 지금 달리고 있는 도로명(KNSDK 위치 안내). 도로 종별이 비어 있을 때 "고속" 포함 여부로 고속도로를 본다(0.7.130).
     private var currentRoadName: String?
+    // Corroboration only: SDK map-matched position is not a raw GPS fix or
+    // independent proof of the lane. Never use primary planned-route fallback.
+    private var handoffRoadMatch: (name: String, x: Double, y: Double, receivedAt: Date)?
     /// 지금 고속도로(또는 자동차전용도로·도시고속도로)를 달리고 있는지(0.7.130).
     /// 경로 상세의 '휴게소만' 토글을 고속도로 진입 중에만 보여 줄 때 쓴다.
     @Published private(set) var isOnHighway = false
@@ -592,6 +595,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     }
 
     func stop() {
+        handoffRoadMatch = nil
         guard isRunning else { return }
         initializationGeneration += 1
         KNSDK.sharedInstance()?.sharedGuidance()?.stop()
@@ -1352,8 +1356,9 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         let pos = aLocationGuide.gpsMatched.pos
         let roadType = aLocationGuide.location?.roadType
             ?? aLocationGuide.locationForPrimaryRoute?.roadType
-        let roadName = aLocationGuide.location?.roadName
-            ?? aLocationGuide.locationForPrimaryRoute?.roadName
+        let confirmedRoadName = aLocationGuide.location?.roadName
+        let roadName = confirmedRoadName ?? aLocationGuide.locationForPrimaryRoute?.roadName
+        let receivedAt = Date()
         // 배경 스레드 음성 필터가 쓰는 현위치 KATEC 기준점을 받는 즉시 맞춘다.
         ActiveRouteSafetyFilter.shared.updateLastKatec(x: pos.x, y: pos.y)
         Task { @MainActor in
@@ -1365,6 +1370,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             }
             if let roadType { self.currentRoadType = roadType }
             self.currentRoadName = roadName
+            self.handoffRoadMatch = confirmedRoadName.map { (name: $0, x: Double(pos.x), y: Double(pos.y), receivedAt: receivedAt) }
             self.refreshRoadSnapshot()
             // 위치가 갱신될 때마다 단속 배지·남은 거리를 바로 다시 계산하고
             // 5Hz 보간 기준을 실제 위치 기준으로 다시 맞춘다.
@@ -1372,6 +1378,23 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             // 카카오내비 SDK 경로 안내 중이면 회전까지의 거리·남은 거리·도착 시간도 바로 갱신한다(0.7.117).
             self.publishSdkGuide()
         }
+    }
+
+    /// Require current map-matched road label and a match near the raw phone
+    /// fix. Independent raw forward progress is checked by the route policy.
+    func corroboratesHandoffRoad(_ name: String, lat: Double, lon: Double, now: Date) -> Bool {
+        guard isGuiding, currentTrip != nil, let match = handoffRoadMatch,
+              !name.isEmpty, match.name == name,
+              now.timeIntervalSince(match.receivedAt) >= 0,
+              now.timeIntervalSince(match.receivedAt) <= 2.5,
+              match.x.isFinite, match.y.isFinite,
+              abs(match.x) < Double(Int32.max), abs(match.y) < Double(Int32.max),
+              let sdk = KNSDK.sharedInstance() else { return false }
+        let wgs = KNConvertKATECToWGS84(sdk, Int32(match.x.rounded()), Int32(match.y.rounded()))
+        let dy = (Double(wgs.y) - lat) * 111_320
+        let dx = (Double(wgs.x) - lon) * 111_320 * cos(lat * .pi / 180)
+        let distance = hypot(dx, dy)
+        return distance.isFinite && distance <= 25
     }
 
     // MARK: KNGuidance_RouteGuideDelegate
@@ -1405,6 +1428,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
 
     /// 정션뷰·차선 안내 표시를 비운다(안내 중지·안전운행 모드 복귀 시).
     private func clearRouteGuideDisplay() {
+        handoffRoadMatch = nil
         if junctionImage != nil { junctionImage = nil }
         if !laneInfos.isEmpty { laneInfos = [] }
         resetTollRoute()
@@ -2517,6 +2541,7 @@ final class KakaoSafetyService: ObservableObject {
     func noteInitializedExternally(key: String) {}
     func stop() {}
     func setVehicleConnected(_ connected: Bool) {}
+    func corroboratesHandoffRoad(_ name: String, lat: Double, lon: Double, now: Date) -> Bool { false }
     var hasActiveTripDestination: Bool { false }
     func setTripDestination(name: String, latitude: Double, longitude: Double,
                             sessionKey: String? = nil, suppressStartGuide: Bool = false) {}

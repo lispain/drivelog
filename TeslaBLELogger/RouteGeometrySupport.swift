@@ -557,3 +557,166 @@ extension RouteGeometrySupport {
         }
     }
 }
+
+/// Private, bounded geometry for an already validated, automatic routing pin.
+/// Only the approach corridor is stored; never used for manual/rest stops.
+struct BranchHandoffCorridor: Codable, Equatable {
+    struct Node: Codable, Equatable {
+        let lat: Double
+        let lon: Double
+        let alongM: Double
+        var point: RouteGeometrySupport.Point { (lat, lon, alongM) }
+    }
+    let pin: Node
+    let runs: [[Node]]
+    /// Shared motorway anchors need additional, current road-name corroboration.
+    /// Distinct branches have independently compared geometry instead.
+    let requiredRoadName: String?
+
+    static func make(points: [RouteGeometrySupport.Point], eligible: [Bool],
+                     pin: RouteGeometrySupport.Point, maximumAheadM: Double,
+                     requiredRoadName: String? = nil) -> BranchHandoffCorridor? {
+        guard points.count == eligible.count, maximumAheadM.isFinite, maximumAheadM >= 220,
+              pin.alongM.isFinite else { return nil }
+        var runs: [[Node]] = []
+        var run: [Node] = []
+        func flush() {
+            if let first = run.first, let last = run.last, last.alongM - first.alongM >= 80 {
+                runs.append(run)
+            }
+            run = []
+        }
+        for (index, p) in points.enumerated() {
+            let remain = pin.alongM - p.alongM
+            guard eligible[index], remain.isFinite, remain >= 100, remain <= min(maximumAheadM, 10_000),
+                  p.lat.isFinite, p.lon.isFinite, abs(p.lat) <= 90, abs(p.lon) <= 180 else {
+                flush(); continue
+            }
+            // Do not accept the earlier/later traversal of a loop or a nearby
+            // switchback as proof of this stop's approach.
+            let lonScale = 111_320 * max(0.01, cos(p.lat * .pi / 180))
+            let nearOtherTraversal = points.contains { other in
+                guard abs(other.alongM - p.alongM) > 200 else { return false }
+                let dy = (other.lat - p.lat) * 111_320
+                guard abs(dy) <= 45 else { return false }
+                let dx = (other.lon - p.lon) * lonScale
+                return hypot(dx, dy) <= 45
+            }
+            guard !nearOtherTraversal else { flush(); continue }
+            if let last = run.last, p.alongM - last.alongM > 60 || p.alongM <= last.alongM { flush() }
+            run.append(Node(lat: p.lat, lon: p.lon, alongM: p.alongM))
+        }
+        flush()
+        guard !runs.isEmpty else { return nil }
+        return BranchHandoffCorridor(pin: Node(lat: pin.lat, lon: pin.lon, alongM: pin.alongM),
+                                     runs: Array(runs.prefix(8)), requiredRoadName: requiredRoadName)
+    }
+
+    /// Only forward corridor segments after the preceding planned stop are
+    /// eligible. Check them against the same provider's validated re-route.
+    func validated(after previousAlongM: Double, against path: [RouteGeometrySupport.Point]) -> BranchHandoffCorridor? {
+        let kept = runs.compactMap { run -> [Node]? in
+            let nodes = run.filter { $0.alongM >= previousAlongM + 80 }
+            guard let first = nodes.first, let last = nodes.last, last.alongM - first.alongM >= 80,
+                  RouteGeometrySupport.distances(from: nodes.map(\.point), to: path).allSatisfy({ $0 <= 20 }) else { return nil }
+            return nodes
+        }
+        return kept.isEmpty ? nil : BranchHandoffCorridor(pin: pin, runs: kept, requiredRoadName: requiredRoadName)
+    }
+
+    func matchesPin(lat: Double, lon: Double) -> Bool {
+        abs(lat - pin.lat) <= 0.000005 && abs(lon - pin.lon) <= 0.000005
+    }
+
+    struct Fix {
+        let lat: Double
+        let lon: Double
+        let accuracyM: Double
+        let timestamp: Date
+        let course: Double?
+    }
+
+    private struct Projection {
+        let run: Int
+        let alongM: Double
+        let offsetM: Double
+        let heading: Double
+    }
+
+    private static func directionDifference(_ a: Double, _ b: Double) -> Double {
+        let difference = abs(a - b).truncatingRemainder(dividingBy: 360)
+        return min(difference, 360 - difference)
+    }
+
+    private func projection(_ fix: Fix, maximumAheadM: Double) -> Projection? {
+        guard runs.count <= 8, runs.flatMap({ $0 }).count <= 260,
+              fix.lat.isFinite, fix.lon.isFinite, abs(fix.lat) <= 90, abs(fix.lon) <= 180,
+              fix.accuracyM.isFinite, fix.accuracyM > 0, fix.accuracyM <= 15,
+              maximumAheadM.isFinite, maximumAheadM > 0 else { return nil }
+        let lonScale = 111_320 * max(0.01, cos(fix.lat * .pi / 180))
+        let latScale = 111_320.0
+        var candidates: [Projection] = []
+        for (runID, run) in runs.enumerated() {
+            for (a, b) in zip(run, run.dropFirst()) {
+                let span = b.alongM - a.alongM
+                guard span > 0, span <= 60 else { continue }
+                let ax = (a.lon - fix.lon) * lonScale, ay = (a.lat - fix.lat) * latScale
+                let dx = (b.lon - a.lon) * lonScale, dy = (b.lat - a.lat) * latScale
+                let length2 = dx * dx + dy * dy
+                guard length2.isFinite, length2 >= 1 else { continue }
+                let t = -(ax * dx + ay * dy) / length2
+                guard t.isFinite, t >= 0, t <= 1 else { continue }
+                let offset = hypot(ax + t * dx, ay + t * dy)
+                let along = a.alongM + span * t
+                let remain = pin.alongM - along
+                guard offset + fix.accuracyM <= 25, remain >= 100, remain <= maximumAheadM else { continue }
+                let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+                candidates.append(.init(run: runID, alongM: along, offsetM: offset, heading: heading))
+            }
+        }
+        guard let best = candidates.min(by: { $0.offsetM < $1.offsetM }),
+              !candidates.contains(where: { abs($0.alongM - best.alongM) > 80 && $0.offsetM <= best.offsetM + fix.accuracyM }) else { return nil }
+        if let course = fix.course, course.isFinite, course >= 0, course < 360,
+           Self.directionDifference(course, best.heading) > 40 { return nil }
+        return best
+    }
+
+    /// Only distinct, fresh raw GPS measurements can confirm forward motion.
+    /// Callers key this to one transmitted stop and never mix phone/car fixes.
+    struct Tracker {
+        private var first: (fix: Fix, projection: Projection)?
+        private var lastSeenAt: Date?
+        mutating func reset() { first = nil; lastSeenAt = nil }
+
+        mutating func observe(_ fix: Fix, corridor: BranchHandoffCorridor,
+                              now: Date, maximumAheadM: Double, roadMatches: Bool) -> Bool {
+            let age = now.timeIntervalSince(fix.timestamp)
+            guard age >= -0.5, age <= 3 else { reset(); return false }
+            if let lastSeenAt, fix.timestamp <= lastSeenAt { return false }
+            lastSeenAt = fix.timestamp
+            guard corridor.requiredRoadName == nil || roadMatches,
+                  let projection = corridor.projection(fix, maximumAheadM: maximumAheadM) else {
+                first = nil; return false
+            }
+            guard let prior = first else { first = (fix, projection); return false }
+            let elapsed = fix.timestamp.timeIntervalSince(prior.fix.timestamp)
+            let advance = projection.alongM - prior.projection.alongM
+            guard elapsed > 0, elapsed <= 8, projection.run == prior.projection.run, advance >= -5 else {
+                first = (fix, projection); return false
+            }
+            let dx = (fix.lon - prior.fix.lon) * 111_320 * cos(fix.lat * .pi / 180)
+            let dy = (fix.lat - prior.fix.lat) * 111_320
+            let movement = hypot(dx, dy)
+            let threshold = max(15, fix.accuracyM + prior.fix.accuracyM + 4)
+            guard advance >= threshold, elapsed >= 0.5, movement >= threshold else { return false }
+            let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+            guard advance <= elapsed * 60, movement <= elapsed * 60,
+                  BranchHandoffCorridor.directionDifference(heading, projection.heading) <= 45,
+                  abs(movement - advance) <= max(30, advance * 0.5) else {
+                first = (fix, projection); return false
+            }
+            reset()
+            return true
+        }
+    }
+}

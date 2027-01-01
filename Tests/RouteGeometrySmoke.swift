@@ -15,7 +15,69 @@ struct RouteGeometrySmoke {
         guard condition() else { fatalError(message) }
     }
 
+    private static func verifyEarlyHandoff() {
+        let path: [Point] = stride(from: 0.0, through: 2000.0, by: 40).map { point($0, 0, $0) }
+        let mask = path.map { $0.alongM >= 400 && $0.alongM <= 1500 }
+        let pin = point(1800, 0, 1800)
+        let raw = BranchHandoffCorridor.make(points: path, eligible: mask, pin: pin, maximumAheadM: 1700)!
+        let corridor = raw.validated(after: 0, against: path)!
+        assert(corridor.matchesPin(lat: pin.lat, lon: pin.lon), "proof belongs to exact pin")
+        assert(!corridor.matchesPin(lat: pin.lat + 0.001, lon: pin.lon), "edited pin cannot reuse approach")
+        let changed: [Point] = stride(from: 0.0, through: 2000.0, by: 40).map { point($0, 30, $0) }
+        assert(raw.validated(after: 0, against: changed) == nil, "requery must corroborate stored approach")
+        assert(raw.validated(after: 1490, against: path) == nil, "previous stop trims too-short corridor")
+        assert(BranchHandoffCorridor.make(points: path, eligible: path.map { _ in false }, pin: pin, maximumAheadM: 1700) == nil, "unconfirmed corridor has no early handoff")
+        let loop = path + stride(from: 1960.0, through: 0.0, by: -40).map { point($0, 0, 4000 - $0) }
+        assert(BranchHandoffCorridor.make(points: loop, eligible: loop.map { $0.alongM >= 400 && $0.alongM <= 1500 },
+            pin: pin, maximumAheadM: 1700) == nil, "parallel return/loop traversal is ambiguous")
+
+        let start = Date(timeIntervalSince1970: 1000)
+        func fix(_ x: Double, _ y: Double = 0, _ t: Double = 0,
+                 accuracy: Double = 5, course: Double? = 90) -> BranchHandoffCorridor.Fix {
+            let p = point(x, y, x)
+            return .init(lat: p.lat, lon: p.lon, accuracyM: accuracy,
+                         timestamp: start.addingTimeInterval(t), course: course)
+        }
+        func check(_ tracker: inout BranchHandoffCorridor.Tracker, _ f: BranchHandoffCorridor.Fix,
+                   route: BranchHandoffCorridor? = nil, now: Date? = nil,
+                   max: Double = 1700, road: Bool = true) -> Bool {
+            tracker.observe(f, corridor: route ?? corridor, now: now ?? f.timestamp, maximumAheadM: max, roadMatches: road)
+        }
+        var tracker = BranchHandoffCorridor.Tracker()
+        assert(!check(&tracker, fix(500)), "one location is not branch proof")
+        assert(!check(&tracker, fix(530)), "same timestamp cannot count as two locations even if coordinates differ")
+        assert(check(&tracker, fix(530, 0, 3)), "distinct forward raw observations allow earlier handoff")
+        tracker.reset()
+        assert(!check(&tracker, fix(500, course: nil)), "unknown course alone is not proof")
+        assert(check(&tracker, fix(530, 0, 3, course: nil)), "forward progress derives direction with unknown course")
+        tracker.reset()
+        assert(!check(&tracker, fix(530, course: nil)), "single sample")
+        assert(!check(&tracker, fix(500, 0, 3, course: nil)), "reverse travel rejected")
+        tracker.reset()
+        assert(!check(&tracker, fix(500, 35)), "parallel road outside confidence")
+        assert(!check(&tracker, fix(530, 35, 3)), "parallel road rejected for both observations")
+        tracker.reset()
+        assert(!check(&tracker, fix(500, accuracy: 30)), "poor accuracy rejected")
+        assert(!check(&tracker, fix(530, 0, 3, accuracy: 30)), "GPS accuracy required")
+        tracker.reset()
+        assert(!check(&tracker, fix(500, course: 270)), "opposite heading rejected")
+        assert(!check(&tracker, fix(530, 0, 3, course: 270)), "opposite direction rejected")
+        tracker.reset()
+        assert(!check(&tracker, fix(500), now: start.addingTimeInterval(5)), "stale raw fix rejected")
+        assert(!check(&tracker, fix(530, 0, 3)), "stale fix did not count")
+        tracker.reset()
+        assert(!check(&tracker, fix(500), max: 1000), "outside configured handoff range")
+        assert(!check(&tracker, fix(530, 0, 3), max: 1000), "configured distance not bypassed")
+        let road = BranchHandoffCorridor.make(points: path, eligible: mask, pin: pin, maximumAheadM: 1700,
+            requiredRoadName: "Synthetic motorway")!
+        tracker.reset()
+        assert(!check(&tracker, fix(500), route: road, road: false), "named highway requires fresh road match")
+        assert(!check(&tracker, fix(530, 0, 3), route: road, road: true), "unmatched previous fix cannot qualify")
+        assert(check(&tracker, fix(560, 0, 6), route: road, road: true), "corroborated same-way progress")
+    }
+
     static func main() {
+        verifyEarlyHandoff()
         let roads: [RouteGeometrySupport.RoadSpan] = [
             .init(name: "일반", startM: 0, endM: 1000, highway: false),
             .init(name: "간선 A", startM: 1000, endM: 7000, highway: true),
