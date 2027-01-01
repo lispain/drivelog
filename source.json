@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/70f3b8314a3ce153f84790ddd880ef034156cb7b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/992d88c0a3ba44706cc3e514e2277a700922129d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/70f3b8314a3ce153f84790ddd880ef034156cb7b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/992d88c0a3ba44706cc3e514e2277a700922129d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.49",
+          "date": "2027-01-01T10:22:23Z",
+          "size": 38676007,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 276 · 992d88c\n• test 0.8.49 (276): 미검증 자동 경유지 제외 · 전환 거리 자동 판단",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53124220627/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.48",
           "date": "2027-01-01T08:39:09Z",
