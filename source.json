@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/0a6f4222b01ea2e546b6cd404457441feb3baccf/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/97c699990436ba82d172074b1eb6732ece82ddbe/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/0a6f4222b01ea2e546b6cd404457441feb3baccf/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/97c699990436ba82d172074b1eb6732ece82ddbe/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.43",
+          "date": "2027-01-01T00:29:41Z",
+          "size": 38620530,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 270 · 97c6999\n• test 0.8.43 (270): FSD 마지막 확인 배지 개선",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53061480942/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.42",
           "date": "2027-01-01T00:25:44Z",
