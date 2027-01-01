@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/93ee06581451867e7757ed716d20e20ab50ed151/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/0a6f4222b01ea2e546b6cd404457441feb3baccf/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/93ee06581451867e7757ed716d20e20ab50ed151/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/0a6f4222b01ea2e546b6cd404457441feb3baccf/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.42",
+          "date": "2027-01-01T00:25:44Z",
+          "size": 38620273,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 269 · 0a6f422\n• test 0.8.42 (269): 과속 경고 8번 여성 음성 내장",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53060903736/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.41",
           "date": "2026-12-31T23:27:23Z",
