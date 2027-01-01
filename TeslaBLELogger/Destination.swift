@@ -4307,7 +4307,7 @@ struct RouteCompareSheet: View {
         let now = Date()
         return VStack(alignment: .leading, spacing: 3) {
             if !TollPreviewRouteBasis.requiresSDKQuote(displayedFare: selectedOption.tollFare) {
-                Text("\(selectedOption.provider.label) 경로 통행료: 0원 · 전기차도 0원 (지도 기준)")
+                Text("예상 통행료: 0원 (\(selectedOption.provider.label) 기준)")
                     .fontWeight(.semibold)
                     .foregroundStyle(DriveTheme.textPrimary)
             } else {
