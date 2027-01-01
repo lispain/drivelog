@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/30721e78388073a4860711ccd5a0edbf99655c9b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/6e7ce023f47ce31a64d9095a6e7204929fbaf23c/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/30721e78388073a4860711ccd5a0edbf99655c9b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/6e7ce023f47ce31a64d9095a6e7204929fbaf23c/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.47",
+          "date": "2027-01-01T03:19:45Z",
+          "size": 38660269,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 274 · 6e7ce02\n• test 0.8.47 (274): 분기 진입 확인 시 자동 경유지 전환 앞당김",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53080440405/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.46",
           "date": "2027-01-01T02:43:12Z",
