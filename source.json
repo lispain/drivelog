@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/6e7ce023f47ce31a64d9095a6e7204929fbaf23c/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/70f3b8314a3ce153f84790ddd880ef034156cb7b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/6e7ce023f47ce31a64d9095a6e7204929fbaf23c/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/70f3b8314a3ce153f84790ddd880ef034156cb7b/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.48",
+          "date": "2027-01-01T08:39:09Z",
+          "size": 38680555,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 275 · 70f3b83\n• test 0.8.48 (275): 일반 1km·고속도 2km 이상 조기 전환, 미검증 수동 전환",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53113387059/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.47",
           "date": "2027-01-01T03:19:45Z",
