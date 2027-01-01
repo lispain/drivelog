@@ -3167,7 +3167,8 @@ enum KakaoRecommendedRoutePlanner {
                                           manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
                                           note: "")
                     plain.autoWaypointNote = branchRequirementCount == 0 && hasComparison ? nil : "분기·고속화도로 경유지 일부 미확인 · 차량 경로 다를 수 있음"
-                    plain.tollFare = checkRoute.tollFare
+                    plain.tollFare = TollPreviewRouteBasis.validated.fare(original: base.tollFare, validated: checkRoute.tollFare)
+                    plain.tollPreviewBasis = .validated
                     return OptionOutcome(option: plain,
                         diagnostic: "\(priority) 자동 경유지 0곳 · 일반 경로 재검증 성공")
                 }
@@ -3176,7 +3177,7 @@ enum KakaoRecommendedRoutePlanner {
                                                             priority: priority, manualWaypoints: manualWaypoints,
                                                             totalCap: totalCap, autoSwitchKm: autoSwitchKm,
                                                             branchRequirementCount: branchRequirementCount,
-                                                            tollFare: checkRoute.tollFare ?? (priority == "FREE" ? nil : base.tollFare),
+                                                            tollFare: TollPreviewRouteBasis.validated.fare(original: base.tollFare, validated: checkRoute.tollFare),
                                                             note: coverageIncomplete ? "일부 분기·주요 도로 미확인 · 차량 경로 다를 수 있음" : nil)
                 else {
                     failureNotes.append("\(chosen.count)곳 경유지 삽입 실패")
@@ -3243,7 +3244,7 @@ enum KakaoRecommendedRoutePlanner {
                                            priority: priority, manualWaypoints: manualWaypoints,
                                            totalCap: totalCap, autoSwitchKm: autoSwitchKm,
                                            branchRequirementCount: branchRequirementCount,
-                                           tollFare: priority == "FREE" ? nil : base.tollFare,
+                                           tollFare: TollPreviewRouteBasis.original.fare(original: base.tollFare, validated: nil),
                                            note: "일부 분기 핀 · 전체 경로 재검증 미완료",
                                            tollPreviewBasis: .original) {
             let evidence = partial.summary.proximityChecked ? "재경로 핀 근접 확인" : "선택 경로 형상 기준"
@@ -3378,7 +3379,8 @@ enum KakaoRecommendedRoutePlanner {
             usesHighwayWaypoint: false,
             autoSwitchHint: "",
             autoWaypointNote: note,
-            tollFare: priority == "FREE" ? nil : base.tollFare)
+            tollFare: TollPreviewRouteBasis.original.fare(original: base.tollFare, validated: nil),
+            tollPreviewBasis: .original)
     }
 
     /// 수동 경유지 구간 경계를 기준으로 자동 경유지가 들어갈 삽입 위치를 정한다.
@@ -4269,7 +4271,8 @@ struct RouteCompareSheet: View {
     private func loadSelectedToll() async {
         let key = selectedTollKey
         let option = selectedOption
-        guard configuredTolls[key] == nil, unavailableTollKeys[key] == nil else { return }
+        guard TollPreviewRouteBasis.requiresSDKQuote(displayedFare: option.tollFare),
+              configuredTolls[key] == nil, unavailableTollKeys[key] == nil else { return }
         try? await Task.sleep(nanoseconds: 350_000_000)
         guard !Task.isCancelled, key == selectedTollKey else { return }
         guard let origin = pending.origin else {
@@ -4303,57 +4306,59 @@ struct RouteCompareSheet: View {
         let baseline = selectedOption.tollFare.map { "약 \(Self.commaWon($0))원" } ?? "미확인"
         let now = Date()
         return VStack(alignment: .leading, spacing: 3) {
-            Text("\(selectedOption.provider.label) 경로 통행료: \(baseline)" +
-                 (selectedOption.tollPreviewBasis == .original ? " (지도 기준)" : ""))
-            if let result = configuredTolls[key] {
-                let policy = result.policy(at: now)
-                if result.standardWon == 0 && result.electricWon == 0 && selectedOption.tollFare == 0 {
-                    Text("선택 경로 통행료 없음 · SDK·일반 모두 0원")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(DriveTheme.textPrimary)
-                } else if let amount = policy.currentWon {
-                    Text("2027 전기차·하이패스 정책 예상: 약 \(Self.commaWon(amount))원")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(DriveTheme.textPrimary)
-                } else {
-                    Text("현재 연도 전기차 예상 요금 미확인 · 요금소 대조 \(policy.confirmedGateCount)/\(policy.chargeCount)")
-                }
-                Text("카카오 SDK 원본: \(Self.commaWon(result.electricWon))원" +
-                    (policy.suspectedOldRate ? " · 2026년 요율 의심" : " · 실제 결제 아님"))
-                    .foregroundStyle(policy.suspectedOldRate ? DriveTheme.orange : DriveTheme.textSecondary)
-                if let standard = result.standardWon {
-                    Text("동일 경로 일반 설정: \(Self.commaWon(standard))원")
-                }
-                if let issue = result.standardIssue { Text(issue) }
-                if result.standardWon != nil, !result.baselineMatches, result.electricWon > 0 {
-                    Text("경로 요금 또는 요금소 목록 대조 미완료")
-                }
-                if !result.gates.isEmpty {
-                    let shown = Array(result.gates.prefix(3))
-                    Text(shown.map { gate in
-                        let name = gate.name.isEmpty ? "요금소" : gate.name
-                        if let current = gate.currentPolicyWon(at: now) {
-                            return "\(name) 약 \(Self.commaWon(current))원(정책)"
-                        }
-                        guard gate.electricWon > 0 else { return "\(name) 요금 미확인" }
-                        return "\(name) SDK \(Self.commaWon(gate.electricWon))원(요율 미확인)"
-                    }.joined(separator: " · ") + (result.gates.count > shown.count ? " 외 \(result.gates.count - shown.count)곳" : ""))
-                    .lineLimit(2)
-                }
-            } else if let issue = unavailableTollKeys[key] {
-                HStack(spacing: 7) {
-                    Text("전기차 예상 요금 미확인: \(issue.message)")
-                    if issue.transient, tollPreviewRequests < 4 {
-                        Button("다시 조회") {
-                            unavailableTollKeys.removeValue(forKey: key)
-                            tollRetrySequence += 1
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(DriveTheme.orange)
-                    }
-                }
+            if !TollPreviewRouteBasis.requiresSDKQuote(displayedFare: selectedOption.tollFare) {
+                Text("\(selectedOption.provider.label) 경로 통행료: 0원 · 전기차도 0원 (지도 기준)")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(DriveTheme.textPrimary)
             } else {
-                Text("동일 경로 전기차 예상 요금 조회 중…")
+                Text("\(selectedOption.provider.label) 경로 통행료: \(baseline)" +
+                     (selectedOption.tollPreviewBasis == .original ? " (지도 기준)" : ""))
+                if let result = configuredTolls[key] {
+                    let policy = result.policy(at: now)
+                    if let amount = policy.currentWon {
+                        Text("2027 전기차·하이패스 정책 예상: 약 \(Self.commaWon(amount))원")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(DriveTheme.textPrimary)
+                    } else {
+                        Text("현재 연도 전기차 예상 요금 미확인 · 요금소 대조 \(policy.confirmedGateCount)/\(policy.chargeCount)")
+                    }
+                    Text("카카오 SDK 원본: \(Self.commaWon(result.electricWon))원" +
+                        (policy.suspectedOldRate ? " · 2026년 요율 의심" : " · 실제 결제 아님"))
+                        .foregroundStyle(policy.suspectedOldRate ? DriveTheme.orange : DriveTheme.textSecondary)
+                    if let standard = result.standardWon {
+                        Text("동일 경로 일반 설정: \(Self.commaWon(standard))원")
+                    }
+                    if let issue = result.standardIssue { Text(issue) }
+                    if result.standardWon != nil, !result.baselineMatches, result.electricWon > 0 {
+                        Text("경로 요금 또는 요금소 목록 대조 미완료")
+                    }
+                    if !result.gates.isEmpty {
+                        let shown = Array(result.gates.prefix(3))
+                        Text(shown.map { gate in
+                            let name = gate.name.isEmpty ? "요금소" : gate.name
+                            if let current = gate.currentPolicyWon(at: now) {
+                                return "\(name) 약 \(Self.commaWon(current))원(정책)"
+                            }
+                            guard gate.electricWon > 0 else { return "\(name) 요금 미확인" }
+                            return "\(name) SDK \(Self.commaWon(gate.electricWon))원(요율 미확인)"
+                        }.joined(separator: " · ") + (result.gates.count > shown.count ? " 외 \(result.gates.count - shown.count)곳" : ""))
+                        .lineLimit(2)
+                    }
+                } else if let issue = unavailableTollKeys[key] {
+                    HStack(spacing: 7) {
+                        Text("전기차 예상 요금 미확인: \(issue.message)")
+                        if issue.transient, tollPreviewRequests < 4 {
+                            Button("다시 조회") {
+                                unavailableTollKeys.removeValue(forKey: key)
+                                tollRetrySequence += 1
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(DriveTheme.orange)
+                        }
+                    }
+                } else {
+                    Text("동일 경로 전기차 예상 요금 조회 중…")
+                }
             }
         }
         .font(.system(size: 12))
@@ -4377,6 +4382,9 @@ struct RouteCompareSheet: View {
     /// - 추천·최단 시간: 금액 줄을 표시하지 않는다(nil).
     private func tollNoticeText(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> String? {
         guard option.isFreeRoad else { return nil }
+        if option.tollPreviewBasis == .original, option.autoWaypointNote != nil {
+            return "차량 경로 통행료 미확인 (지도와 다를 수 있음)"
+        }
         guard let toll = option.tollFare else { return "자동 경유지 적용 통행료 미확인" }
         guard toll > 0 else { return nil }
         return "유료 구간 포함(약 \(Self.commaWon(toll))원) · 무료만으로는 어려워요"

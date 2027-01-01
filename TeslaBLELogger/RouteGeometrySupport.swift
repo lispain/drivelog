@@ -362,6 +362,17 @@ enum TollPreviewRouteBasis: Equatable {
     func waypoints<Stop>(original: [Stop], merged: [Stop]) -> [Stop] {
         self == .original ? original : merged
     }
+    /// Only a zero explicitly returned for the displayed route can bypass the
+    /// SDK comparison: a discount cannot reduce a zero toll further.
+    static func requiresSDKQuote(displayedFare: Int?) -> Bool {
+        displayedFare != 0
+    }
+
+    /// Missing fare on a requery is not a quote for the original route.
+    func fare(original: Int?, validated: Int?) -> Int? {
+        let amount = self == .original ? original : validated
+        return amount.flatMap { $0 >= 0 ? $0 : nil }
+    }
 }
 
 /// Policy estimate is separate from an SDK quote and never a payment record.
