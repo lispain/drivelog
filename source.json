@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/992d88c0a3ba44706cc3e514e2277a700922129d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/ddc882391a9ff62d166697a75977312e64bc6d24/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/992d88c0a3ba44706cc3e514e2277a700922129d/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/ddc882391a9ff62d166697a75977312e64bc6d24/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.50",
+          "date": "2027-01-01T23:44:42Z",
+          "size": 38689549,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 277 · ddc8823\n• test 0.8.50 (277): GPS 중복 전환 안정화 · 검증 예산 및 경로 진단",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53217191984/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.49",
           "date": "2027-01-01T10:22:23Z",
