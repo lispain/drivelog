@@ -33,6 +33,8 @@ enum NaverMapsService {
             let pointIndex: Int
             let type: Int?
             let instructions: String?
+            let distance: Double?
+            let duration: Double?
         }
         let summary: Summary
         let path: [[Double]]

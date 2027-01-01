@@ -749,6 +749,9 @@ struct DashboardView: View {
                     // 상단 단속 카메라 배너는 없앴다. 카메라 안내는 속도계 오른쪽 아래
                     // 제한속도 표지판 밑의 거리 배지로만 보여 준다.
                     destinationCard
+                        .frame(height: DashboardMetrics.destinationSlotHeight, alignment: .top)
+                    // Keep the short no-destination/loading card at the top of the
+                    // same slot, without moving the gauge or any driving overlay.
                     // 없앤 상태줄 높이(24pt)만큼을 카드 아래에 그대로 비워 둔다(0.8.25).
                     // 간격 10 + 자리 24 + 간격 10 = 예전 10 + 상태줄 24 + 10 이라
                     // 속도계·배터리·구간 카드·차선/단속/Assisted Driving 배지의 화면 Y는 예전 그대로다.
@@ -992,8 +995,9 @@ struct DashboardView: View {
     private func destinationSummaryText(_ guide: RouteGuide) -> String {
         if let final = model.autoSwitchFinalRemaining(guideDurationSec: guide.durationSec,
                                                       guideRemainingM: guide.remainingM) {
-            let approx = model.currentFinalETAIsEstimated ? "약 " : ""
-            return "\(approx)\(arrivalText(final.seconds / 60)) · \(String(format: "%.1fkm", final.meters / 1000))"
+            let prefix = final.source == .estimate ? "약 " : ""
+            let suffix = final.source == .estimate ? "" : " · \(final.source.label)"
+            return "\(prefix)\(arrivalText(final.seconds / 60)) · \(String(format: "%.1fkm", final.meters / 1000))\(suffix)"
         }
         return "\(arrivalText(guide.durationSec / 60)) 도착 · \(String(format: "%.1f km", guide.remainingM / 1000))"
     }
@@ -1567,12 +1571,9 @@ struct DashboardView: View {
 
     private func routeDestinationCard(_ destination: String, sample: VehicleSample) -> some View {
         // 경유지 자동 전환 중에는 최종 목적지 기준 남은 거리·도착 시각으로 보여 준다(0.7.182).
-        let finalRemaining: (seconds: Double, meters: Double)? = {
-            guard let minutes = sample.routeMinutesToArrival else { return nil }
-            return model.autoSwitchFinalRemaining(guideDurationSec: Double(minutes) * 60,
-                                                  guideRemainingM: (sample.routeKmToArrival ?? 0) * 1000)
-        }()
-        let approx = finalRemaining != nil && model.currentFinalETAIsEstimated ? "약 " : ""
+        let finalRemaining = model.autoSwitchFinalRemaining(guideDurationSec: (sample.routeMinutesToArrival ?? .nan) * 60,
+                                                            guideRemainingM: (sample.routeKmToArrival ?? .nan) * 1000)
+        let approx = finalRemaining?.source == .estimate ? "약 " : ""
         return HStack(alignment: .center, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1594,6 +1595,9 @@ struct DashboardView: View {
                     }
                     if let minutes = finalRemaining.map({ $0.seconds / 60 }) ?? sample.routeMinutesToArrival {
                         Text("\(approx)\(arrivalText(minutes)) 도착")
+                    }
+                    if let source = finalRemaining?.source, source != .estimate {
+                        Text(source.label)
                     }
                     // 0.7.147: 파란 목적지 카드에는 도착 배터리를 표시하지 않는다.
                     // 도착 예상 잔량은 계기판 배터리 칸을 탭해 1·2안으로 볼 수 있다.

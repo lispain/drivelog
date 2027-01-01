@@ -16,6 +16,20 @@ struct RouteGeometrySmoke {
     }
 
     static func main() {
+        let roads: [RouteGeometrySupport.RoadSpan] = [
+            .init(name: "일반", startM: 0, endM: 1000, highway: false),
+            .init(name: "간선 A", startM: 1000, endM: 7000, highway: true),
+            .init(name: "간선 A", startM: 7000, endM: 23000, highway: true),
+            .init(name: "일반", startM: 23000, endM: 24000, highway: false),
+            .init(name: "짧은 간선", startM: 24000, endM: 28000, highway: true),
+            .init(name: "일반", startM: 28000, endM: 33000, highway: false)
+        ]
+        let windows = RouteGeometrySupport.highwayAnchorWindows(roads: roads, routeLength: 33000, manualStops: [])
+        assert(windows.count == 2 && windows.first?.range == (1500...5000) && windows.last?.range == (19500...22500) && windows.first?.preferLate == false && windows.last?.preferLate == true, "Early and exit-side anchors for one long continuous motorway, not repeated sections")
+        assert(RouteGeometrySupport.highwayAnchorWindows(roads: roads, routeLength: 33000, manualStops: [3000]).count == 1,
+            "Early manual stop already protects motorway; exit anchor retained")
+        assert(RouteGeometrySupport.highwayAnchorWindows(roads: roads, routeLength: 33000, manualStops: [22000]).first?.range == (1500...5000),
+            "Late manual stop does not protect early corridor")
         let iso = ISO8601DateFormatter()
         let t2027 = iso.date(from: "2026-12-31T15:00:00Z")!
         let t2026 = iso.date(from: "2026-12-31T14:59:59Z")!

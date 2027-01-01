@@ -2,8 +2,49 @@ import Foundation
 
 @main
 struct RouteDetailSmoke {
+    static func verifyVehicleETA() {
+        typealias A = FinalETASupport.Amount
+        let first = A(seconds: 1500, meters: 33000)
+        let tail = A(seconds: 300, meters: 600)
+        let total = first.adding(tail)
+        let tesla = FinalETASupport.freshVehicle(minutes: 56, km: 33, age: 1,
+            fresh: true, targetMatches: true, sent: true)!
+        precondition(tesla == A(seconds: 3360, meters: 33000))
+        precondition(FinalETASupport.tail(sections: [first, tail], expectedCount: 2, total: total) == tail)
+        precondition(FinalETASupport.tail(sections: [first], expectedCount: 2, total: total) == nil)
+        precondition(FinalETASupport.tail(sections: [first, tail], expectedCount: 2,
+            total: A(seconds: 10, meters: 33600)) == nil)
+        let hybrid = FinalETASupport.select(vehicle: tesla, tail: tail, isFinal: false, provider: total, fallback: nil)
+        precondition(hybrid?.source == .vehicleAndMap && hybrid?.seconds == 3660 && hybrid?.meters == 33600)
+        precondition(FinalETASupport.select(vehicle: tesla, tail: nil, isFinal: true, provider: nil, fallback: nil)?.amount == tesla)
+        precondition(FinalETASupport.select(vehicle: tesla, tail: nil, isFinal: false, provider: total, fallback: nil)?.source == .map)
+        precondition(FinalETASupport.select(vehicle: nil, tail: tail, isFinal: false, provider: total, fallback: nil)?.amount == total)
+        precondition(FinalETASupport.select(vehicle: nil, tail: nil, isFinal: false, provider: nil, fallback: total)?.source == .estimate)
+        for age in [-1.0, 12.1] {
+            precondition(FinalETASupport.freshVehicle(minutes: 56, km: 33, age: age,
+                fresh: true, targetMatches: true, sent: true) == nil)
+        }
+        precondition(FinalETASupport.freshVehicle(minutes: 56, km: 33, age: 1,
+            fresh: false, targetMatches: true, sent: true) == nil)
+        precondition(FinalETASupport.freshVehicle(minutes: 56, km: 33, age: 1,
+            fresh: true, targetMatches: false, sent: true) == nil)
+        precondition(FinalETASupport.freshVehicle(minutes: 56, km: 33, age: 1,
+            fresh: true, targetMatches: true, sent: false) == nil)
+        precondition(FinalETASupport.freshVehicle(minutes: .nan, km: 33, age: 1,
+            fresh: true, targetMatches: true, sent: true) == nil)
+        let guides = [(alongM: 1000.0, amount: A(seconds: 120, meters: 1000)),
+                      (alongM: 3000.0, amount: A(seconds: 300, meters: 2000)),
+                      (alongM: 4000.0, amount: A(seconds: 180, meters: 1000))]
+        let map = A(seconds: 600, meters: 4000)
+        precondition(FinalETASupport.guideTail(guides: guides, boundaryM: 3000, routeEndM: 4000, total: map) == A(seconds: 180, meters: 1000))
+        precondition(FinalETASupport.guideTail(guides: guides, boundaryM: 2000, routeEndM: 4000, total: map) == A(seconds: 330, meters: 2000))
+        precondition(FinalETASupport.guideTail(guides: Array(guides.dropLast()), boundaryM: 1000, routeEndM: 4000, total: map) == nil)
+        precondition(FinalETASupport.guideTail(guides: Array(guides.reversed()), boundaryM: 1000, routeEndM: 4000, total: map) == nil)
+    }
+
     static func main() {
         LiveTollSmoke.run()
+        verifyVehicleETA()
         for count in 0...25 {
             let stops = Array(0..<count)
             let groups = RouteDetailSupport.chunks(stops)

@@ -483,3 +483,66 @@ enum NationalEVTollPolicy {
         return matches.count == 1
     }
 }
+
+extension RouteGeometrySupport {
+    struct RoadSpan {
+        let name: String
+        let startM: Double
+        let endM: Double
+        let highway: Bool
+    }
+
+    struct HighwayAnchorWindow: Equatable {
+        let name: String
+        let range: ClosedRange<Double>
+        let preferLate: Bool
+    }
+
+    /// A long named motorway is a route constraint even if both map providers
+    /// happen to select it. Prefer an early anchor and when needed an exit-side anchor, not
+    /// fixed-distance pins across unrelated streets. Never replace manual stops.
+    static func highwayAnchorWindows(roads: [RoadSpan], routeLength: Double,
+                                     manualStops: [Double]) -> [HighwayAnchorWindow] {
+        guard routeLength.isFinite, routeLength > 0 else { return [] }
+        var corridors: [RoadSpan] = []
+        var current: RoadSpan?
+        for road in roads.filter({ $0.startM.isFinite && $0.endM.isFinite }).sorted(by: { $0.startM < $1.startM }) {
+            guard road.startM.isFinite, road.endM.isFinite, road.startM >= 0,
+                  road.endM > road.startM, road.endM <= routeLength + 50 else { continue }
+            guard road.highway, !road.name.isEmpty else {
+                if let current { corridors.append(current) }
+                current = nil
+                continue
+            }
+            if let prior = current, prior.name == road.name,
+               road.startM <= prior.endM + 120 {
+                current = RoadSpan(name: prior.name, startM: prior.startM,
+                                   endM: max(prior.endM, road.endM), highway: true)
+            } else {
+                if let current { corridors.append(current) }
+                current = road
+            }
+        }
+        if let current { corridors.append(current) }
+        return corridors.flatMap { corridor -> [HighwayAnchorWindow] in
+            let length = corridor.endM - corridor.startM
+            guard length >= 6000 else { return [] }
+            func window(_ start: Double, _ end: Double, preferLate: Bool = false) -> HighwayAnchorWindow? {
+                let low = max(1500, start)
+                let high = min(routeLength - 1500, end)
+                guard high - low >= 200 else { return nil }
+                let range = low...high
+                guard !manualStops.contains(where: { range.contains($0) }) else { return nil }
+                return HighwayAnchorWindow(name: corridor.name, range: range, preferLate: preferLate)
+            }
+            let early = window(corridor.startM + 500, corridor.startM + min(4000, length * 0.45))
+            // A distant target can allow the car to leave the motorway and
+            // re-enter later. Preserve the chosen mainline near the planned
+            // exit as well, when a substantial corridor actually ends before
+            // the final destination. Existing pins/manual stops satisfy this.
+            let exit = length >= 12_000 && corridor.endM <= routeLength - 500
+                ? window(corridor.endM - 3500, corridor.endM - 500, preferLate: true) : nil
+            return [early, exit].compactMap { $0 }
+        }
+    }
+}

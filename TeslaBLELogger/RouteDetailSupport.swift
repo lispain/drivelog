@@ -368,3 +368,97 @@ struct LiveTollSupport {
         // A new route receives a fresh LiveTollSupport instance.
     }
 }
+
+/// ETA readings are based only on reported distances/times; never confuse a
+/// provider's complete route with the remaining part after the current stop.
+enum FinalETASupport {
+    struct Amount: Equatable {
+        let seconds: Double
+        let meters: Double
+        var valid: Bool { seconds.isFinite && seconds >= 0 && meters.isFinite && meters >= 0 }
+        static let zero = Amount(seconds: 0, meters: 0)
+        func adding(_ other: Amount) -> Amount {
+            Amount(seconds: seconds + other.seconds, meters: meters + other.meters)
+        }
+    }
+
+    enum Source: Equatable {
+        case vehicle, vehicleAndMap, map, estimate
+        var label: String {
+            switch self {
+            case .vehicle: return "차량"
+            case .vehicleAndMap: return "차량+지도"
+            case .map: return "지도"
+            case .estimate: return "약"
+            }
+        }
+    }
+    struct Result: Equatable {
+        let amount: Amount
+        let source: Source
+        var seconds: Double { amount.seconds }
+        var meters: Double { amount.meters }
+    }
+
+    static func freshVehicle(minutes: Double?, km: Double?, age: TimeInterval,
+                             fresh: Bool, targetMatches: Bool, sent: Bool) -> Amount? {
+        guard fresh, targetMatches, sent, age >= 0, age <= 12,
+              let minutes, let km else { return nil }
+        let result = Amount(seconds: minutes * 60, meters: km * 1000)
+        return result.valid ? result : nil
+    }
+
+    static func agrees(_ sum: Amount, with total: Amount) -> Bool {
+        sum.valid && total.valid
+            && abs(sum.seconds - total.seconds) <= max(3, total.seconds * 0.01)
+            && abs(sum.meters - total.meters) <= max(10, total.meters * 0.01)
+    }
+
+    static func tail(sections: [Amount], expectedCount: Int, total: Amount) -> Amount? {
+        guard expectedCount >= 1, sections.count == expectedCount,
+              sections.allSatisfy({ $0.valid }),
+              agrees(sections.reduce(.zero) { $0.adding($1) }, with: total) else { return nil }
+        return sections.dropFirst().reduce(.zero) { $0.adding($1) }
+    }
+
+    /// NAVER guide metrics are per previous guide point, in ms and meters.
+    /// Only split at a uniquely identified waypoint on that same geometry.
+    /// If it lies between guides, apportion just the containing segment.
+    static func guideTail(guides: [(alongM: Double, amount: Amount)],
+                          boundaryM: Double, routeEndM: Double, total: Amount) -> Amount? {
+        guard boundaryM.isFinite, routeEndM.isFinite, boundaryM >= 0,
+              boundaryM <= routeEndM, !guides.isEmpty,
+              guides.allSatisfy({ $0.alongM.isFinite && $0.alongM >= 0 && $0.amount.valid }),
+              zip(guides, guides.dropFirst()).allSatisfy({ $0.0.alongM <= $0.1.alongM }),
+              let last = guides.last, abs(last.alongM - routeEndM) <= 2,
+              agrees(guides.reduce(.zero) { $0.adding($1.amount) }, with: total) else { return nil }
+        var prior = 0.0
+        var result = Amount.zero
+        for guide in guides {
+            let end = guide.alongM
+            let fraction: Double
+            if end <= boundaryM { fraction = 0 }
+            else if prior >= boundaryM { fraction = 1 }
+            else if end > prior { fraction = (end - boundaryM) / (end - prior) }
+            else { return nil }
+            result = result.adding(Amount(seconds: guide.amount.seconds * fraction,
+                                          meters: guide.amount.meters * fraction))
+            prior = end
+        }
+        return result.valid ? result : nil
+    }
+
+    static func select(vehicle: Amount?, tail: Amount?, isFinal: Bool,
+                       provider: Amount?, fallback: Amount?) -> Result? {
+        if let vehicle, vehicle.valid {
+            if isFinal { return Result(amount: vehicle, source: .vehicle) }
+            if let tail, tail.valid {
+                let combined = vehicle.adding(tail)
+                if combined.valid { return Result(amount: combined, source: .vehicleAndMap) }
+            }
+        }
+        if let provider, provider.valid { return Result(amount: provider, source: .map) }
+        if let fallback, fallback.valid { return Result(amount: fallback, source: .estimate) }
+        return nil
+    }
+}

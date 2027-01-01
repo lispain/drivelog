@@ -486,6 +486,7 @@ struct ParsedRoute {
     var roadSegments: [RouteRoadSegment] = []
     // Provider-verified cumulative end positions of each ordered stop leg. Empty means ambiguous.
     var legEndsM: [Double] = []
+    var afterFirstStop: FinalETASupport.Amount? = nil
     var remainingM: Double
     var durationSec: Double
 }
@@ -508,7 +509,7 @@ final class RouteGuideService: ObservableObject {
     private var detailRestNeedsLoad = false
     private var lastHiddenProjectionAt = Date.distantPast
     private(set) var detailRemainingM: Double?
-    var onDetailResult: ((String, RouteEngine, Double, Double) -> Void)?
+    var onDetailResult: ((String, RouteEngine, Double, Double, FinalETASupport.Amount?) -> Void)?
     @Published private(set) var detailState = "최종 목적지까지 경로 조회 중…"
     private(set) var detailPlanID: String?
 
@@ -976,7 +977,7 @@ final class RouteGuideService: ObservableObject {
                 self.detailRestSnapshot = parsed
                 self.detailRestNeedsLoad = true
                 if let actualProvider {
-                    self.onDetailResult?(key, actualProvider, parsed.durationSec, parsed.remainingM)
+                    self.onDetailResult?(key, actualProvider, parsed.durationSec, parsed.remainingM, parsed.afterFirstStop)
                 }
                 self.loadDetailRestIfNeeded(apiKey: apiKey, dataGoKrKey: dataGoKrKey, exDataKey: exDataKey)
             } else if RouteGuideService.finalDetail.detailPlanID == nil {
@@ -1116,10 +1117,18 @@ final class RouteGuideService: ObservableObject {
         let remaining = (summary["distance"] as? NSNumber)?.doubleValue ?? polyline.totalM
         let duration = (summary["duration"] as? NSNumber)?.doubleValue ?? 0
         guard remaining.isFinite, remaining >= 0, duration.isFinite, duration >= 0 else { return nil }
+        let sectionMetrics = sections.compactMap { section -> FinalETASupport.Amount? in
+            guard let seconds = (section["duration"] as? NSNumber)?.doubleValue,
+                  let meters = (section["distance"] as? NSNumber)?.doubleValue else { return nil }
+            return FinalETASupport.Amount(seconds: seconds, meters: meters)
+        }
+        let tail = sectionMetrics.count == sections.count
+            ? FinalETASupport.tail(sections: sectionMetrics, expectedCount: waypoints.count + 1,
+                total: .init(seconds: duration, meters: remaining)) : nil
         return ParsedRoute(polyline: polyline, steps: resolved, restPoints: restPoints,
                            roadSegments: roadSegments,
                            legEndsM: sectionEnds.count == waypoints.count + 1 ? sectionEnds : [],
-                           remainingM: remaining, durationSec: duration)
+                           afterFirstStop: tail, remainingM: remaining, durationSec: duration)
     }
 
     /// 네이버 경로 상세(0.8.30). ETA와 같은 제공자로 조회해 두 화면 경로가 어긋나지 않게 한다.
@@ -1199,11 +1208,24 @@ final class RouteGuideService: ObservableObject {
             roadSegments.append(RouteRoadSegment(name: section.name,
                 startAlongM: alongByIndex[section.pointIndex], endAlongM: alongByIndex[endIndex]))
         }
+        let total = FinalETASupport.Amount(seconds: route.summary.duration / 1000,
+                                           meters: route.summary.distance)
+        let rawGuides = route.guide ?? []
+        let metricGuides = rawGuides.compactMap { guide -> (alongM: Double, amount: FinalETASupport.Amount)? in
+            guard alongByIndex.indices.contains(guide.pointIndex),
+                  let duration = guide.duration, let distance = guide.distance else { return nil }
+            return (alongByIndex[guide.pointIndex], .init(seconds: duration / 1000, meters: distance))
+        }
+        let tail: FinalETASupport.Amount?
+        if waypoints.isEmpty { tail = .zero }
+        else if !ambiguousBoundary, metricGuides.count == rawGuides.count, let boundary = orderedEnds.first {
+            tail = FinalETASupport.guideTail(guides: metricGuides, boundaryM: boundary,
+                routeEndM: polyline.totalM, total: total)
+        } else { tail = nil }
         return ParsedRoute(polyline: polyline, steps: steps, restPoints: restPoints,
                            roadSegments: roadSegments,
                            legEndsM: ambiguousBoundary ? [] : orderedEnds,
-                           remainingM: route.summary.distance,
-                           durationSec: route.summary.duration / 1000)
+                           afterFirstStop: tail, remainingM: total.meters, durationSec: total.seconds)
     }
 
     /// Include all remaining stops in order, using the provider's multi-waypoint
@@ -1220,6 +1242,7 @@ final class RouteGuideService: ObservableObject {
         var combinedRoads: [RouteRoadSegment] = []
         var combinedEnds: [Double] = []
         var validLegs = true
+        var afterFirstStop: FinalETASupport.Amount?
         var remaining = 0.0
         var duration = 0.0
         var offset = 0.0
@@ -1255,13 +1278,18 @@ final class RouteGuideService: ObservableObject {
             offset += leg.polyline.totalM
             remaining += leg.remainingM
             duration += leg.durationSec
+            if index == 0 { afterFirstStop = leg.afterFirstStop }
+            else if let tail = afterFirstStop {
+                afterFirstStop = tail.adding(.init(seconds: leg.durationSec, meters: leg.remainingM))
+            }
             origin = (lat: end.latitude, lon: end.longitude)
         }
         combined.rebuild()
         guard !combined.isEmpty, remaining.isFinite, remaining >= 0,
               duration.isFinite, duration >= 0 else { return nil }
         return ParsedRoute(polyline: combined, steps: combinedSteps, restPoints: combinedRest,
-            roadSegments: combinedRoads, legEndsM: validLegs ? combinedEnds : [], remainingM: remaining, durationSec: duration)
+            roadSegments: combinedRoads, legEndsM: validLegs ? combinedEnds : [],
+            afterFirstStop: afterFirstStop, remainingM: remaining, durationSec: duration)
     }
 
     // MARK: 화면용 값 만들기

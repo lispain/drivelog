@@ -493,29 +493,57 @@ final class AppModel: ObservableObject {
         return total * 1.25
     }
 
-    /// 경유지 자동 전환이 켜진 경로에서 최종 목적지까지 남은 (예상 시간 초, 예상 거리 m).
-    /// - 선택한 경로 제공자의 길찾기 ETA(5분마다 갱신)가 이번 경로·정차지 단계의 것이고 아직 신선하면 그 값을 쓰고,
-    ///   받은 시각 이후 경과한 시간만큼 남은 시간·거리를 줄여 보여 준다.
-    /// - 실측 ETA가 없거나 오래됐으면(네트워크 실패·키 없음·오프라인) 현재 정차지까지 남은 값(guide)에
-    ///   남은 구간 직선거리×1.25 추정치를 더해 fallback한다.
-    /// 자동 전환이 아니거나 최종 목적지면 nil.
-    func autoSwitchFinalRemaining(guideDurationSec: Double, guideRemainingM: Double) -> (seconds: Double, meters: Double)? {
-        guard routeQueueVisible, hasActiveRoute, routeAutoSwitch else { return nil }
-        if let eta = currentFinalDestinationETA() {
-            let remaining = max(0, eta.etaDate.timeIntervalSinceNow)
+    /// A fresh car estimate must describe the current transmitted stop, not a
+    /// carried BLE sample, previous pin, or an unrelated car navigation target.
+    private func currentVehicleETA(now: Date) -> FinalETASupport.Amount? {
+        guard routeStops.indices.contains(routeIndex), let sample = lastSample,
+              let raw = sample.routeDestination, service.status == .connected,
+              !isSendingDestination else { return nil }
+        let target = PlaceNameNormalizer.normalized(raw)
+        let stop = routeStops[routeIndex].place
+        let names = [stop.name, stop.roadAddress, stop.lotAddress].map(PlaceNameNormalizer.normalized)
+        let matches = !target.isEmpty && names.contains(target)
+            && !routeStops.enumerated().contains(where: { index, other in
+                guard index != routeIndex else { return false }
+                let place = other.place
+                return [place.name, place.roadAddress, place.lotAddress]
+                    .map(PlaceNameNormalizer.normalized).contains(target)
+            })
+        let sentAfter = lastRouteSendAttemptAt.map { sample.date >= $0 } ?? true
+        return FinalETASupport.freshVehicle(minutes: sample.routeMinutesToArrival,
+            km: sample.routeKmToArrival, age: now.timeIntervalSince(sample.date),
+            fresh: sample.driveStateFresh, targetMatches: matches,
+            sent: routeCurrentSent && sentAfter)
+    }
+
+    /// Prefer current-stop Tesla ETA + only the subsequent provider legs.
+    /// The map-only and explicitly approximate fallbacks are independent.
+    func autoSwitchFinalRemaining(guideDurationSec: Double, guideRemainingM: Double) -> FinalETASupport.Result? {
+        guard routeQueueVisible, routeAutoSwitch, routeStops.count > 1,
+              routeStops.indices.contains(routeIndex) else { return nil }
+        let now = Date()
+        let vehicle = currentVehicleETA(now: now)
+        let isFinal = routeIndex == routeStops.count - 1
+        let eta = currentFinalDestinationETA(now: now)
+        var mapAmount: FinalETASupport.Amount?
+        if let eta {
+            let remaining = max(0, eta.etaDate.timeIntervalSince(now))
             let ratio = eta.durationSeconds > 0 ? min(1.0, remaining / eta.durationSeconds) : 0
             let cached = RouteGuideService.finalDetail
-            // The distance and the maneuver list derive from the same provider response.
-            // While hidden, the service projects current position for this cheap summary.
             let routeDistance = cached.detailPlanID == eta.requestKey ? cached.detailRemainingM : nil
-            return (remaining, routeDistance ?? eta.distanceMeters * ratio)
+            mapAmount = .init(seconds: remaining, meters: routeDistance ?? eta.distanceMeters * ratio)
         }
-        guard let afterM = autoSwitchAfterCurrentDistanceM else { return nil }
-        let duration = max(0, guideDurationSec)
-        let meters = max(0, guideRemainingM)
-        var speedMps = (duration > 1 && meters > 10) ? meters / duration : 60 / 3.6
-        speedMps = min(max(speedMps, 5), 35)
-        return (duration + afterM / speedMps, meters + afterM)
+        var fallback: FinalETASupport.Amount?
+        if let afterM = autoSwitchAfterCurrentDistanceM,
+           vehicle != nil || (guideDurationSec.isFinite && guideRemainingM.isFinite) {
+            let duration = vehicle?.seconds ?? max(0, guideDurationSec)
+            let meters = vehicle?.meters ?? max(0, guideRemainingM)
+            var speedMps = (duration > 1 && meters > 10) ? meters / duration : 60 / 3.6
+            speedMps = min(max(speedMps, 5), 35)
+            fallback = .init(seconds: duration + afterM / speedMps, meters: meters + afterM)
+        }
+        return FinalETASupport.select(vehicle: vehicle, tail: eta?.afterFirstStop,
+            isFinal: isFinal, provider: mapAmount, fallback: fallback)
     }
 
     // MARK: 최종 목적지 ETA (선택 경로 제공자, 5분 주기)
@@ -527,6 +555,7 @@ final class AppModel: ObservableObject {
         var fetchedAt: Date
         var durationSeconds: Double
         var distanceMeters: Double
+        var afterFirstStop: FinalETASupport.Amount?
         /// 조회 시각 기준 최종 도착 예정 시각. 갱신 사이에는 이 시각을 그대로 보여 준다.
         var etaDate: Date
     }
@@ -559,9 +588,6 @@ final class AppModel: ObservableObject {
         return age >= 0 && age < Self.finalETAValidSeconds ? eta : nil
     }
 
-    /// The straight-line fallback is approximate, not a provider-returned ETA.
-    var currentFinalETAIsEstimated: Bool { currentFinalDestinationETA() == nil }
-
     private func clearFinalDestinationETA() {
         finalETAKey = nil
         let detail = RouteGuideService.finalDetail
@@ -591,15 +617,21 @@ final class AppModel: ObservableObject {
             course: course, detailPlan: plan, naver: naverCredentials)
     }
 
-    private func acceptFinalDetailETA(key: String, provider: RouteEngine, duration: Double, distance: Double) {
+    private func acceptFinalDetailETA(key: String, provider: RouteEngine, duration: Double, distance: Double,
+                                      afterFirstStop: FinalETASupport.Amount?) {
         guard currentFinalETARequestKey == key, finalETAKey == key,
               routeProvider.map({ $0 == provider }) ?? true,
               duration.isFinite, duration >= 0, distance.isFinite, distance >= 0 else { return }
         let fetchedAt = Date()
         let eta = FinalDestinationETA(requestKey: key, provider: provider, fetchedAt: fetchedAt,
                                       durationSeconds: duration, distanceMeters: distance,
+                                      afterFirstStop: afterFirstStop,
                                       etaDate: fetchedAt.addingTimeInterval(duration))
         finalDestinationETA = eta
+        if let car = currentVehicleETA(now: fetchedAt), let tail = afterFirstStop,
+           car.valid, tail.valid {
+            appendLog("진단: 최종 ETA 차량 현재 구간 \(Int((car.seconds / 60).rounded()))분 + 지도 후속 구간 \(Int((tail.seconds / 60).rounded()))분")
+        }
         let priorityLabel = Self.finalETAPriorityLabel(routePriority, provider: provider)
         appendLog("진단: 최종 목적지 ETA · \(provider.label) 길찾기(\(priorityLabel)) · \(Self.kmText(distance)) · \(Int((duration / 60).rounded()))분 · \(Self.etaClockFormatter.string(from: eta.etaDate)) 도착")
     }
@@ -1082,8 +1114,9 @@ final class AppModel: ObservableObject {
         recorder.vehicleName = vehicleName
         let finalDetail = RouteGuideService.finalDetail
         finalDetail.onLog = { [weak self] line in self?.appendLog(line) }
-        finalDetail.onDetailResult = { [weak self] key, provider, duration, distance in
-            self?.acceptFinalDetailETA(key: key, provider: provider, duration: duration, distance: distance)
+        finalDetail.onDetailResult = { [weak self] key, provider, duration, distance, afterFirstStop in
+            self?.acceptFinalDetailETA(key: key, provider: provider, duration: duration, distance: distance,
+                                       afterFirstStop: afterFirstStop)
         }
 
         // 로그북·드라이브 상태가 바뀌면 이 모델을 보고 있는 화면도 다시 그린다.

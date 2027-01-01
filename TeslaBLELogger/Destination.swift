@@ -2950,30 +2950,85 @@ enum KakaoRecommendedRoutePlanner {
         var candidateSets: [[AutoWaypointCandidate]] = []
         var candidateNote = ""
         var branchRequirementCount = 0
+        let highwayWindows = RouteGeometrySupport.highwayAnchorWindows(
+            roads: base.roads.map { .init(name: $0.name, startM: $0.startM, endM: $0.endM,
+                                         highway: isHighwayRoad($0.name)) },
+            routeLength: base.points.last?.alongM ?? base.distanceM,
+            manualStops: base.sectionBoundsM)
 
         if !others.isEmpty {
             let branchPlan = divergentCandidateSets(in: base, others: others,
                                                    capAuto: capAuto, context: context)
             candidateSets = branchPlan.sets
             branchRequirementCount = branchPlan.requirementCount
-            guard !candidateSets.isEmpty else {
-                return OptionOutcome(option: plainOption(base: base, priority: priority,
-                                        manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
-                                        note: "분기 구분 가능한 안전 경유지 없음 · 차량 경로 다를 수 있음"),
-                    diagnostic: "\(priority) 분기 구분 가능한 안전 경유지 없음")
+            if candidateSets.isEmpty {
+                guard !highwayWindows.isEmpty else {
+                    return OptionOutcome(option: plainOption(base: base, priority: priority,
+                                            manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                            note: "분기 구분 가능한 안전 경유지 없음 · 차량 경로 다를 수 있음"),
+                        diagnostic: "\(priority) 분기 구분 가능한 안전 경유지 없음")
+                }
+                candidateSets = [[]]
             }
             candidateNote = "갈라진 구간 후보 \(candidateSets.first?.count ?? 0)곳"
         } else if !hasComparison {
-            return OptionOutcome(
-                option: plainOption(base: base, priority: priority,
-                                    manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
-                                    note: priority == "FREE" ? "비교 불가 · 자동 경유지 없음 · 미검증 · 무료 경로 미확인" : "비교 불가 · 자동 경유지 없음 · 미검증"),
-                diagnostic: "\(priority) 비교 불가 · 자동 경유지 없음 · 미검증")
+            guard !highwayWindows.isEmpty else {
+                return OptionOutcome(
+                    option: plainOption(base: base, priority: priority,
+                                        manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
+                                        note: priority == "FREE" ? "비교 불가 · 자동 경유지 없음 · 미검증 · 무료 경로 미확인" : "비교 불가 · 자동 경유지 없음 · 미검증"),
+                    diagnostic: "\(priority) 비교 불가 · 자동 경유지 없음 · 미검증")
+            }
+            candidateSets = [[]]
+            candidateNote = "다른 지도 경로 비교 불가 · 주요 도로 보호"
         } else {
             // Known alternatives agree; check the ordinary route without automatic pins.
             // FREE must succeed WITHOUT avoid=toll rather than assuming that a free-route request proves it.
             candidateSets = [[]]
             candidateNote = "동일 경로 · 자동 경유지 0곳 재검증"
+        }
+
+        // Preserve branch coverage and add mainline anchors at entry/exit only
+        // if there is no qualifying existing/manual pin in a long named corridor.
+        // Use a distinct requirement ID so minimization cannot remove it.
+        if !highwayWindows.isEmpty {
+            let requirementBase = branchRequirementCount
+            let samples = RouteGeometrySupport.sampled(base.points, step: 80)
+            candidateSets = candidateSets.map { existing in
+                var pins = existing
+                for (offset, window) in highwayWindows.enumerated() {
+                    let requirement = requirementBase + offset
+                    if let index = pins.firstIndex(where: {
+                        window.range.contains($0.alongM) && $0.road == window.name
+                    }) {
+                        pins[index].branchRequirementIDs.append(requirement)
+                        continue
+                    }
+                    guard pins.count < capAuto else { continue }
+                    let eligible = samples.filter { point in
+                        let along = point.alongM
+                        guard window.range.contains(along),
+                              roadName(in: base, at: along - 150) == window.name,
+                              roadName(in: base, at: along) == window.name,
+                              roadName(in: base, at: along + 150) == window.name,
+                              !base.guideAlongM.contains(where: { abs($0 - along) < relaxedGuideAvoidM }),
+                              !base.sectionBoundsM.contains(where: { abs($0 - along) < relaxedGuideAvoidM }),
+                              pins.allSatisfy({ abs($0.alongM - along) >= max(180, ($0.branchRadiusM ?? $0.switchKm * 1000) + 150) }),
+                              let before = pointAt(in: base, alongM: along - 150),
+                              let after = pointAt(in: base, alongM: along + 150) else { return false }
+                        return bearingChange(before: before, mid: (point.lat, point.lon), after: after) <= 20
+                    }
+                    guard let point = (window.preferLate ? eligible.last : eligible.first) else { continue }
+                    let desired = appliedDesiredKm(highway: true, context: context)
+                    pins.append(AutoWaypointCandidate(alongM: point.alongM, lat: point.lat,
+                        lon: point.lon, road: window.name, desiredSwitchKm: desired,
+                        switchKm: desired, highway: true, branchRadiusM: 50,
+                        branchRequirementIDs: [requirement]))
+                }
+                return pins.sorted { $0.alongM < $1.alongM }
+            }
+            branchRequirementCount += highwayWindows.count
+            candidateNote += " · 고속화도로 주요 구간 보호 \(highwayWindows.count)구간"
         }
 
         var attempts = 0
@@ -3111,18 +3166,18 @@ enum KakaoRecommendedRoutePlanner {
                     var plain = plainOption(base: checkRoute, priority: priority,
                                           manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
                                           note: "")
-                    plain.autoWaypointNote = nil
+                    plain.autoWaypointNote = branchRequirementCount == 0 && hasComparison ? nil : "분기·고속화도로 경유지 일부 미확인 · 차량 경로 다를 수 있음"
                     plain.tollFare = checkRoute.tollFare
                     return OptionOutcome(option: plain,
                         diagnostic: "\(priority) 자동 경유지 0곳 · 일반 경로 재검증 성공")
                 }
-                let coverageIncomplete = Set(chosen.flatMap(\.branchRequirementIDs)).count < branchRequirementCount
+                let coverageIncomplete = !hasComparison || Set(chosen.flatMap(\.branchRequirementIDs)).count < branchRequirementCount
                 guard let builtOption = buildWaypointOption(chosen: chosen, base: base, displayRoute: checkRoute,
                                                             priority: priority, manualWaypoints: manualWaypoints,
                                                             totalCap: totalCap, autoSwitchKm: autoSwitchKm,
                                                             branchRequirementCount: branchRequirementCount,
                                                             tollFare: checkRoute.tollFare ?? (priority == "FREE" ? nil : base.tollFare),
-                                                            note: coverageIncomplete ? "일부 분기 구분 미확인 · 차량 경로 다를 수 있음" : nil)
+                                                            note: coverageIncomplete ? "일부 분기·주요 도로 미확인 · 차량 경로 다를 수 있음" : nil)
                 else {
                     failureNotes.append("\(chosen.count)곳 경유지 삽입 실패")
                     break validation

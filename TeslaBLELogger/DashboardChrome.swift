@@ -37,6 +37,11 @@ enum DashboardMetrics {
     static let destinationBarContentHeight: CGFloat = 24
     /// 하단 바 세로 패딩(11 + 11). 0.7.142에서 프레임을 안쪽에만 적용한다.
     static let destinationBarPadding: CGFloat = 11
+    /// Reserve the exact guided-card height for empty/loading/BLE-only cards.
+    static var destinationSlotHeight: CGFloat {
+        destinationBlueContentHeight + destinationBluePaddingTop + destinationBluePaddingBottom
+            + destinationBarContentHeight + destinationBarPadding * 2
+    }
 }
 
 // MARK: - 상단 상태줄 자리 (0.8.25)
@@ -194,7 +199,8 @@ struct DashboardDestinationCardView: View {
                     .foregroundStyle(Color.white)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.72)
+                    .fixedSize(horizontal: !compactSummary, vertical: false)
                     .layoutPriority(1)
             }
             .padding(.horizontal, 14)

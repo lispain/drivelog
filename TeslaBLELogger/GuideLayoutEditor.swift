@@ -995,6 +995,7 @@ private struct GuideEditorDashboardBackdrop: View {
             // 없앤 상태줄 높이(24pt)만큼을 카드 아래에 그대로 둬서, 게이지와 그 게이지 기준으로
             // 잡는 단속 아이콘·Assisted Driving 배치의 편집기 좌표가 실사용과 1pt도 어긋나지 않는다.
             destinationCard
+                .frame(height: DashboardMetrics.destinationSlotHeight, alignment: .top)
             DashboardStatusLineSpacer()
             VStack(spacing: DashboardMetrics.sectionSpacing) {
                 gauge
