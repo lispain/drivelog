@@ -241,6 +241,10 @@ final class AppModel: ObservableObject {
     private var branchHandoffHeldKey: String?
     private var branchHandoffReason = "대기"
     private var branchHandoffTracker = BranchHandoffCorridor.Tracker()
+    private var handoffDiagAt: Date?
+    private var handoffDiagReason: String?
+    private var selectedRouteAdherence: RouteGeometrySupport.PreviewAdherence?
+    private var selectedRouteAdherenceAt: Date?
     /// 미전송 정차지 자동 재시도 상태(0.7.180). 같은 정차지는 차량이 연결(.connected)돼
     /// 있을 때만, 실패 후 20초 간격으로 최대 2회까지만 자동 재시도한다.
     private var routeRetryKey: String?
@@ -369,6 +373,10 @@ final class AppModel: ObservableObject {
         branchHandoffHeldKey = nil
         branchHandoffReason = "대기"
         branchHandoffTracker.reset()
+        handoffDiagAt = nil
+        handoffDiagReason = nil
+        selectedRouteAdherence = nil
+        selectedRouteAdherenceAt = nil
         if routeQueueVisible { routeQueueVisible = false }
     }
 
@@ -1806,7 +1814,8 @@ final class AppModel: ObservableObject {
                    autoSwitchKm: Double = DriveSettings.waypointAutoSwitchKm,
                    autoSwitchKmPerStop: [Double]? = nil,
                    priority: String = "RECOMMEND",
-                   provider: RouteEngine? = nil) {
+                   provider: RouteEngine? = nil,
+                   selectedPreview: [CLLocationCoordinate2D]? = nil) {
         // New routes cannot silently transmit unverifiable generated pins.
         // Existing active/restored routes keep their explicit manual controls.
         if waypoints.contains(where: { stop in
@@ -1841,6 +1850,10 @@ final class AppModel: ObservableObject {
         }
         routeGroupId = UUID()
         resetRouteRuntimeEvidence()
+        if let selectedPreview, selectedPreview.count <= 50_000 {
+            selectedRouteAdherence = RouteGeometrySupport.PreviewAdherence(
+                selectedPreview.map { (lat: $0.latitude, lon: $0.longitude, alongM: 0.0) })
+        }
         routeUserRequestedAt = Date()
         routePlanRevision = 0
         routeRestFacilities = [:]
@@ -1926,8 +1939,8 @@ final class AppModel: ObservableObject {
         if branchHandoffHeldKey != key {
             branchHandoffHeldKey = key
             branchHandoffReason = reason + " · 수동 전환"
-            branchHandoffTracker.reset()
-            appendLog("진단: 자동 핀 전환 보류 · \(reason) · 남은 경유지 보존")
+            branchHandoffTracker.invalidate()
+            appendLog("진단: 자동 핀 전환 보류 · \(reason) · 현재 핀이 차량 목적지로 남을 수 있음 · 정차 후 수동 전환")
             updateActiveRouteText()
         }
         return true
@@ -1945,14 +1958,14 @@ final class AppModel: ObservableObject {
             return "조기 전환 미검증 · 수동 전환"
         }
         if let held = branchHandoffHeldKey, held == currentHandoffKey {
-            return "자동 전환 보류 · 수동 전환"
+            return "자동 전환 보류 · 핀 잔류 가능"
         }
         if let fix = lastPhoneLocation,
            Date().timeIntervalSince(fix.timestamp) >= -0.5,
            Date().timeIntervalSince(fix.timestamp) <= 3 {
             let meters = fix.distance(from: CLLocation(latitude: stop.place.latitude, longitude: stop.place.longitude))
             if BranchHandoffCorridor.isDirectlyTooClose(meters, accuracyM: fix.horizontalAccuracy, minimumM: minimum) {
-                return "직선거리 부족 · 자동 전환 보류"
+                return routeCurrentSent ? "자동 전환 보류 · 핀 잔류 가능" : "직선거리 부족 · 자동 전환 보류"
             }
         }
         return nil
@@ -2045,6 +2058,9 @@ final class AppModel: ObservableObject {
         routeStops.insert(inserted, at: insertionIndex)
         routeRestFacilities[inserted.id] = proposal.facilityID
         routePlanRevision += 1
+        // The original preview is no longer the same selected route.
+        selectedRouteAdherence = nil
+        selectedRouteAdherenceAt = nil
         if atCurrent {
             routeGeneration += 1
             routeCurrentSent = false
@@ -2330,11 +2346,33 @@ final class AppModel: ObservableObject {
     /// 어느 한쪽이 멈춰도(BLE 공백, 백그라운드 위치 정지) 판정이 이어진다.
     /// 일괄 전송 모드(자동 전환 꺼짐)에서는 BLE 재전송 없이 앱 안내만 다음 정차지로 넘긴다.
     private func checkAutoSwitch(location: CLLocation, source: String) {
-        guard hasActiveRoute, routeQueueAutomationAllowed else { return }
+        guard hasActiveRoute, routeQueueAutomationAllowed else {
+            branchHandoffTracker.invalidate()
+            return
+        }
         let current = routeStops[routeIndex]
+        if routeAutoSwitch, current.isAutoRouteWaypoint == true {
+            let now = Date()
+            if service.status != .connected || (lastSample.map({
+                !$0.gearFresh || !$0.driveStateFresh || $0.gear != .drive ||
+                !(0...5.0).contains(now.timeIntervalSince($0.date)) ||
+                !($0.speedKmh.map { $0.isFinite && $0 >= 5 } ?? false) ||
+                !($0.routeDestination.map { exactCurrentVehicleTargetMatches($0) } ?? false)
+            }) ?? true) {
+                branchHandoffTracker.invalidate()
+            }
+        }
         let meters = location.distance(from: CLLocation(
             latitude: current.place.latitude, longitude: current.place.longitude))
         updateActiveRouteText()
+        if source == "폰GPS", routeCurrentSent, let adherence = selectedRouteAdherence,
+           let sample = lastSample, sample.gear == .drive, sample.gearFresh, sample.driveStateFresh,
+           (sample.speedKmh ?? 0) >= 5, (0...5).contains(Date().timeIntervalSince(sample.date)),
+           (-0.5...3).contains(Date().timeIntervalSince(location.timestamp)),
+           selectedRouteAdherenceAt.map({ Date().timeIntervalSince($0) >= 30 }) ?? true {
+            selectedRouteAdherenceAt = Date()
+            appendLog("진단: 핀 사이 경로 관찰 · 단계 \(routeIndex + 1)/\(routeStops.count) · \(adherence.observation(lat: location.coordinate.latitude, lon: location.coordinate.longitude, accuracy: location.horizontalAccuracy))")
+        }
         // 자동 핀은 설정된 조기 창(최대 5km)부터 상태를 남기되 과도한 로그는 금지.
         let logRange = current.isAutoRouteWaypoint == true && routeAutoSwitch
             ? max(3_000, current.branchHandoffCorridor?.policyMaximumM ?? 5_000) : 3_000
@@ -2347,7 +2385,10 @@ final class AppModel: ObservableObject {
             let criterion = autoPin ? (minimum.map { "최소거리=\(Self.kmText($0))" } ?? "자동 미검증") : "근접기준=\(Self.kmText(currentSwitchMeters))"
             appendLog("진단: 경유 자동전환 판정 · 경유지까지 \(Int(meters))m · 출처=\(source) · 자동=\(routeAutoSwitch) · 전송중=\(isSendingDestination) · 현재전송됨=\(routeCurrentSent) · 정확도=\(Int(location.horizontalAccuracy))m · \(criterion) · 조기=\(early) · 판정=\(autoPin ? branchHandoffReason : "일반")")
         }
-        guard routeCurrentSent, !isSendingDestination else { return }
+        guard routeCurrentSent, !isSendingDestination else {
+            branchHandoffTracker.invalidate()
+            return
+        }
         if routeAutoSwitch, routeRestFacilities[current.id] != nil {
             // No radius-based early handoff while passing a rest area on the mainline.
             let now = Date()
@@ -2370,7 +2411,13 @@ final class AppModel: ObservableObject {
             return
         }
         // 정확도가 너무 낮으면 엉뚱한 위치로 조기 전환할 수 있어 건너뛴다.
-        guard BLELocationFix.usable(age: Date().timeIntervalSince(location.timestamp), accuracy: location.horizontalAccuracy, maxAge: 5) else { return }
+        guard BLELocationFix.usable(age: Date().timeIntervalSince(location.timestamp), accuracy: location.horizontalAccuracy, maxAge: 5) else {
+            if current.isAutoRouteWaypoint == true, source == "폰GPS" || source == "타이머" {
+                branchHandoffTracker.invalidate()
+                branchHandoffReason = "폰 GPS 오래됨/부정확 · 초기화"
+            }
+            return
+        }
         if !routeAutoSwitch {
             // 일괄 전송 모드: 현재 정차지 150m 이내 진입 시 차량에 다시 보내지 않고
             // 앱 routeIndex만 다음 정차지로 넘겨 TBT·단속 안내·상태 표시를 차량 내비와 맞춘다.
@@ -2408,62 +2455,73 @@ final class AppModel: ObservableObject {
             branchHandoffTracker.reset()
         }
         let now = Date()
+        var roadEvidence: (matched: Bool, receiptOffset: Double?, receiptAge: Double?, distance: Double?)?
+        defer {
+            let maximum = current.branchHandoffCorridor?.policyMaximumM ?? 5_000
+            if meters.isFinite, meters <= maximum,
+               handoffDiagAt.map({ now.timeIntervalSince($0) >= (handoffDiagReason == branchHandoffReason ? 30 : 3) }) ?? true {
+                handoffDiagAt = now
+                handoffDiagReason = branchHandoffReason
+                func number(_ value: Double?) -> String {
+                    guard let value, value.isFinite else { return "-" }
+                    return String(format: "%.1f", value)
+                }
+                appendLog("진단: 자동 핀 증거 · 출처=\(source) · GPS나이=\(number(now.timeIntervalSince(location.timestamp)))초 · SDK수신나이=\(number(roadEvidence?.receiptAge))초 · SDK수신-GPS시각=\(number(roadEvidence?.receiptOffset))초 · SDK거리=\(number(roadEvidence?.distance))m · 판정=\(branchHandoffReason)")
+            }
+        }
         guard let corridor = current.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
               let minimum = corridor.minimumAheadM, let maximum = corridor.policyMaximumM,
               corridor.matchesPin(lat: current.place.latitude, lon: current.place.longitude) else {
             branchHandoffReason = "조기 구간 미검증 · 수동 전환"
-            branchHandoffTracker.reset()
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
             return false
         }
         guard meters.isFinite, location.horizontalAccuracy > 0, location.horizontalAccuracy <= 15,
               now.timeIntervalSince(location.timestamp) >= -0.5, now.timeIntervalSince(location.timestamp) <= 3 else {
             branchHandoffReason = "신선한 폰 GPS 확인 대기"
-            branchHandoffTracker.reset()
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
             return false
         }
         // Do not latch on direct distance alone: a winding approach may
         // initially pass near the pin and later enter its verified window.
         // The strict distance gate still prohibits a late automatic send.
         guard branchHandoffHeldKey != key else {
-            branchHandoffTracker.reset()
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
             return false
         }
         guard BranchHandoffCorridor.distanceAllowsHandoff(meters, accuracyM: location.horizontalAccuracy,
                                                             minimumM: minimum, maximumM: maximum) else {
-            branchHandoffReason = BranchHandoffCorridor.isDirectlyTooClose(meters, accuracyM: location.horizontalAccuracy, minimumM: minimum) ? "직선거리 부족 · 자동 보류" : "자동 거리 범위 밖"
-            branchHandoffTracker.reset()
+            branchHandoffReason = BranchHandoffCorridor.isDirectlyTooClose(meters, accuracyM: location.horizontalAccuracy, minimumM: minimum) ? "직선거리 부족 · 핀 잔류 가능 · 정차 후 수동 전환" : "자동 거리 범위 밖"
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
             return false
         }
         guard routeCurrentSent, !isSendingDestination, service.status == .connected,
               let sample = lastSample, sample.driveStateFresh, sample.gearFresh, sample.gear == .drive,
               let speed = sample.speedKmh, speed.isFinite, speed >= 5,
               now.timeIntervalSince(sample.date) >= 0, now.timeIntervalSince(sample.date) <= 5 else {
-            branchHandoffReason = "신선한 차량 주행 정보 대기"
-            branchHandoffTracker.reset()
+            branchHandoffReason = "신선한 차량 주행 정보 대기 · 초기화"
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
             return false
         }
         guard let target = sample.routeDestination, exactCurrentVehicleTargetMatches(target),
               lastRouteSendAttemptAt.map({ sample.date >= $0 && location.timestamp >= $0 }) ?? true else {
-            branchHandoffReason = "현재 차량 목적지 확인 대기"
-            branchHandoffTracker.reset()
+            branchHandoffReason = "현재 차량 목적지 확인 대기 · 초기화"
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
             return false
         }
         let lat = location.coordinate.latitude, lon = location.coordinate.longitude
         let course: Double? = location.course >= 0 && location.course < 360
             && location.courseAccuracy >= 0 && location.courseAccuracy <= 30 ? location.course : nil
-        let roadMatches = corridor.requiredRoadName.map {
-            KakaoSafetyService.shared.corroboratesHandoffRoad($0, lat: lat, lon: lon, now: now)
-        } ?? true
-        guard roadMatches else {
-            branchHandoffReason = "현재 도로명/위치 대조 미확인"
-            branchHandoffTracker.reset()
-            return false
+        roadEvidence = corridor.requiredRoadName.map {
+            KakaoSafetyService.shared.handoffRoadEvidence($0, lat: lat, lon: lon, gpsTimestamp: location.timestamp, now: now)
         }
         let fix = BranchHandoffCorridor.Fix(lat: lat, lon: lon, accuracyM: location.horizontalAccuracy,
                                           timestamp: location.timestamp, course: course)
+        // Do not reset on an SDK mismatch before Tracker's duplicate guard.
+        // Fresh checks still require the exact named road + 25m corroboration.
         let confirmed = branchHandoffTracker.observe(fix, corridor: corridor, now: now,
-                                                        maximumAheadM: maximum, roadMatches: roadMatches)
-        branchHandoffReason = confirmed ? "진입/진행방향 확인 완료" : "검증 접근 구간/서로 다른 전방 GPS 확인 대기"
+                                                        maximumAheadM: maximum, roadMatches: roadEvidence?.matched ?? true)
+        branchHandoffReason = branchHandoffTracker.decision
         return confirmed
     }
 

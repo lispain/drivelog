@@ -117,6 +117,32 @@ enum RouteGeometrySupport {
         }
     }
 
+    /// RAM-only comparison against the selected preview, never evidence for a
+    /// vehicle command. Near a line does not identify a road or lane.
+    struct PreviewAdherence {
+        private let origin: Point
+        private let index: SegmentIndex
+        init?(_ points: [Point]) {
+            guard points.count >= 2, points.count <= 50_000,
+                  let first = points.first, points.allSatisfy(RouteGeometrySupport.valid) else { return nil }
+            origin = first
+            let scale = 111_320 * max(0.01, cos(first.lat * .pi / 180))
+            let xy = points.map { XY(x: ($0.lon - first.lon) * scale, y: ($0.lat - first.lat) * 111_320) }
+            index = .make(zip(xy, xy.dropFirst()).map { Segment(a: $0.0, b: $0.1) })
+        }
+        func observation(lat: Double, lon: Double, accuracy: Double) -> String {
+            guard lat.isFinite, lon.isFinite, (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon),
+                  accuracy.isFinite, accuracy > 0, accuracy <= 15 else { return "미확인" }
+            let scale = 111_320 * max(0.01, cos(origin.lat * .pi / 180))
+            let point = XY(x: (lon - origin.lon) * scale, y: (lat - origin.lat) * 111_320)
+            let distance = sqrt(index.nearestSquared(to: point, best: .infinity))
+            guard distance.isFinite else { return "미확인" }
+            if distance + accuracy <= 25 { return "선택 경로 근접 · 동일 도로 미확정" }
+            if distance - accuracy > 60 { return "선택 경로 이탈 가능" }
+            return "선택 경로 일치 미확인"
+        }
+    }
+
     /// Uniform arclength sampling (including endpoints), interpolated along the
     /// original route. Use this as query points, while keeping target vertices intact.
     static func sampled(_ points: [Point], step: Double = 60) -> [Point] {
@@ -801,36 +827,51 @@ struct BranchHandoffCorridor: Codable, Equatable {
     struct Tracker {
         private var first: (fix: Fix, projection: Projection)?
         private var lastSeenAt: Date?
-        mutating func reset() { first = nil; lastSeenAt = nil }
+        private(set) var decision = "초기 상태"
+        mutating func reset() { first = nil; lastSeenAt = nil; decision = "초기화" }
+        // Same stop: a hard failure clears proof, but never makes an already
+        // processed raw GPS timestamp new again. Full reset only for a new key.
+        mutating func invalidate(fixTimestamp: Date? = nil, now: Date = Date()) {
+            first = nil
+            if let fixTimestamp, (-0.5...3.0).contains(now.timeIntervalSince(fixTimestamp)),
+               lastSeenAt.map({ fixTimestamp > $0 }) ?? true { lastSeenAt = fixTimestamp }
+            decision = "초기화"
+        }
 
+        // The road check comes AFTER timestamp deduplication. A timer may repeat
+        // an old raw fix while the SDK has already matched a newer position.
+        // Only fresh distinct fixes are evaluated and can authorize handoff.
         mutating func observe(_ fix: Fix, corridor: BranchHandoffCorridor,
-                              now: Date, maximumAheadM: Double, roadMatches: Bool) -> Bool {
+                              now: Date, maximumAheadM: Double, roadMatches: @autoclosure () -> Bool) -> Bool {
             let age = now.timeIntervalSince(fix.timestamp)
-            guard age >= -0.5, age <= 3 else { reset(); return false }
-            if let lastSeenAt, fix.timestamp <= lastSeenAt { return false }
+            guard age >= -0.5, age <= 3 else { invalidate(); decision = "GPS 오래됨 · 초기화"; return false }
+            if let lastSeenAt, fix.timestamp <= lastSeenAt { decision = "중복/과거 GPS · 무시"; return false }
             lastSeenAt = fix.timestamp
-            guard corridor.requiredRoadName == nil || roadMatches,
-                  let projection = corridor.projection(fix, maximumAheadM: maximumAheadM) else {
-                first = nil; return false
+            guard corridor.requiredRoadName == nil || roadMatches() else {
+                first = nil; decision = "신규 GPS 도로 대조 미확인 · 초기화"; return false
             }
-            guard let prior = first else { first = (fix, projection); return false }
+            guard let projection = corridor.projection(fix, maximumAheadM: maximumAheadM) else {
+                first = nil; decision = "검증 접근/방향 불일치 · 초기화"; return false
+            }
+            guard let prior = first else { first = (fix, projection); decision = "첫 정상 GPS"; return false }
             let elapsed = fix.timestamp.timeIntervalSince(prior.fix.timestamp)
             let advance = projection.alongM - prior.projection.alongM
             guard elapsed > 0, elapsed <= 8, projection.run == prior.projection.run, advance >= -5 else {
-                first = (fix, projection); return false
+                first = (fix, projection); decision = "이전 증거 만료/불일치 · 재시작"; return false
             }
             let dx = (fix.lon - prior.fix.lon) * 111_320 * cos(fix.lat * .pi / 180)
             let dy = (fix.lat - prior.fix.lat) * 111_320
             let movement = hypot(dx, dy)
             let threshold = max(15, fix.accuracyM + prior.fix.accuracyM + 4)
-            guard advance >= threshold, elapsed >= 0.5, movement >= threshold else { return false }
+            guard advance >= threshold, elapsed >= 0.5, movement >= threshold else { decision = "전진 증거 대기"; return false }
             let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
             guard advance <= elapsed * 60, movement <= elapsed * 60,
                   BranchHandoffCorridor.directionDifference(heading, projection.heading) <= 45,
                   abs(movement - advance) <= max(30, advance * 0.5) else {
-                first = (fix, projection); return false
+                first = (fix, projection); decision = "진행 방향/거리 불일치 · 재시작"; return false
             }
-            reset()
+            invalidate()
+            decision = "서로 다른 전방 GPS 확인 완료"
             return true
         }
     }

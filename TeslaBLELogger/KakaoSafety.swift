@@ -1382,19 +1382,23 @@ final class KakaoSafetyService: NSObject, ObservableObject,
 
     /// Require current map-matched road label and a match near the raw phone
     /// fix. Independent raw forward progress is checked by the route policy.
-    func corroboratesHandoffRoad(_ name: String, lat: Double, lon: Double, now: Date) -> Bool {
-        guard isGuiding, currentTrip != nil, let match = handoffRoadMatch,
-              !name.isEmpty, match.name == name,
-              now.timeIntervalSince(match.receivedAt) >= 0,
-              now.timeIntervalSince(match.receivedAt) <= 2.5,
+    func handoffRoadEvidence(_ name: String, lat: Double, lon: Double, gpsTimestamp: Date, now: Date)
+        -> (matched: Bool, receiptOffset: Double?, receiptAge: Double?, distance: Double?) {
+        guard isGuiding, currentTrip != nil, let match = handoffRoadMatch else {
+            return (false, nil, nil, nil)
+        }
+        // This is receipt wall time, NOT SDK GPS acquisition time.
+        let age = now.timeIntervalSince(match.receivedAt)
+        let offset = match.receivedAt.timeIntervalSince(gpsTimestamp)
+        guard !name.isEmpty, match.name == name, age >= 0, age <= 2.5,
               match.x.isFinite, match.y.isFinite,
               abs(match.x) < Double(Int32.max), abs(match.y) < Double(Int32.max),
-              let sdk = KNSDK.sharedInstance() else { return false }
+              let sdk = KNSDK.sharedInstance() else { return (false, offset, age, nil) }
         let wgs = KNConvertKATECToWGS84(sdk, Int32(match.x.rounded()), Int32(match.y.rounded()))
         let dy = (Double(wgs.y) - lat) * 111_320
         let dx = (Double(wgs.x) - lon) * 111_320 * cos(lat * .pi / 180)
         let distance = hypot(dx, dy)
-        return distance.isFinite && distance <= 25
+        return (distance.isFinite && distance <= 25, offset, age, distance.isFinite ? distance : nil)
     }
 
     // MARK: KNGuidance_RouteGuideDelegate
@@ -2541,7 +2545,8 @@ final class KakaoSafetyService: ObservableObject {
     func noteInitializedExternally(key: String) {}
     func stop() {}
     func setVehicleConnected(_ connected: Bool) {}
-    func corroboratesHandoffRoad(_ name: String, lat: Double, lon: Double, now: Date) -> Bool { false }
+    func handoffRoadEvidence(_ name: String, lat: Double, lon: Double, gpsTimestamp: Date, now: Date)
+        -> (matched: Bool, receiptOffset: Double?, receiptAge: Double?, distance: Double?) { (false, nil, nil, nil) }
     var hasActiveTripDestination: Bool { false }
     func setTripDestination(name: String, latitude: Double, longitude: Double,
                             sessionKey: String? = nil, suppressStartGuide: Bool = false) {}

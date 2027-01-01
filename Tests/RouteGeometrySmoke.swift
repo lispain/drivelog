@@ -99,6 +99,57 @@ struct RouteGeometrySmoke {
         assert(check(&tracker, fix(560, 0, 6), route: road, road: true), "corroborated same-way progress")
     }
 
+    private static func verifyDuplicateTimerRoadMismatch() {
+        let path: [Point] = stride(from: 0.0, through: 6000.0, by: 40).map { point($0, 0, $0) }
+        let pin = point(5600, 0, 5600)
+        let corridor = BranchHandoffCorridor.make(points: path, eligible: path.map { _ in true },
+            pin: pin, maximumAheadM: 5000, requiredRoadName: "Synthetic motorway", minimumAheadM: 2000)!
+        let start = Date(timeIntervalSince1970: 2000)
+        func fix(_ x: Double, _ t: Double) -> BranchHandoffCorridor.Fix {
+            let p = point(x, 0, x)
+            return .init(lat: p.lat, lon: p.lon, accuracyM: 7,
+                         timestamp: start.addingTimeInterval(t), course: 90)
+        }
+        let first = fix(2000, 0)
+        let next = fix(2055.6, 2)
+        // All hard caller conditions true. SDK snapshot moved 29.2m during a
+        // duplicate timer callback; the exact road distance check reports false.
+        var tracker = BranchHandoffCorridor.Tracker()
+        assert(!tracker.observe(first, corridor: corridor, now: start, maximumAheadM: 5000, roadMatches: true),
+               "first fresh fix is only evidence")
+        assert(!tracker.observe(first, corridor: corridor, now: start.addingTimeInterval(1.05), maximumAheadM: 5000,
+                                roadMatches: 29.2 <= 25), "duplicate mismatch cannot itself send")
+        assert(tracker.decision == "중복/과거 GPS · 무시", "duplicate is ignored before road mismatch invalidation")
+        assert(tracker.observe(next, corridor: corridor, now: next.timestamp, maximumAheadM: 5000, roadMatches: true),
+               "second distinct aligned fix confirms despite duplicate timer")
+        tracker.reset()
+        _ = tracker.observe(first, corridor: corridor, now: start, maximumAheadM: 5000, roadMatches: true)
+        let off = fix(2029.2, 1.05)
+        assert(!tracker.observe(off, corridor: corridor, now: off.timestamp, maximumAheadM: 5000, roadMatches: false),
+               "new unmatched fix invalidates evidence")
+        assert(!tracker.observe(next, corridor: corridor, now: next.timestamp, maximumAheadM: 5000, roadMatches: true),
+               "unmatched distinct fix cannot bridge evidence")
+        tracker.reset()
+        _ = tracker.observe(first, corridor: corridor, now: start, maximumAheadM: 5000, roadMatches: true)
+        assert(!tracker.observe(first, corridor: corridor, now: start.addingTimeInterval(4), maximumAheadM: 5000, roadMatches: true),
+               "stale duplicate must invalidate")
+        let later = fix(2111.2, 4)
+        assert(!tracker.observe(later, corridor: corridor, now: later.timestamp, maximumAheadM: 5000, roadMatches: true),
+               "no confirmation from expired first evidence")
+        tracker.reset()
+        _ = tracker.observe(first, corridor: corridor, now: start, maximumAheadM: 5000, roadMatches: true)
+        tracker.invalidate(fixTimestamp: first.timestamp, now: start) // within-stop safety invalidation
+        assert(!tracker.observe(first, corridor: corridor, now: start.addingTimeInterval(1.05),
+            maximumAheadM: 5000, roadMatches: true), "hard invalidation never promotes an old GPS to fresh evidence")
+        assert(tracker.decision == "중복/과거 GPS · 무시", "same-stop watermark retained")
+        assert(!tracker.observe(next, corridor: corridor, now: next.timestamp, maximumAheadM: 5000, roadMatches: true),
+               "hard gate reset still clears previously accepted evidence")
+        let adherence = RouteGeometrySupport.PreviewAdherence(path)!
+        assert(adherence.observation(lat: 0, lon: point(2000,0,0).lon, accuracy: 7).contains("근접"), "near preview is diagnostic only")
+        assert(adherence.observation(lat: point(2000,100,0).lat, lon: point(2000,0,0).lon, accuracy: 7).contains("이탈 가능"), "far from preview is possible deviation")
+        assert(adherence.observation(lat: 0, lon: point(2000,0,0).lon, accuracy: 30) == "미확인", "poor GPS never claims adherence")
+    }
+
     private static func verifyMinimumLeadPolicy() {
         let path: [Point] = stride(from: 0.0, through: 6000.0, by: 40).map { point($0, 0, $0) }
         let pin = point(5600, 0, 5600)
@@ -199,6 +250,7 @@ struct RouteGeometrySmoke {
     static func main() {
         verifyPreviewSendPolicy()
         verifyEarlyHandoff()
+        verifyDuplicateTimerRoadMismatch()
         verifyMinimumLeadPolicy()
         verifyFixedRangeAndStandalonePolicy()
         let roads: [RouteGeometrySupport.RoadSpan] = [

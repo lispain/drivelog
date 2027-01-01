@@ -1621,7 +1621,8 @@ struct DestinationView: View {
         pendingRoutePlan = nil
         model.sendRoute(waypoints: selected.waypoints, final: pending.finalStop, purpose: pending.purpose,
                         autoSwitch: selected.autoSwitch, autoSwitchKm: selected.switchKm,
-                        autoSwitchKmPerStop: selected.perStopSwitchKm, priority: option.id, provider: option.provider)
+                        autoSwitchKmPerStop: selected.perStopSwitchKm, priority: option.id, provider: option.provider,
+                        selectedPreview: option.polyline)
     }
 
     /// 추천경로 자동 등록을 건너뛴 이유를 화면 위쪽 한 줄 토스트로 3초 동안 보여 준다(0.7.160).
@@ -2739,8 +2740,8 @@ enum KakaoRecommendedRoutePlanner {
             return .failed(reason: "경로 API 키 없음", detail: "경로 API 키 없음")
         }
         let manualPlaces = manualWaypoints.map(\.place)
-        // 후보별 엔진으로 초기 경로를 병렬 호출한다. 네이버는 초기 2회 + 후보별 재검증 최대 6회씩이라
-        // 분당 자체 제한(40회) 안에 들어간다.
+        // 후보별 엔진으로 초기 경로를 병렬 호출한다. 네이버는 초기 2회 +
+        // 후보별 전체/단독 경로 합산 최대 18회씩으로 자체 40회/분 한도에 여유를 둔다.
         func fetchOn(_ engine: RouteEngine, priority: String, avoid: String? = nil) async -> FetchOutcome {
             await $naverContext.withValue(engine == .naver ? naver : nil) {
                 await fetch(originLat: originLat, originLon: originLon,
@@ -3003,18 +3004,41 @@ enum KakaoRecommendedRoutePlanner {
         var bestHandoff: (option: RouteOption, diagnostic: String, covered: Int)?
         var stopValidation = false
         var excludedPinPositions = Set<Double>()
+        var failedLegPins = Set<Double>()
+        var untestedLegPins = Set<Double>()
+        var legAttempts = 0
+        // NAVER has two parallel options and a common 40/min request gate.
+        // Reserve room for their initial queries and live guide; both the full
+        // route and standalone legs consume this per-option combined budget.
+        let providerBudget = naverContext == nil ? 30 : 18
+        var legAttemptCap = 12
+        func legVerificationSummary(excluding verified: [AutoWaypointCandidate] = []) -> String {
+            let retained = Set(verified.map(\.alongM))
+            let failed = failedLegPins.subtracting(retained)
+            let untested = untestedLegPins.subtracting(retained).subtracting(failed)
+            return "단독 접근 불일치 \(failed.count)곳 · 단독 접근 미확인(미시도/응답실패) \(untested.count)곳 · 단독 조회 \(legAttempts)회"
+        }
+        func mustStopProvider(_ outcome: FetchOutcome) -> Bool {
+            if outcome.network { return true }
+            guard let reason = outcome.reason else { return false }
+            return reason.contains("요청 한도") || reason.contains("HTTP 429") ||
+                   reason.contains("HTTP 401") || reason.contains("HTTP 403") ||
+                   reason.contains("통신 시간 초과") || reason.contains("인터넷 연결") ||
+                   reason.contains("서버 연결 실패") || reason.contains("요청 취소")
+        }
         var checkedSets: [[Double]: FetchOutcome] = [:]
         func checkPins(_ pins: [AutoWaypointCandidate]) async -> FetchOutcome? {
             let key = pins.map(\.alongM)
             if let cached = checkedSets[key] { return cached }
-            guard attempts < attemptCap, !Task.isCancelled, !stopValidation else { return nil }
+            guard attempts < attemptCap, attempts + legAttempts < providerBudget,
+                  !Task.isCancelled, !stopValidation else { return nil }
             attempts += 1
             let merged = mergedPlaces(manual: manualWaypoints, auto: pins, base: base)
             let result = await fetch(originLat: originLat, originLon: originLon,
                                      waypoints: merged.places, final: final.place,
                                      apiKey: apiKey, priority: "RECOMMEND", avoid: nil)
             checkedSets[key] = result
-            if result.network { stopValidation = true }
+            if mustStopProvider(result) { stopValidation = true }
             return result
         }
         func shapeAndPinsMatch(_ route: RouteData, pins: [AutoWaypointCandidate]) -> Bool {
@@ -3024,6 +3048,12 @@ enum KakaoRecommendedRoutePlanner {
                 return (RouteGeometrySupport.distances(from: [point], to: route.points).first ?? .infinity)
                     <= min(25, radius / 2)
             }
+        }
+        func requiredStandaloneEdges(_ pins: [AutoWaypointCandidate]) -> Int {
+            // One incoming and outgoing edge per contiguous group of automatic
+            // pins, plus the edges between pins in that group.
+            let groups = Set(pins.map { pin in base.sectionBoundsM.filter { $0 < pin.alongM }.count })
+            return pins.count + groups.count
         }
         func metadata(_ pins: [AutoWaypointCandidate]) -> [RouteGeometrySupport.BranchCandidate] {
             pins.map { .init(alongM: $0.alongM, score: $0.score,
@@ -3060,12 +3090,14 @@ enum KakaoRecommendedRoutePlanner {
             var place: DestinationPlace
             var pin: AutoWaypointCandidate?
         }
-        var legAttempts = 0
-        let legAttemptCap = 12
         var legCache: [[Double]: FetchOutcome] = [:]
         func standaloneEligible(_ pins: [AutoWaypointCandidate]) async -> [AutoWaypointCandidate] {
             guard !pins.isEmpty, base.sectionBoundsM.count == manualWaypoints.count,
                   let startM = base.points.first?.alongM, let endM = base.points.last?.alongM else { return [] }
+            // A route with 10 pins can have 16 independent adjacent edges.
+            // Allow two edges per pin plus a small reserve for revised topology,
+            // while respecting one combined cap per provider option.
+            legAttemptCap = max(legAttemptCap, min(24, pins.count * 2 + 4))
             var anchors: [LegAnchor] = [
                 .init(alongM: startM, place: .init(name: "출발지", roadAddress: "", lotAddress: "",
                                                   latitude: originLat, longitude: originLon), pin: nil)]
@@ -3080,19 +3112,49 @@ enum KakaoRecommendedRoutePlanner {
             anchors.append(.init(alongM: endM, place: final.place, pin: nil))
             anchors.sort { $0.alongM < $1.alongM }
             var rejected = Set<Double>()
+            var failed = Set<Double>()
+            var untested = Set<Double>()
+            // A static tangent is appropriate only for a previously verified
+            // automatic pin's actual early-handoff departure, not an arbitrary
+            // manual stop or the user's unknown current heading.
+            func departureAngle(from node: BranchHandoffCorridor.Node?, endM: Double) -> Int? {
+                guard naverContext == nil, let node, node.alongM + 80 < endM,
+                      let a = pointAt(in: base, alongM: node.alongM),
+                      let b = pointAt(in: base, alongM: node.alongM + 40),
+                      let c = pointAt(in: base, alongM: node.alongM + 80),
+                      CLLocation(latitude: node.lat, longitude: node.lon)
+                        .distance(from: CLLocation(latitude: a.lat, longitude: a.lon)) <= 25,
+                      bearingChange(before: a, mid: b, after: c) <= 20,
+                      CLLocation(latitude: a.lat, longitude: a.lon)
+                        .distance(from: CLLocation(latitude: b.lat, longitude: b.lon)) >= 25,
+                      CLLocation(latitude: b.lat, longitude: b.lon)
+                        .distance(from: CLLocation(latitude: c.lat, longitude: c.lon)) >= 25 else { return nil }
+                let dx = (b.lon - a.lon) * cos(a.lat * .pi / 180)
+                let dy = b.lat - a.lat
+                let angle = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+                return angle.isFinite ? Int(angle.rounded()) % 360 : nil
+            }
             for (from, to) in zip(anchors, anchors.dropFirst()) where from.pin != nil || to.pin != nil {
+                // If an earlier edge forced removal, the next edge will be
+                // checked after the exact reduced set is re-fetched.
                 if let fromPin = from.pin, rejected.contains(fromPin.alongM) { continue }
+                let touching = [from.pin?.alongM, to.pin?.alongM].compactMap { $0 }
                 let startNode = from.pin?.earlyHandoff?.runs.flatMap { $0 }.min(by: { $0.alongM < $1.alongM })
                 let start = startNode?.alongM ?? from.alongM
                 let lat = startNode?.lat ?? from.place.latitude
                 let lon = startNode?.lon ?? from.place.longitude
-                let key = [start, to.alongM]
+                let angle = departureAngle(from: startNode, endM: to.alongM)
+                let key = [start, to.alongM, lat, lon, to.place.latitude, to.place.longitude, Double(angle ?? -1)]
                 var response = legCache[key]
-                if response == nil, legAttempts < legAttemptCap, !stopValidation, !Task.isCancelled, to.alongM > start {
+                if response == nil, legAttempts < legAttemptCap,
+                   // Reserve one full-route call to verify an exact reduced set.
+                   attempts + legAttempts < providerBudget - 1,
+                   !stopValidation, !Task.isCancelled, to.alongM > start {
                     legAttempts += 1
                     let result = await fetch(originLat: lat, originLon: lon, waypoints: [],
-                                               final: to.place, apiKey: apiKey, priority: "RECOMMEND", avoid: nil)
-                    if result.network { stopValidation = true }
+                                               final: to.place, apiKey: apiKey, priority: "RECOMMEND", avoid: nil,
+                                               originAngle: angle)
+                    if mustStopProvider(result) { stopValidation = true }
                     legCache[key] = result
                     response = result
                 }
@@ -3102,14 +3164,25 @@ enum KakaoRecommendedRoutePlanner {
                    to.alongM > start {
                     expected = [expectedA] + base.points.filter { $0.alongM > start && $0.alongM < to.alongM } + [expectedB]
                 }
-                guard let route = response?.route,
-                      RouteGeometrySupport.standaloneLegMatches(expected, route.points),
+                guard let route = response?.route, expected.count >= 2 else {
+                    // Budget, cancellation, throttling and missing response are
+                    // absence of evidence, never proof a route diverged.
+                    untested.formUnion(touching)
+                    rejected.formUnion(touching)
+                    continue
+                }
+                guard RouteGeometrySupport.standaloneLegMatches(expected, route.points),
                       to.pin.map({ $0.earlyHandoff?.validated(after: from.alongM, against: route.points)?.hasVerifiedMinimumLead == true }) ?? true else {
-                    if let pin = from.pin { rejected.insert(pin.alongM) }
-                    if let pin = to.pin { rejected.insert(pin.alongM) }
+                    failed.formUnion(touching)
+                    rejected.formUnion(touching)
                     continue
                 }
             }
+            // A later, exact reduced topology may recover a prior pin. Remove
+            // historical classifications for retained pins only after all its
+            // incident edges are positively verified in the final set.
+            failedLegPins.formUnion(failed)
+            untestedLegPins.formUnion(untested)
             excludedPinPositions.formUnion(rejected)
             return pins.filter { !rejected.contains($0.alongM) }
         }
@@ -3145,7 +3218,10 @@ enum KakaoRecommendedRoutePlanner {
                         for index in RouteGeometrySupport.removableBranchIndices(metadata(chosen)) {
                             var trial = chosen
                             trial.remove(at: index)
-                            guard let response = await checkPins(trial), let route = response.route,
+                            // Optional pruning must not consume the budget
+                            // needed to positively verify the resulting legs.
+                            guard attempts + legAttempts + requiredStandaloneEdges(trial) + 1 < providerBudget,
+                                  let response = await checkPins(trial), let route = response.route,
                                   route.durationSec <= base.durationSec + timeBudget,
                                   shapeAndPinsMatch(route, pins: trial),
                                   priority != "FREE" || route.tollFare == 0 else { continue }
@@ -3160,7 +3236,7 @@ enum KakaoRecommendedRoutePlanner {
                 let geometricallyVerified = geometryEligible(chosen, route: checkRoute)
                 let verified = await standaloneEligible(geometricallyVerified)
                 if verified.count != chosen.count {
-                    failureNotes.append("조기 전환/단독 접근 미검증 \(chosen.count - verified.count)곳 제외")
+                    failureNotes.append("조기 전환/단독 접근 미검증 \(chosen.count - verified.count)곳 제외 · \(legVerificationSummary())")
                     chosen = verified
                     // Requery the reduced set. Never reuse a rejected polyline,
                     // duration or toll as the route actually being transmitted.
@@ -3177,13 +3253,13 @@ enum KakaoRecommendedRoutePlanner {
                     var plain = plainOption(base: checkRoute, priority: priority, manualWaypoints: manualWaypoints,
                                             autoSwitchKm: autoSwitchKm, note: "")
                     plain.autoWaypointNote = branchRequirementCount == 0 && excludedPinPositions.isEmpty
-                        ? nil : "지도 경로 대조 통과 · 분기 유도는 미검증"
+                        ? nil : "지도 경로 대조 통과 · 분기 유도는 미검증 · \(legVerificationSummary())"
                     plain.tollFare = TollPreviewRouteBasis.validated.fare(original: base.tollFare, validated: checkRoute.tollFare)
                     plain.tollPreviewBasis = .validated
                     if priority != "FREE" || checkRoute.tollFare == 0 {
                         if let bestHandoff { return OptionOutcome(option: bestHandoff.option, diagnostic: bestHandoff.diagnostic) }
                         return OptionOutcome(option: plain,
-                            diagnostic: "\(priority) 자동 경유지 0곳 · 미검증 지점 제외 \(excludedPinPositions.count)곳")
+                            diagnostic: "\(priority) 자동 경유지 0곳 · 미검증 지점 제외 \(excludedPinPositions.count)곳 · \(legVerificationSummary())")
                     }
                     if tollFallback == nil {
                         plain.autoWaypointNote = "무료 경로 미확인 · 자동 경유지 제외"
@@ -3198,14 +3274,14 @@ enum KakaoRecommendedRoutePlanner {
                                                         totalCap: totalCap, autoSwitchKm: autoSwitchKm,
                                                         branchRequirementCount: branchRequirementCount,
                                                         tollFare: TollPreviewRouteBasis.validated.fare(original: base.tollFare, validated: checkRoute.tollFare),
-                                                        note: incomplete ? "일부 분기 미검증 제외 · 차량 경로 다를 수 있음" : nil),
+                                                        note: incomplete ? "일부 분기 미검증 제외 · 차량 경로 다를 수 있음 · \(legVerificationSummary(excluding: chosen))" : nil),
                       option.manualHandoffCount == 0 else {
                     failureNotes.append("최종 자동 경유지 검증 실패 · 제외")
                     break validation
                 }
                 let km = String(format: "%.1fkm", checkRoute.distanceM / 1000)
                 let minutes = Int((checkRoute.durationSec / 60).rounded())
-                let diagnostic = "\(priority) 검증 자동 경유지 \(option.autoWaypoints.count)곳(\(km) · \(minutes)분 · \(option.autoSwitchHint)) · 미검증 제외 \(excludedPinPositions.count)곳"
+                let diagnostic = "\(priority) 검증 자동 경유지 \(option.autoWaypoints.count)곳(\(km) · \(minutes)분 · \(option.autoSwitchHint)) · 미검증 제외 \(excludedPinPositions.subtracting(Set(chosen.map(\.alongM))).count)곳 · \(legVerificationSummary(excluding: chosen))"
                 if priority == "FREE" && checkRoute.tollFare != 0 {
                     if tollFallback == nil || (checkRoute.tollFare ?? Int.max) < (tollFallback!.toll ?? Int.max) {
                         var uncertain = option
@@ -3239,11 +3315,11 @@ enum KakaoRecommendedRoutePlanner {
         // 초기 경로는 정상 수신했는데 자동 경유지 검증만 모두 실패한 경우.
         // nil → .failed로 버리지 않고, 자동 경유지 없는 후보로 지도 확인 팝업을 띄운다.
         let failureDetail = failureNotes.isEmpty ? "후보 0개" : failureNotes.joined(separator: " / ")
-        let diagnostic = "\(priority) 자동 경유지 검증 실패(시도 \(attempts)회 · \(candidateNote) · \(failureDetail)) · 목적지만 전송 팝업"
+        let diagnostic = "\(priority) 자동 경유지 검증 미완료(시도 \(attempts)회 · \(candidateNote) · \(failureDetail)) · \(legVerificationSummary()) · 목적지만 전송 팝업"
         return OptionOutcome(
             option: plainOption(base: base, priority: priority,
                                 manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
-                                note: "선택 경로 유지 검증 실패 · 자동 경유지 제외"),
+                                note: "선택 경로 유지 검증 미완료 · 자동 경유지 제외 · \(legVerificationSummary())"),
             diagnostic: diagnostic)
     }
 
@@ -3858,7 +3934,7 @@ enum KakaoRecommendedRoutePlanner {
     private static func fetch(originLat: Double, originLon: Double,
                               waypoints: [DestinationPlace], final: DestinationPlace,
                               apiKey: String, priority: String = "RECOMMEND",
-                              avoid: String? = nil) async -> FetchOutcome {
+                              avoid: String? = nil, originAngle: Int? = nil) async -> FetchOutcome {
         if let credentials = naverContext {
             do {
                 let route = try await NaverMapsService.direction(originLat: originLat, originLon: originLon, waypoints: waypoints, final: final, credentials: credentials, priority: priority, avoid: avoid)
@@ -3925,8 +4001,14 @@ enum KakaoRecommendedRoutePlanner {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         } else {
             var components = URLComponents(string: "https://apis-navi.kakaomobility.com/v1/directions")!
+            // Official Kakao directions origin angle syntax; intentionally
+            // omit for normal/full routes and NAVER (unsupported).
+            var origin = "\(originLon),\(originLat)"
+            if waypoints.isEmpty, let angle = originAngle, (0...360).contains(angle) {
+                origin += ",angle=\(angle)"
+            }
             var items = [
-                URLQueryItem(name: "origin", value: "\(originLon),\(originLat)"),
+                URLQueryItem(name: "origin", value: origin),
                 URLQueryItem(name: "destination", value: "\(final.longitude),\(final.latitude)"),
                 URLQueryItem(name: "priority", value: priority),
                 URLQueryItem(name: "summary", value: "false"),
