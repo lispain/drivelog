@@ -1807,6 +1807,18 @@ final class AppModel: ObservableObject {
                    autoSwitchKmPerStop: [Double]? = nil,
                    priority: String = "RECOMMEND",
                    provider: RouteEngine? = nil) {
+        // New routes cannot silently transmit unverifiable generated pins.
+        // Existing active/restored routes keep their explicit manual controls.
+        if waypoints.contains(where: { stop in
+            guard stop.isAutoRouteWaypoint == true else { return false }
+            guard autoSwitch, let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
+                  corridor.matchesPin(lat: stop.place.latitude, lon: stop.place.longitude) else { return true }
+            return false
+        }) {
+            destinationStatus = "자동 경유지를 다시 확인해 주세요. 미검증 지점은 전송하지 않았어요."
+            appendLog("진단: 미검증 자동 경유지 전송 차단 · 새 경로 필요")
+            return
+        }
         routeGeneration += 1
         routeStops = waypoints + [final]
         routeIndex = 0
@@ -1926,14 +1938,22 @@ final class AppModel: ObservableObject {
               routeStops.indices.contains(routeIndex) else { return nil }
         let stop = routeStops[routeIndex]
         guard stop.isAutoRouteWaypoint == true, routeRestFacilities[stop.id] == nil else { return nil }
-        guard let corridor = stop.branchHandoffCorridor, corridor.hasVerifiedMinimumLead,
+        guard let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
               let minimum = corridor.minimumAheadM,
               corridor.matchesPin(lat: stop.place.latitude, lon: stop.place.longitude),
-              min(5_000, configuredSwitchMeters(at: routeIndex)) > minimum else {
+              corridor.policyMaximumM != nil else {
             return "조기 전환 미검증 · 수동 전환"
         }
         if let held = branchHandoffHeldKey, held == currentHandoffKey {
-            return branchHandoffReason.contains("경계") ? "전환 가능 거리 지남 · 수동 전환" : "자동 전환 보류 · 수동 전환"
+            return "자동 전환 보류 · 수동 전환"
+        }
+        if let fix = lastPhoneLocation,
+           Date().timeIntervalSince(fix.timestamp) >= -0.5,
+           Date().timeIntervalSince(fix.timestamp) <= 3 {
+            let meters = fix.distance(from: CLLocation(latitude: stop.place.latitude, longitude: stop.place.longitude))
+            if BranchHandoffCorridor.isDirectlyTooClose(meters, accuracyM: fix.horizontalAccuracy, minimumM: minimum) {
+                return "직선거리 부족 · 자동 전환 보류"
+            }
         }
         return nil
     }
@@ -1943,9 +1963,9 @@ final class AppModel: ObservableObject {
         let stop = routeStops[index]
         if stop.isAutoRouteWaypoint == true {
             if index == routeIndex, let warning = activeAutoHandoffWarning { return warning }
-            if let corridor = stop.branchHandoffCorridor, corridor.hasVerifiedMinimumLead,
-               let minimum = corridor.minimumAheadM {
-                return "\(Self.kmText(minimum)) 이상 진입 확인 후 자동 전환"
+            if let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
+               let minimum = corridor.minimumAheadM, let maximum = corridor.policyMaximumM {
+                return "\(Self.kmText(minimum))~\(Self.kmText(maximum)) 진입 확인 후 자동 전환"
             }
             return "조기 전환 미검증 · 수동 전환"
         }
@@ -2317,12 +2337,12 @@ final class AppModel: ObservableObject {
         updateActiveRouteText()
         // 자동 핀은 설정된 조기 창(최대 5km)부터 상태를 남기되 과도한 로그는 금지.
         let logRange = current.isAutoRouteWaypoint == true && routeAutoSwitch
-            ? max(3_000, min(5_000, configuredSwitchMeters(at: routeIndex))) : 3_000
+            ? max(3_000, current.branchHandoffCorridor?.policyMaximumM ?? 5_000) : 3_000
         if meters <= logRange,
            lastAutoSwitchDiagLogAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
             lastAutoSwitchDiagLogAt = Date()
             let autoPin = routeAutoSwitch && current.isAutoRouteWaypoint == true
-            let early = current.branchHandoffCorridor?.hasVerifiedMinimumLead == true ? "진입 확인 우선" : "없음"
+            let early = current.branchHandoffCorridor?.isReadyForAutomaticHandoff == true ? "진입 확인 우선" : "없음"
             let minimum = current.branchHandoffCorridor?.minimumAheadM
             let criterion = autoPin ? (minimum.map { "최소거리=\(Self.kmText($0))" } ?? "자동 미검증") : "근접기준=\(Self.kmText(currentSwitchMeters))"
             appendLog("진단: 경유 자동전환 판정 · 경유지까지 \(Int(meters))m · 출처=\(source) · 자동=\(routeAutoSwitch) · 전송중=\(isSendingDestination) · 현재전송됨=\(routeCurrentSent) · 정확도=\(Int(location.horizontalAccuracy))m · \(criterion) · 조기=\(early) · 판정=\(autoPin ? branchHandoffReason : "일반")")
@@ -2388,9 +2408,8 @@ final class AppModel: ObservableObject {
             branchHandoffTracker.reset()
         }
         let now = Date()
-        let maximum = min(5_000, configuredSwitchMeters(at: routeIndex))
-        guard let corridor = current.branchHandoffCorridor, corridor.hasVerifiedMinimumLead,
-              let minimum = corridor.minimumAheadM,
+        guard let corridor = current.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
+              let minimum = corridor.minimumAheadM, let maximum = corridor.policyMaximumM,
               corridor.matchesPin(lat: current.place.latitude, lon: current.place.longitude) else {
             branchHandoffReason = "조기 구간 미검증 · 수동 전환"
             branchHandoffTracker.reset()
@@ -2402,18 +2421,16 @@ final class AppModel: ObservableObject {
             branchHandoffTracker.reset()
             return false
         }
-        if meters + location.horizontalAccuracy < minimum, branchHandoffHeldKey != key {
-            branchHandoffHeldKey = key
-            branchHandoffReason = "최소거리 경계 통과 · 수동 전환"
-            appendLog("진단: 자동 핀 전환 보류 · 최소 \(Self.kmText(minimum)) 경계 통과 · 수동 전환 필요")
-        }
+        // Do not latch on direct distance alone: a winding approach may
+        // initially pass near the pin and later enter its verified window.
+        // The strict distance gate still prohibits a late automatic send.
         guard branchHandoffHeldKey != key else {
             branchHandoffTracker.reset()
             return false
         }
         guard BranchHandoffCorridor.distanceAllowsHandoff(meters, accuracyM: location.horizontalAccuracy,
                                                             minimumM: minimum, maximumM: maximum) else {
-            branchHandoffReason = "설정 거리/최소 거리 범위 밖"
+            branchHandoffReason = BranchHandoffCorridor.isDirectlyTooClose(meters, accuracyM: location.horizontalAccuracy, minimumM: minimum) ? "직선거리 부족 · 자동 보류" : "자동 거리 범위 밖"
             branchHandoffTracker.reset()
             return false
         }

@@ -15,6 +15,29 @@ struct RouteGeometrySmoke {
         guard condition() else { fatalError(message) }
     }
 
+    private static func verifyPreviewSendPolicy() {
+        // A -> M -> D with an excluded synthetic pin. Both preview paths
+        // must preserve M and batch mode even if the merged input is stale.
+        let manual = ["M"], staleMerged = ["rejected pin", "M"]
+        for include in [true, false] {
+            let batch = RoutePreviewSendPolicy.selection(
+                manual: manual, merged: staleMerged, automaticPinCount: 0, includeAutomatic: include,
+                manualAutoSwitch: false, manualSwitchKm: 3, automaticSwitchKm: 5, perStopSwitchKm: [5, 3])
+            assert(batch.waypoints == manual && !batch.autoSwitch && batch.switchKm == 3 &&
+                   batch.perStopSwitchKm == nil, "zero-pin preview preserves manual batch route")
+        }
+        let sequential = RoutePreviewSendPolicy.selection(
+            manual: manual, merged: ["verified pin", "M"], automaticPinCount: 1, includeAutomatic: true,
+            manualAutoSwitch: false, manualSwitchKm: 3, automaticSwitchKm: 5, perStopSwitchKm: [5, 3])
+        assert(sequential.waypoints == ["verified pin", "M"] && sequential.autoSwitch &&
+               sequential.perStopSwitchKm == [5, 3], "verified automatic pins require sequential send")
+        let declined = RoutePreviewSendPolicy.selection(
+            manual: manual, merged: ["verified pin", "M"], automaticPinCount: 1, includeAutomatic: false,
+            manualAutoSwitch: true, manualSwitchKm: 3, automaticSwitchKm: 5, perStopSwitchKm: [5, 3])
+        assert(declined.waypoints == manual && declined.autoSwitch && declined.switchKm == 3 &&
+               declined.perStopSwitchKm == nil, "declining pins preserves manual sequential preference")
+    }
+
     private static func verifyEarlyHandoff() {
         let path: [Point] = stride(from: 0.0, through: 2000.0, by: 40).map { point($0, 0, $0) }
         let mask = path.map { $0.alongM >= 400 && $0.alongM <= 1500 }
@@ -116,9 +139,68 @@ struct RouteGeometrySmoke {
         assert(!legacy.hasVerifiedMinimumLead, "saved 274 pins require replan/manual, no close fallback")
     }
 
+    private static func verifyFixedRangeAndStandalonePolicy() {
+        assert(BranchHandoffCorridor.minimumLead(highway: false) == 1000 &&
+               BranchHandoffCorridor.maximumLead(highway: false) == 2000, "ordinary automatic range")
+        assert(BranchHandoffCorridor.minimumLead(highway: true) == 2000 &&
+               BranchHandoffCorridor.maximumLead(highway: true) == 5000, "highway automatic range")
+        let line: [Point] = stride(from: 0.0, through: 6000.0, by: 40).map { point($0, 0, $0) }
+        let pin = point(5600, 0, 5600)
+        var corridor = BranchHandoffCorridor.make(points: line, eligible: line.map { _ in true }, pin: pin,
+            maximumAheadM: 5000, minimumAheadM: 2000)!
+        assert(!corridor.isReadyForAutomaticHandoff, "275 metadata without independent legs is not eligible")
+        corridor.standaloneValidated = true
+        assert(corridor.isReadyForAutomaticHandoff, "verified range and independent legs required")
+        let decoded = try! JSONDecoder().decode(BranchHandoffCorridor.self, from: JSONEncoder().encode(corridor))
+        assert(decoded.isReadyForAutomaticHandoff, "current standalone proof roundtrip")
+        assert(corridor.validated(after: 0, against: line)?.isReadyForAutomaticHandoff == false,
+               "requery after a changed stop set invalidates previous independent proof")
+        let reversed = line.reversed().map { point($0.alongM, 0, 6000 - $0.alongM) }
+        assert(RouteGeometrySupport.standaloneLegMatches(line, line), "same standalone path accepted")
+        assert(!RouteGeometrySupport.standaloneLegMatches(line, reversed), "opposite direction not accepted")
+        let loop = line + stride(from: 5960.0, through: 0.0, by: -40).map { point($0, 0, 12000 - $0) }
+        assert(!RouteGeometrySupport.standaloneLegMatches(line, loop), "standalone via requiring U-turn rejected")
+        let wrongEnd = Array(line.dropLast()) + [point(6000, 45, 6000)]
+        assert(!RouteGeometrySupport.standaloneLegMatches(line, Array(wrongEnd)), "different endpoint rejected")
+
+        // Synthetic winding highway: direct distance begins at 1.6km, although
+        // the pin is 7.6km away along the road. That observation must not latch.
+        let winding: [Point] = RouteGeometrySupport.sampled([
+            point(0, 0, 0), point(0, 3000, 3000), point(1600, 3000, 4600), point(1600, 0, 7600)
+        ], step: 40)
+        let windingPin = point(1600, 0, 7600)
+        var windingCorridor = BranchHandoffCorridor.make(points: winding, eligible: winding.map { _ in true },
+            pin: windingPin, maximumAheadM: 5000, minimumAheadM: 2000)!
+        windingCorridor.standaloneValidated = true
+        assert(windingCorridor.isReadyForAutomaticHandoff, "winding route retains qualifying later window")
+        assert(BranchHandoffCorridor.isDirectlyTooClose(1600, accuracyM: 7, minimumM: 2000),
+               "initial nearby fix is a transient direct-distance state")
+        assert(!BranchHandoffCorridor.distanceAllowsHandoff(1600, accuracyM: 7, minimumM: 2000, maximumM: 5000),
+               "initial direct distance never sends")
+        let now = Date(timeIntervalSince1970: 5000)
+        var tracker = BranchHandoffCorridor.Tracker()
+        func check(_ y: Double, _ time: Double) -> Bool {
+            let p = point(0, y, y)
+            let direct = BranchHandoffCorridor.distanceFromPin(p, pin: windingPin)
+            guard BranchHandoffCorridor.distanceAllowsHandoff(direct, accuracyM: 7, minimumM: 2000, maximumM: 5000) else {
+                tracker.reset()
+                return false
+            }
+            let fix = BranchHandoffCorridor.Fix(lat: p.lat, lon: p.lon, accuracyM: 7, timestamp: now.addingTimeInterval(time), course: 0)
+            return tracker.observe(fix, corridor: windingCorridor, now: fix.timestamp, maximumAheadM: 5000, roadMatches: true)
+        }
+        assert(!check(0, 0), "no early confirmation while direct range too small")
+        assert(!check(2800, 100), "first eligible forward fix")
+        assert(check(2840, 103), "later eligible window is not blocked by the earlier near fix")
+        assert(!BranchHandoffCorridor.distanceAllowsHandoff(1500, accuracyM: 7, minimumM: 2000, maximumM: 5000),
+               "genuinely late highway fix never sends")
+    }
+
     static func main() {
+        verifyPreviewSendPolicy()
         verifyEarlyHandoff()
         verifyMinimumLeadPolicy()
+        verifyFixedRangeAndStandalonePolicy()
         let roads: [RouteGeometrySupport.RoadSpan] = [
             .init(name: "일반", startM: 0, endM: 1000, highway: false),
             .init(name: "간선 A", startM: 1000, endM: 7000, highway: true),

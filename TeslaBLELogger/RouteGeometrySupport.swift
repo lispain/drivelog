@@ -212,6 +212,17 @@ enum RouteGeometrySupport {
         return true
     }
 
+    /// A synthetic pin is sent as a standalone destination, not just a via.
+    /// Check the whole ordered leg and endpoint, not merely matching ETA or
+    /// a section of shared line. Map evidence is not Tesla navigation proof.
+    static func standaloneLegMatches(_ expected: [Point], _ actual: [Point]) -> Bool {
+        guard let a = expected.first, let b = expected.last,
+              let c = actual.first, let d = actual.last,
+              distances(from: [a], to: [c]).first.map({ $0 <= 25 }) == true,
+              distances(from: [b], to: [d]).first.map({ $0 <= 25 }) == true else { return false }
+        return orderedTollGeometryMatches(expected, actual)
+    }
+
     /// Cartographic sampling can drift gradually over a long trip. This is not
     /// sufficient by itself for a toll quote: the caller must also establish the
     /// selected provider's standard total and matched, in-order tollgate anchors.
@@ -574,8 +585,42 @@ struct BranchHandoffCorridor: Codable, Equatable {
     let requiredRoadName: String?
     // Legacy saved plans decode nil: they must not silently retain close-range automation.
     var minimumAheadM: Double? = nil
+    /// Set only after every selected incoming/outgoing independent map leg
+    /// has been checked. Legacy 275 pins lack this proof and require replan.
+    var standaloneValidated: Bool? = nil
+
+    var isReadyForAutomaticHandoff: Bool {
+        guard standaloneValidated == true, hasVerifiedMinimumLead,
+              let minimum = minimumAheadM, let maximum = policyMaximumM else { return false }
+        for run in runs {
+            var start: Double?
+            for node in run {
+                let remaining = pin.alongM - node.alongM
+                let direct = Self.distanceFromPin(node.point, pin: pin.point)
+                if remaining >= minimum + 20, remaining <= maximum,
+                   direct >= minimum + 20, direct <= maximum {
+                    if start == nil { start = node.alongM }
+                    if let start, node.alongM - start >= 80 { return true }
+                } else { start = nil }
+            }
+        }
+        return false
+    }
 
     static func minimumLead(highway: Bool) -> Double { highway ? 2_000 : 1_000 }
+    static func maximumLead(highway: Bool) -> Double { highway ? 5_000 : 2_000 }
+
+    var policyMaximumM: Double? {
+        guard hasVerifiedMinimumLead, let minimumAheadM else { return nil }
+        return Self.maximumLead(highway: minimumAheadM == 2_000)
+    }
+
+    /// A close straight-line fix can precede a winding route's approach.
+    /// This is a transient observation, never a permanent passed-window latch.
+    static func isDirectlyTooClose(_ meters: Double, accuracyM: Double, minimumM: Double) -> Bool {
+        meters.isFinite && meters >= 0 && accuracyM.isFinite && accuracyM > 0 && accuracyM <= 15
+            && minimumM.isFinite && meters + accuracyM < minimumM
+    }
 
     var hasVerifiedMinimumLead: Bool {
         guard let minimumAheadM, minimumAheadM == 1_000 || minimumAheadM == 2_000 else { return false }
@@ -788,5 +833,20 @@ struct BranchHandoffCorridor: Codable, Equatable {
             reset()
             return true
         }
+    }
+}
+
+/// Preserve explicit manual stops and their send mode when no automatic pin
+/// survived planning, or when the driver declines the automatic pins.
+enum RoutePreviewSendPolicy {
+    static func selection<Stop>(
+        manual: [Stop], merged: [Stop], automaticPinCount: Int, includeAutomatic: Bool,
+        manualAutoSwitch: Bool, manualSwitchKm: Double, automaticSwitchKm: Double,
+        perStopSwitchKm: [Double]
+    ) -> (waypoints: [Stop], autoSwitch: Bool, switchKm: Double, perStopSwitchKm: [Double]?) {
+        if includeAutomatic && automaticPinCount > 0 {
+            return (merged, true, automaticSwitchKm, perStopSwitchKm)
+        }
+        return (manual, manualAutoSwitch, manualSwitchKm, nil)
     }
 }
