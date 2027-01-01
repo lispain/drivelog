@@ -147,9 +147,11 @@ struct FSDAssistancePresentation: Equatable {
     var lastObservation: FSDAssistanceObservation?
     var lastStatistics: FSDStatisticsObservation?
     var statisticsFresh = false
-    var showUnknownBadge = false
+    // Diagnostic freshness remains separate from historical display.
+    var hasRecentUnknown = false
+    var showsLastActiveBadge = false
 
-    var showsBadge: Bool { status == .active || showUnknownBadge }
+    var showsBadge: Bool { status == .active || showsLastActiveBadge }
 }
 
 /// Keep last telemetry for display only, separate from current confirmed mode and
@@ -159,6 +161,7 @@ struct FSDAssistanceTracker {
     private(set) var lastObservation: FSDAssistanceObservation?
     private(set) var lastStatistics: FSDStatisticsObservation?
     private var currentObservation: FSDAssistanceObservation?
+    private var lastActiveBadgeEligible = false
     private var currentStatisticsDate: Date?
     private var lastGear: Gear = .unknown
     private var lastGearDate: Date?
@@ -178,7 +181,12 @@ struct FSDAssistanceTracker {
         if sample.gearFresh, sample.gear != .unknown {
             lastGear = sample.gear
             lastGearDate = sample.date
+            if sample.gear != .drive { lastActiveBadgeEligible = false }
         }
+        // A fresh explicit false is sufficient to retire the historical active
+        // badge, even if the gear field itself is missing. Do not classify it
+        // as a current D-gear observation unless the existing checks pass.
+        if sample.fsd?.active == false { lastActiveBadgeEligible = false }
         if let fsd = sample.fsd, fsd.hasStatistics {
             lastStatistics = FSDStatisticsObservation(value: fsd, date: sample.date)
             currentStatisticsDate = sample.date
@@ -187,6 +195,7 @@ struct FSDAssistanceTracker {
         let observation = FSDAssistanceObservation(active: active, date: sample.date)
         lastObservation = observation
         currentObservation = observation
+        lastActiveBadgeEligible = active
     }
 
     /// A failed poll or session boundary invalidates current values immediately.
@@ -204,8 +213,8 @@ struct FSDAssistanceTracker {
             result.status = currentObservation.active ? .active : .inactive
         }
         result.statisticsFresh = currentStatisticsDate.map { Self.isFresh($0, now: now) } ?? false
-        // Only show a neutral unknown badge in D after the vehicle has reported FSD data.
-        // After long disconnects, keep historical values in Settings, not the speed cluster.
+        // Preserve the existing diagnostics window. Do not use statistics freshness
+        // to keep the last-active display alive after its own observation expires.
         let lastReport = [lastObservation?.date, lastStatistics?.date].compactMap { $0 }.max()
         let recentReport = lastReport.map {
             let age = now.timeIntervalSince($0)
@@ -215,7 +224,13 @@ struct FSDAssistanceTracker {
             let age = now.timeIntervalSince($0)
             return lastGear == .drive && age >= 0 && age <= 120
         } ?? false
-        result.showUnknownBadge = result.status == .unknown && recentDriveGear && recentReport
+        result.hasRecentUnknown = result.status == .unknown && recentDriveGear && recentReport
+        let recentActiveObservation = lastObservation.map {
+            let age = now.timeIntervalSince($0.date)
+            return $0.active && age >= 0 && age <= 120
+        } ?? false
+        result.showsLastActiveBadge = result.hasRecentUnknown &&
+            lastActiveBadgeEligible && recentActiveObservation
         return result
     }
 }

@@ -34,7 +34,7 @@ final class AppModel: ObservableObject {
 
     private func refreshAssistedDriving(now: Date = Date()) {
         let next = fsdTracker.presentation(now: now, logging: isLogging)
-        if next.showUnknownBadge {
+        if next.hasRecentUnknown {
             if fsdGapStartedAt == nil {
                 fsdGapStartedAt = next.lastObservation?.date ?? now
                 fsdGapNoticeSent = false

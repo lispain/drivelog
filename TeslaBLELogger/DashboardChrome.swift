@@ -282,17 +282,17 @@ enum SpeedClusterStyle: String, CaseIterable {
 /// 설정의 "계기판 보면서 직접 조절" 편집기에서 위치를 옮길 수 있어 실사용·편집기가 같은 뷰를 쓴다(0.8.24).
 struct AssistedDrivingBadge: View {
     /// Existing green style is reserved for a current, confirmed active observation.
-    var isUnknown = false
+    var isLastActive = false
     /// 크기 배율(0.8.27). 기본 1 = 기존 크기.
     var scale: Double = AssistedDrivingBadgeMetrics.defaultScale
-    private var tint: Color { isUnknown ? DriveTheme.orange : DriveTheme.green }
+    private var tint: Color { isLastActive ? Color.white.opacity(0.68) : DriveTheme.green }
 
     var body: some View {
         let clamped = CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale))
         HStack(spacing: 5 * clamped) {
-            Image(systemName: "steeringwheel")
+            Image(systemName: isLastActive ? "clock" : "steeringwheel")
                 .font(.system(size: 17 * clamped, weight: .semibold))
-            Text(isUnknown ? "FSD 미확인" : "Assisted Driving")
+            Text(isLastActive ? "마지막 FSD 활성" : "Assisted Driving")
                 .font(.system(size: 19 * clamped, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -303,14 +303,14 @@ struct AssistedDrivingBadge: View {
         .background(tint.opacity(0.12), in: Capsule())
         .overlay(Capsule().stroke(tint.opacity(0.9), lineWidth: 1.5 * clamped))
         .shadow(color: tint.opacity(0.55), radius: 6 * clamped)
-        .accessibilityLabel(isUnknown ? "FSD 현재 상태 미확인" : "Assisted Driving")
+        .accessibilityLabel(isLastActive ? "마지막 확인 FSD 활성, 현재 상태 미확인" : "Assisted Driving")
     }
 }
 
 /// 실사용 주행 화면에서 저장된 위치(게이지 정사각 중심 기준 오프셋)에 Assisted Driving 배지를 띄운다.
 /// 편집기(`GuideLayoutEditorView`)가 저장하는 값과 같은 `@AppStorage` 키를 읽는다.
 struct AssistedDrivingBadgeOverlay: View {
-    var isUnknown = false
+    var isLastActive = false
 
     @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetX)
     private var offsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
@@ -320,7 +320,7 @@ struct AssistedDrivingBadgeOverlay: View {
     private var scale = AssistedDrivingBadgeMetrics.defaultScale
 
     var body: some View {
-        AssistedDrivingBadge(isUnknown: isUnknown, scale: scale)
+        AssistedDrivingBadge(isLastActive: isLastActive, scale: scale)
             .offset(x: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetX(offsetX)),
                     y: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetY(offsetY)))
             .allowsHitTesting(false)
@@ -338,7 +338,7 @@ struct DashboardSpeedCluster: View {
     let speedText: String
     let speedColor: Color
     var assistedDriving: Bool = false
-    var assistedDrivingUnknown: Bool = false
+    var assistedDrivingLastActive: Bool = false
     /// 설정에서 고른 스타일을 모든 호출부(실사용·편집기 배경·설정 미리보기)가 그대로 본다.
     @AppStorage(DriveSettingsKey.speedClusterStyle) private var styleRaw = SpeedClusterStyle.defaultStyle.rawValue
 
@@ -376,7 +376,7 @@ struct DashboardSpeedCluster: View {
         .frame(width: Metrics.width, height: Metrics.totalHeight, alignment: .center)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(assistedDriving ? "Assisted Driving, 시속 \(speedText) 킬로미터" :
-            (assistedDrivingUnknown ? "FSD 상태 미확인, 시속 \(speedText) 킬로미터" :
+            (assistedDrivingLastActive ? "마지막 확인 FSD 활성, 현재 상태 미확인, 시속 \(speedText) 킬로미터" :
                 "\(highlightedGear ?? "-") 기어, 시속 \(speedText) 킬로미터"))
     }
 
@@ -384,7 +384,7 @@ struct DashboardSpeedCluster: View {
 
     @ViewBuilder
     private var gearRow: some View {
-        if assistedDriving || assistedDrivingUnknown {
+        if assistedDriving || assistedDrivingLastActive {
             // 0.8.24: `Assisted Driving` 배지는 편집기에서 옮긴 위치에 따로 띄우므로
             // 여기서는 기어 행 자리(24pt)만 비워 둔다(속도·단위 위치는 그대로).
             Color.clear

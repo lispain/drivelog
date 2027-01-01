@@ -1720,11 +1720,11 @@ struct DashboardView: View {
                                   speedText: showsSpeed ? "\(Int(speed))" : "-",
                                   speedColor: over ? DriveTheme.red : Color.white,
                                   assistedDriving: model.isAssistedDriving,
-                                  assistedDrivingUnknown: model.fsdPresentation.showUnknownBadge)
-            // Keep the existing editable badge position. A neutral unknown badge
-            // replaces green during telemetry gaps; only explicit fresh active is green.
+                                  assistedDrivingLastActive: model.fsdPresentation.showsLastActiveBadge)
+            // Keep the editable badge position; a historical last-active badge is gray.
+            // Only a fresh positive observation can show the green active badge.
             if model.fsdPresentation.showsBadge {
-                AssistedDrivingBadgeOverlay(isUnknown: model.fsdPresentation.showUnknownBadge)
+                AssistedDrivingBadgeOverlay(isLastActive: model.fsdPresentation.showsLastActiveBadge)
             }
             // 단속 카메라가 잡혀 있으면 카메라 제한속도 표지판과 남은 거리 배지를
             // 우측 하단에 띄운다. 카메라가 없으면 표지판을 비운다.
