@@ -65,7 +65,8 @@ final class CallObserver: NSObject, CXCallObserverDelegate {
 // 저작권 있는 음원을 복제하지 않고 사인파 비프를 직접 합성한다.
 // - 제한속도 초과: 짧은 3음 차임(680→925→680Hz)을 4초 간격 반복 + 진동(0.8.9),
 //   음성 "속도를 줄이세요"는 20초 간격으로만
-// 음성 안내는 AVSpeechSynthesizer(ko-KR)로 가능해 함께 구현했다.
+// 과속 음성은 사용자 선택 8번 VoxCPM2 음원(오프라인), 리소스 오류 시 ko-KR TTS.
+// 일반 음성 안내는 기존 AVSpeechSynthesizer(ko-KR)를 유지한다.
 // 오디오 세션은 .playback + .mixWithOthers라 무음 스위치와 무관하게 들리고,
 // 재생 중인 음악은 작아지지 않고 그대로 유지된다(ducking 없음).
 // PiP와 같은 카테고리를 써서 서로 세션을 뺏지 않는다.
@@ -80,6 +81,8 @@ final class AlertSound {
     /// AVAudioPlayer는 실패해도 Swift 오류(try?)로만 돌아와 앱을 죽이지 않는다.
     private let synthesizer = AVSpeechSynthesizer()
     private var beepPlayer: AVAudioPlayer?
+    private var overSpeedVoicePlayer: AVAudioPlayer?
+    private let overSpeedFallbackSynthesizer = AVSpeechSynthesizer()
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
@@ -106,6 +109,7 @@ final class AlertSound {
 
     /// 라우트·세션 변경(전화·블루투스·다른 앱) 시 재생을 멈추고 세션을 정리한다.
     private func audioSessionChanged() {
+        stopOverSpeedVoice()
         beepPlayer?.stop()
         beepPlayer = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
@@ -127,18 +131,20 @@ final class AlertSound {
         }
         if now.timeIntervalSince(lastOverVoice) > 20 {
             lastOverVoice = now
-            speak("제한속도를 초과했습니다. 속도를 줄이세요.")
+            playOverSpeedVoice()
         }
     }
 
     /// 과속 경고가 꺼지면 다음 켜짐 때 비프·음성이 바로 나갈 수 있게 간격을 초기화한다.
     func overSpeedCleared() {
+        stopOverSpeedVoice()
         lastOverBeep = .distantPast
         lastOverVoice = .distantPast
     }
 
     /// 통화가 시작되면 진행 중인 비프·음성을 바로 멈춘다(설정은 그대로 둔다).
     func stopSpeaking() {
+        stopOverSpeedVoice()
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         beepPlayer?.stop()
         beepPlayer = nil
@@ -228,12 +234,34 @@ final class AlertSound {
 
     // MARK: 음성 안내
 
-    private func speak(_ text: String) {
-        // 통화 중에는 말하지 않는다. 통화가 끝나면 다시 정상으로 돌아온다.
+    /// 과속 경고 문장만 선택한 8번 음원으로 재생한다. 차임과 독립적으로 보존하고
+    /// 기존 음성 볼륨을 적용한다. 파일 오류가 있을 때만 기존 한국어 TTS로 대체한다.
+    private func playOverSpeedVoice() {
+        guard !CallState.isOnCall,
+              DriveSettings.voiceGuide, DriveSettings.cameraAlerts else { return }
+        stopOverSpeedVoice()
+        guard prepareAudioSession(), !CallState.isOnCall else { return }
+        let volume = DriveSettings.voiceVolume
+        if let url = Bundle.main.url(forResource: "OverSpeedWarningVoice", withExtension: "mp3"),
+           let player = try? AVAudioPlayer(contentsOf: url) {
+            player.volume = Float(volume)
+            if player.prepareToPlay(), !CallState.isOnCall {
+                overSpeedVoicePlayer = player
+                if player.play() { return }
+                overSpeedVoicePlayer = nil
+            }
+        }
+        // 일반 내비 음성과 섞여 대기하지 않도록 과속 fallback도 독립적으로 정리한다.
         guard !CallState.isOnCall else { return }
-        // 설정에서 음성 안내 멘트를 끄면 말하지 않는다.
-        guard DriveSettings.voiceGuide, DriveSettings.cameraAlerts else { return }
-        utter(text, volume: DriveSettings.voiceVolume)
+        overSpeedFallbackSynthesizer.speak(makeUtterance("제한속도를 초과했습니다. 속도를 줄이세요.", volume: volume))
+    }
+
+    private func stopOverSpeedVoice() {
+        overSpeedVoicePlayer?.stop()
+        overSpeedVoicePlayer = nil
+        if overSpeedFallbackSynthesizer.isSpeaking {
+            overSpeedFallbackSynthesizer.stopSpeaking(at: .immediate)
+        }
     }
 
     /// 문장 하나를 지정한 볼륨으로 바로 읽는다(0.8.7).
@@ -246,12 +274,16 @@ final class AlertSound {
 
     private func utter(_ text: String, volume: Double) {
         _ = prepareAudioSession()
+        synthesizer.speak(makeUtterance(text, volume: volume))
+    }
+
+    private func makeUtterance(_ text: String, volume: Double) -> AVSpeechUtterance {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
         utterance.rate = 0.52
         // 설정 > 안내 멘트 볼륨(0.0~1.0)을 반영한다.
         utterance.volume = Float(volume)
-        synthesizer.speak(utterance)
+        return utterance
     }
 }
 
