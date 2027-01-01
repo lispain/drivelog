@@ -238,6 +238,8 @@ final class AppModel: ObservableObject {
     private var lastRouteSendAttemptAt: Date?
     private var lastAutoSwitchDiagLogAt: Date?
     private var branchHandoffKey: String?
+    private var branchHandoffHeldKey: String?
+    private var branchHandoffReason = "대기"
     private var branchHandoffTracker = BranchHandoffCorridor.Tracker()
     /// 미전송 정차지 자동 재시도 상태(0.7.180). 같은 정차지는 차량이 연결(.connected)돼
     /// 있을 때만, 실패 후 20초 간격으로 최대 2회까지만 자동 재시도한다.
@@ -364,6 +366,8 @@ final class AppModel: ObservableObject {
         restoredPendingUnsent = false
         routeQueueAutomationAllowed = false
         branchHandoffKey = nil
+        branchHandoffHeldKey = nil
+        branchHandoffReason = "대기"
         branchHandoffTracker.reset()
         if routeQueueVisible { routeQueueVisible = false }
     }
@@ -1888,6 +1892,67 @@ final class AppModel: ObservableObject {
     /// 현재 향하는 정차지에 적용되는 자동 전환 거리(m).
     private var currentSwitchMeters: Double { switchMeters(at: routeIndex) }
 
+    private var currentHandoffKey: String? {
+        guard routeStops.indices.contains(routeIndex) else { return nil }
+        return "\(routeGroupId.uuidString)#\(routePlanRevision)#\(routeGeneration)#\(routeStops[routeIndex].id.uuidString)"
+    }
+
+    var activeAutoRoutingPin: Bool {
+        guard routeQueueVisible && hasActiveRoute && routeAutoSwitch,
+              routeStops.indices.contains(routeIndex) else { return false }
+        let stop = routeStops[routeIndex]
+        return stop.isAutoRouteWaypoint == true && routeRestFacilities[stop.id] == nil
+    }
+
+    /// Ending a separate SDK leg or reaching a synthetic pin does not mean
+    /// the final trip ended. Retain the queue, but require an explicit
+    /// manual handoff. An explicit cancel still clears it normally.
+    @discardableResult
+    func holdAutomaticPinForManual(reason: String) -> Bool {
+        guard activeAutoRoutingPin, routeCurrentSent,
+              let key = currentHandoffKey else { return false }
+        if branchHandoffHeldKey != key {
+            branchHandoffHeldKey = key
+            branchHandoffReason = reason + " · 수동 전환"
+            branchHandoffTracker.reset()
+            appendLog("진단: 자동 핀 전환 보류 · \(reason) · 남은 경유지 보존")
+            updateActiveRouteText()
+        }
+        return true
+    }
+
+    var activeAutoHandoffWarning: String? {
+        guard routeQueueVisible && hasActiveRoute && routeAutoSwitch,
+              routeStops.indices.contains(routeIndex) else { return nil }
+        let stop = routeStops[routeIndex]
+        guard stop.isAutoRouteWaypoint == true, routeRestFacilities[stop.id] == nil else { return nil }
+        guard let corridor = stop.branchHandoffCorridor, corridor.hasVerifiedMinimumLead,
+              let minimum = corridor.minimumAheadM,
+              corridor.matchesPin(lat: stop.place.latitude, lon: stop.place.longitude),
+              min(5_000, configuredSwitchMeters(at: routeIndex)) > minimum else {
+            return "조기 전환 미검증 · 수동 전환"
+        }
+        if let held = branchHandoffHeldKey, held == currentHandoffKey {
+            return branchHandoffReason.contains("경계") ? "전환 가능 거리 지남 · 수동 전환" : "자동 전환 보류 · 수동 전환"
+        }
+        return nil
+    }
+
+    private func switchStatusText(at index: Int) -> String {
+        guard routeStops.indices.contains(index), routeAutoSwitch else { return "일괄 전송" }
+        let stop = routeStops[index]
+        if stop.isAutoRouteWaypoint == true {
+            if index == routeIndex, let warning = activeAutoHandoffWarning { return warning }
+            if let corridor = stop.branchHandoffCorridor, corridor.hasVerifiedMinimumLead,
+               let minimum = corridor.minimumAheadM {
+                return "\(Self.kmText(minimum)) 이상 진입 확인 후 자동 전환"
+            }
+            return "조기 전환 미검증 · 수동 전환"
+        }
+        return "\(Self.kmText(switchMeters(at: index))) 전 자동 전환"
+    }
+
+
     /// Build a confirmation from the current remaining-legs snapshot. A facility
     /// between C and D is inserted immediately before D, never before B or after D.
     func activeRestStopPrompt(place: DestinationPlace, facilityID: String, planID: String,
@@ -1987,7 +2052,11 @@ final class AppModel: ObservableObject {
             routeWasRestored = false
             restoredPendingUnsent = false
         } else if !routeQueueAutomationAllowed { return }
+        appendLog("진단: 다음 경유지 전환 · 방식=\(manual ? "수동" : "자동") · \(routeIndex + 1)/\(routeStops.count) → \(routeIndex + 2)/\(routeStops.count)")
         routeIndex += 1
+        branchHandoffHeldKey = nil
+        branchHandoffReason = "대기"
+        lastAutoSwitchDiagLogAt = nil
         restParkingCandidate = nil
         restoredPendingUnsent = false
         resetRouteRetryState()
@@ -2110,7 +2179,8 @@ final class AppModel: ObservableObject {
                 saveRouteState()
                 recordSend(stop: stop, index: index, total: confirmedTotal)
                 if routeRestFacilities[stop.id] != nil ||
-                    (index > 0 && routeRestFacilities[routeStops[index - 1].id] != nil) {
+                    (index > 0 && (routeRestFacilities[routeStops[index - 1].id] != nil
+                        || routeStops[index - 1].isAutoRouteWaypoint == true)) {
                     resumeGuidanceAfterRestSend()
                 }
                 #if canImport(ActivityKit)
@@ -2123,7 +2193,7 @@ final class AppModel: ObservableObject {
                     destinationStatus = routeRestFacilities[stop.id] != nil
                         ? "\(stop.place.name) 전송 완료. 실제 정차 확인 후 다음 목적지로 전환해요"
                         : (routeAutoSwitch
-                            ? "\(stop.place.name) 전송 완료. \(Self.kmText(switchMeters(at: index))) 전에 다음 목적지를 자동 전송해요"
+                            ? "\(stop.place.name) 전송 완료 · \(switchStatusText(at: index))"
                             : "\(stop.place.name) 전송 완료.")
                 } else {
                     destinationStatus = "\(stop.place.name) 전송 완료"
@@ -2229,10 +2299,8 @@ final class AppModel: ObservableObject {
         }
         if routeRestFacilities[current.id] != nil {
             text += " · 휴게소 정차 확인 후 자동 전환"
-        } else if routeAutoSwitch, current.isAutoRouteWaypoint == true, current.branchHandoffCorridor != nil {
-            text += " · 분기 진입 확인 우선(미확인 시 \(Self.kmText(currentSwitchMeters)) 근접 전환)"
         } else {
-            text += routeAutoSwitch ? " · \(Self.kmText(currentSwitchMeters)) 전 자동 전환" : " · 일괄 전송(도착 시 자동 전환)"
+            text += routeAutoSwitch ? " · " + switchStatusText(at: routeIndex) : " · 일괄 전송(도착 시 자동 전환)"
         }
         if activeRouteText != text { activeRouteText = text }
     }
@@ -2247,12 +2315,17 @@ final class AppModel: ObservableObject {
         let meters = location.distance(from: CLLocation(
             latitude: current.place.latitude, longitude: current.place.longitude))
         updateActiveRouteText()
-        // 3km 안쪽부터는 판정 상태를 30초 간격으로 남겨, 안 됐을 때 원인을 볼 수 있게 한다.
-        if meters <= 3000,
+        // 자동 핀은 설정된 조기 창(최대 5km)부터 상태를 남기되 과도한 로그는 금지.
+        let logRange = current.isAutoRouteWaypoint == true && routeAutoSwitch
+            ? max(3_000, min(5_000, configuredSwitchMeters(at: routeIndex))) : 3_000
+        if meters <= logRange,
            lastAutoSwitchDiagLogAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
             lastAutoSwitchDiagLogAt = Date()
-            let early = current.branchHandoffCorridor == nil ? "없음" : "진입 확인 우선"
-            appendLog("진단: 경유 자동전환 판정 · 경유지까지 \(Int(meters))m · 출처=\(source) · 자동=\(routeAutoSwitch) · 전송중=\(isSendingDestination) · 현재전송됨=\(routeCurrentSent) · 정확도=\(Int(location.horizontalAccuracy))m · 근접기준=\(Self.kmText(currentSwitchMeters)) · 조기=\(early)")
+            let autoPin = routeAutoSwitch && current.isAutoRouteWaypoint == true
+            let early = current.branchHandoffCorridor?.hasVerifiedMinimumLead == true ? "진입 확인 우선" : "없음"
+            let minimum = current.branchHandoffCorridor?.minimumAheadM
+            let criterion = autoPin ? (minimum.map { "최소거리=\(Self.kmText($0))" } ?? "자동 미검증") : "근접기준=\(Self.kmText(currentSwitchMeters))"
+            appendLog("진단: 경유 자동전환 판정 · 경유지까지 \(Int(meters))m · 출처=\(source) · 자동=\(routeAutoSwitch) · 전송중=\(isSendingDestination) · 현재전송됨=\(routeCurrentSent) · 정확도=\(Int(location.horizontalAccuracy))m · \(criterion) · 조기=\(early) · 판정=\(autoPin ? branchHandoffReason : "일반")")
         }
         guard routeCurrentSent, !isSendingDestination else { return }
         if routeAutoSwitch, routeRestFacilities[current.id] != nil {
@@ -2287,20 +2360,12 @@ final class AppModel: ObservableObject {
             return
         }
         let threshold = currentSwitchMeters
-        if current.isAutoRouteWaypoint == true, let radius = current.branchSwitchRadiusM {
-            // A verified approach can release the routing pin before the car
-            // treats it as an arrival. Otherwise use the unchanged close gate.
-            if confirmEarlyBranchHandoff(current: current, location: location, source: source,
-                                         meters: meters, radius: radius) {
-                service.onLog?("분기 진입·진행 방향 확인 (\(Int(meters))m 전 · 기존 근접 \(Int(radius))m), 다음 목적지 자동 전송")
+        if current.isAutoRouteWaypoint == true {
+            if confirmEarlyBranchHandoff(current: current, location: location, source: source, meters: meters) {
+                service.onLog?("분기 진입·진행 방향 확인 (\(Int(meters))m 전), 다음 목적지 자동 전송")
                 sendNextStop(manual: false)
-                return
             }
-            guard RouteGeometrySupport.branchSwitchReached(distanceM: meters,
-                                                            accuracyM: location.horizontalAccuracy,
-                                                            radiusM: radius) else { return }
-            service.onLog?("분기 경유지 근접 확인 (\(Int(meters))m · \(source)), 다음 목적지 자동 전송")
-            sendNextStop(manual: false)
+            updateActiveRouteText()
             return
         }
         if meters <= threshold {
@@ -2313,24 +2378,56 @@ final class AppModel: ObservableObject {
     /// repeated last fix keeps its original timestamp, and rebuilt BLE fixes
     /// lack independent course/provenance, so neither can double-count it.
     private func confirmEarlyBranchHandoff(current: StopDraft, location: CLLocation,
-                                           source: String, meters: Double, radius: Double) -> Bool {
-        guard source == "폰GPS" || source == "타이머" else { return false }
-        let key = "\(routeGroupId.uuidString)#\(routePlanRevision)#\(routeGeneration)#\(current.id.uuidString)"
+                                           source: String, meters: Double) -> Bool {
+        // The BLE sample label "폰 GPS" is reconstructed from cached coordinates.
+        // Only the original callback ("폰GPS") and ticker can count as evidence.
+        guard source == "폰GPS" || source == "타이머", let key = currentHandoffKey else { return false }
         if branchHandoffKey != key {
             branchHandoffKey = key
+            branchHandoffReason = "대기"
             branchHandoffTracker.reset()
         }
         let now = Date()
-        let maximum = min(2000, configuredSwitchMeters(at: routeIndex))
-        guard let corridor = current.branchHandoffCorridor,
-              corridor.matchesPin(lat: current.place.latitude, lon: current.place.longitude),
-              meters.isFinite, meters > radius, meters <= maximum,
-              routeCurrentSent, !isSendingDestination, service.status == .connected,
+        let maximum = min(5_000, configuredSwitchMeters(at: routeIndex))
+        guard let corridor = current.branchHandoffCorridor, corridor.hasVerifiedMinimumLead,
+              let minimum = corridor.minimumAheadM,
+              corridor.matchesPin(lat: current.place.latitude, lon: current.place.longitude) else {
+            branchHandoffReason = "조기 구간 미검증 · 수동 전환"
+            branchHandoffTracker.reset()
+            return false
+        }
+        guard meters.isFinite, location.horizontalAccuracy > 0, location.horizontalAccuracy <= 15,
+              now.timeIntervalSince(location.timestamp) >= -0.5, now.timeIntervalSince(location.timestamp) <= 3 else {
+            branchHandoffReason = "신선한 폰 GPS 확인 대기"
+            branchHandoffTracker.reset()
+            return false
+        }
+        if meters + location.horizontalAccuracy < minimum, branchHandoffHeldKey != key {
+            branchHandoffHeldKey = key
+            branchHandoffReason = "최소거리 경계 통과 · 수동 전환"
+            appendLog("진단: 자동 핀 전환 보류 · 최소 \(Self.kmText(minimum)) 경계 통과 · 수동 전환 필요")
+        }
+        guard branchHandoffHeldKey != key else {
+            branchHandoffTracker.reset()
+            return false
+        }
+        guard BranchHandoffCorridor.distanceAllowsHandoff(meters, accuracyM: location.horizontalAccuracy,
+                                                            minimumM: minimum, maximumM: maximum) else {
+            branchHandoffReason = "설정 거리/최소 거리 범위 밖"
+            branchHandoffTracker.reset()
+            return false
+        }
+        guard routeCurrentSent, !isSendingDestination, service.status == .connected,
               let sample = lastSample, sample.driveStateFresh, sample.gearFresh, sample.gear == .drive,
               let speed = sample.speedKmh, speed.isFinite, speed >= 5,
-              now.timeIntervalSince(sample.date) >= 0, now.timeIntervalSince(sample.date) <= 5,
-              let target = sample.routeDestination, exactCurrentVehicleTargetMatches(target),
+              now.timeIntervalSince(sample.date) >= 0, now.timeIntervalSince(sample.date) <= 5 else {
+            branchHandoffReason = "신선한 차량 주행 정보 대기"
+            branchHandoffTracker.reset()
+            return false
+        }
+        guard let target = sample.routeDestination, exactCurrentVehicleTargetMatches(target),
               lastRouteSendAttemptAt.map({ sample.date >= $0 && location.timestamp >= $0 }) ?? true else {
+            branchHandoffReason = "현재 차량 목적지 확인 대기"
             branchHandoffTracker.reset()
             return false
         }
@@ -2340,10 +2437,17 @@ final class AppModel: ObservableObject {
         let roadMatches = corridor.requiredRoadName.map {
             KakaoSafetyService.shared.corroboratesHandoffRoad($0, lat: lat, lon: lon, now: now)
         } ?? true
+        guard roadMatches else {
+            branchHandoffReason = "현재 도로명/위치 대조 미확인"
+            branchHandoffTracker.reset()
+            return false
+        }
         let fix = BranchHandoffCorridor.Fix(lat: lat, lon: lon, accuracyM: location.horizontalAccuracy,
                                           timestamp: location.timestamp, course: course)
-        return branchHandoffTracker.observe(fix, corridor: corridor, now: now,
-                                            maximumAheadM: maximum, roadMatches: roadMatches)
+        let confirmed = branchHandoffTracker.observe(fix, corridor: corridor, now: now,
+                                                        maximumAheadM: maximum, roadMatches: roadMatches)
+        branchHandoffReason = confirmed ? "진입/진행방향 확인 완료" : "검증 접근 구간/서로 다른 전방 GPS 확인 대기"
+        return confirmed
     }
 
     /// 일괄 전송 모드에서 경유지 도착 시 차량 BLE 재전송 없이 앱 안내만 다음 정차지로 넘긴다.

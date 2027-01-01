@@ -713,6 +713,10 @@ struct DashboardView: View {
     /// 사용자가 내비 모드 화면에 남아 있을 수 있으므로 화면 전환은 하지 않고,
     /// 계기판·잠금화면·PiP의 목적지 안내만 같은 방식으로 끝낸다.
     private func sdkGuideEndedExternally() {
+        // A standalone Kakao routing-pin trip may end although Tesla/our
+        // selected multi-stop trip has not. Keep pending stops for manual
+        // handoff; explicit user cancellation keeps its own path.
+        if model.holdAutomaticPinForManual(reason: "카카오 경유지 안내 종료") { return }
         finishGuidance(reason: "내비 안내 종료")
     }
 
@@ -803,7 +807,7 @@ struct DashboardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 // 정션뷰·차선 안내 오버레이(0.7.112): 설정한 위치·크기대로 계기판 위에 띄운다.
                 // 경로 상세를 펼치면(0.7.130) 상세 패널이 가장 위로 오도록 오버레이를 숨긴다.
-                if !routePanelExpanded {
+                if !routePanelExpanded && !model.activeAutoRoutingPin {
                     RouteGuideOverlayLayer(junctionImage: kakaoSafety.junctionImage,
                                            laneInfos: kakaoSafety.laneInfos,
                                            containerSize: geo.size)
@@ -875,6 +879,15 @@ struct DashboardView: View {
             } else {
                 emptyDestinationCard
             }
+        } else if !suppressedQueue, model.activeAutoRoutingPin,
+                  let plan = model.autoSwitchDetailPlan {
+            if let selected = finalDetailGuide.selectedDrivingGuide(plan: plan, location: model.lastPhoneLocation) {
+                guideDestinationCard(selected, selectedFullRoute: true)
+            } else if let summary = model.activeRoutePlanSummary {
+                activeRoutePlanCard(summary)
+            } else {
+                emptyDestinationCard
+            }
         } else if !suppressedQueue, let guide = routeGuide.guide,
                   latest.map({ guideMatchesLatest(guide, $0) }) ?? true {
             guideDestinationCard(sdkAppliedGuide(guide))
@@ -911,8 +924,8 @@ struct DashboardView: View {
             }
             .frame(width: 54, height: 54)
             VStack(alignment: .leading, spacing: 2) {
-                Text(plan.currentName)
-                    .font(.system(size: 24, weight: .heavy))
+                Text(model.activeAutoHandoffWarning ?? plan.currentName)
+                    .font(.system(size: model.activeAutoHandoffWarning == nil ? 24 : 19, weight: .heavy))
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -922,7 +935,7 @@ struct DashboardView: View {
                     }
                     Text("최종 목적지 \(plan.finalName)")
                         .lineLimit(1)
-                    Text(plan.autoSwitch ? "자동 전환" : "일괄 전송")
+                    Text(model.activeAutoHandoffWarning != nil ? "안전하게 정차 후 전환" : (model.activeAutoRoutingPin ? "선택 경로 확인 중" : (plan.autoSwitch ? "자동 전환" : "일괄 전송")))
                 }
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.85))
@@ -951,7 +964,7 @@ struct DashboardView: View {
         return guide.applying(sdk: sdk)
     }
 
-    private func guideDestinationCard(_ guide: RouteGuide) -> some View {
+    private func guideDestinationCard(_ guide: RouteGuide, selectedFullRoute: Bool = false) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.28)) {
                 routePanelExpanded.toggle()
@@ -964,23 +977,24 @@ struct DashboardView: View {
             // 0.8.5: 경유지 자동 전환 중에는 왼쪽에 최종 목적지 이름+단계 배지(`· 2/3`)를,
             // 오른쪽에는 `16:33 · 15.1km` 압축 표시를 보여 주고 `상세` 문구는 뺀다(높이는 그대로).
             let barInfo = model.activeRouteBarInfo
+            let warning = selectedFullRoute ? model.activeAutoHandoffWarning : nil
             DashboardDestinationCardView(
-                nextSymbol: guide.nextSymbol
-                    ?? RouteGuide.symbolName(type: guide.nextGuideType, guidance: guide.nextGuidance),
-                nextDistanceText: distanceText(guide.nextDistanceM),
-                nextGuidance: guide.nextGuidance,
-                secondSymbol: guide.secondGuidance.isEmpty
+                nextSymbol: warning != nil ? "exclamationmark.triangle.fill" : (guide.nextSymbol
+                    ?? RouteGuide.symbolName(type: guide.nextGuideType, guidance: guide.nextGuidance)),
+                nextDistanceText: warning != nil ? "수동" : distanceText(guide.nextDistanceM),
+                nextGuidance: warning ?? guide.nextGuidance,
+                secondSymbol: warning != nil || guide.secondGuidance.isEmpty
                     ? nil
                     : (guide.secondSymbol
                         ?? RouteGuide.symbolName(type: guide.secondGuideType, guidance: guide.secondGuidance)),
                 secondDistanceText: distanceText(guide.secondDistanceM),
-                secondGuidance: guide.secondGuidance,
+                secondGuidance: warning != nil ? "" : guide.secondGuidance,
                 destinationName: barInfo?.finalName ?? guide.destinationName,
                 detailLabel: barInfo == nil ? (routePanelExpanded ? "접기" : "상세") : "",
                 // 남은 거리·도착 예정 시각(0.7.117): SDK 경로 안내 중이면 KNTrip의
                 // remainDist·remainTime에서 계산한 값이라 내비 모드(KNNaviView)와 같다.
                 // 0.7.182: 경유지 자동 전환 중에는 최종 목적지 기준으로 바꿔 보여 준다.
-                summaryText: destinationSummaryText(guide),
+                summaryText: destinationSummaryText(guide, selectedFullRoute: selectedFullRoute),
                 expanded: routePanelExpanded,
                 stepBadge: barInfo.map { "\($0.step)/\($0.total)" },
                 compactSummary: barInfo != nil)
@@ -992,9 +1006,11 @@ struct DashboardView: View {
     /// 경유지 자동 전환 중에는 최종 목적지까지 남은 예상 시각·거리를 보여 주고(0.7.182),
     /// 0.8.5: `16:33 · 15.1km`처럼 `최종`·`도착` 중복 문구를 빼고 17pt로 압축한다(바 높이는 그대로).
     /// 자동 전환이 아니면 지금 안내 중인 정차지(경유지별) 기준을 그대로 보여 준다.
-    private func destinationSummaryText(_ guide: RouteGuide) -> String {
-        if let final = model.autoSwitchFinalRemaining(guideDurationSec: guide.durationSec,
-                                                      guideRemainingM: guide.remainingM) {
+    private func destinationSummaryText(_ guide: RouteGuide, selectedFullRoute: Bool = false) -> String {
+        // A full-route amount must not be treated as the current leg and have
+        // the remaining legs added a second time.
+        if let final = model.autoSwitchFinalRemaining(guideDurationSec: selectedFullRoute ? .nan : guide.durationSec,
+                                                      guideRemainingM: selectedFullRoute ? .nan : guide.remainingM) {
             let prefix = final.source == .estimate ? "약 " : ""
             let suffix = final.source == .estimate ? "" : " · \(final.source.label)"
             return "\(prefix)\(arrivalText(final.seconds / 60)) · \(String(format: "%.1fkm", final.meters / 1000))\(suffix)"
@@ -1989,6 +2005,9 @@ struct DashboardView: View {
 
     /// 도착 확정 래치. 같은 전송 그룹은 새 목적지를 보낼 때까지 안내·카드를 되살리지 않는다.
     private func latchArrival(_ destination: SendRecord, reason: String) {
+        if destination.stopIndex < destination.stopCount - 1,
+           destination.isAutoRouteWaypoint == true,
+           model.holdAutomaticPinForManual(reason: "차량 경유지 도착") { return }
         guidanceArrivedGroupId = destination.groupId.uuidString
         // 최종 목적지 도착이면 저장된 경유 경로까지 지운다.
         // 경유지 도착 래치에서는 다음 목적지 자동 전환이 이어져야 하므로 지우지 않는다.

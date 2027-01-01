@@ -803,6 +803,40 @@ final class RouteGuideService: ObservableObject {
         }
     }
 
+    /// TBT for the actual selected full remaining route, not a separate SDK
+    /// destination-only route that can turn back to reach a synthetic pin.
+    /// Use the existing cached provider response; no new route requests.
+    func selectedDrivingGuide(plan: AppModel.AutoSwitchDetailPlan, location: CLLocation?) -> RouteGuide? {
+        guard detailOnly, detailPlanID == plan.id, detailState.isEmpty,
+              !polyline.isEmpty, let location,
+              location.horizontalAccuracy > 0, location.horizontalAccuracy <= 25,
+              Date().timeIntervalSince(location.timestamp) >= -0.5,
+              Date().timeIntervalSince(location.timestamp) <= 5,
+              legEndsM.count == plan.waypoints.count + 1,
+              let firstEnd = legEndsM.first, firstEnd > 0 else { return nil }
+        let position = projectPosition(lat: location.coordinate.latitude, lon: location.coordinate.longitude)
+        guard position.offsetM + location.horizontalAccuracy <= 45,
+              position.alongM <= firstEnd + 25 else { return nil }
+        let upcoming = Array(steps.enumerated().lazy.filter {
+            $0.element.alongM - position.alongM > 15 && Self.isMeaningful($0.element)
+        }.prefix(2).map { index, step in
+            RouteStep(id: index + 1, name: step.name, guidance: step.guidance,
+                      guideType: step.guideType, distanceM: step.alongM - position.alongM,
+                      latitude: step.latitude, longitude: step.longitude, symbol: step.symbol)
+        })
+        let next = upcoming.first, second = upcoming.dropFirst().first
+        let remaining = max(0, baseRemainingM - max(0, position.alongM - baseAlongM))
+        let duration = baseRemainingM > 1 ? baseDurationSec * (remaining / baseRemainingM) : 0
+        return RouteGuide(destinationName: destinationName,
+            nextGuidance: Self.text(of: next, fallback: "선택 경로 계속 진행"),
+            nextGuideType: next?.guideType, secondGuideType: second?.guideType,
+            nextDistanceM: next?.distanceM ?? remaining,
+            remainingM: remaining, durationSec: duration, nextName: next?.name ?? "",
+            secondGuidance: Self.text(of: second, fallback: ""),
+            secondDistanceM: next.map { max(0, (second?.distanceM ?? 0) - $0.distanceM) } ?? 0,
+            upcomingSteps: Array(upcoming), nextSymbol: next?.symbol, secondSymbol: second?.symbol)
+    }
+
     func revalidatedRestInsertionIndex(facilityID: String, plan: AppModel.AutoSwitchDetailPlan, place: DestinationPlace) -> Int? {
         guard let rest = guide?.restAreas.first(where: { $0.id == facilityID }),
               GeoMath.distanceM(lat1: rest.latitude, lon1: rest.longitude, lat2: place.latitude, lon2: place.longitude) <= 25 else { return nil }

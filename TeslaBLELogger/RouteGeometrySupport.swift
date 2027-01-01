@@ -572,11 +572,38 @@ struct BranchHandoffCorridor: Codable, Equatable {
     /// Shared motorway anchors need additional, current road-name corroboration.
     /// Distinct branches have independently compared geometry instead.
     let requiredRoadName: String?
+    // Legacy saved plans decode nil: they must not silently retain close-range automation.
+    var minimumAheadM: Double? = nil
+
+    static func minimumLead(highway: Bool) -> Double { highway ? 2_000 : 1_000 }
+
+    var hasVerifiedMinimumLead: Bool {
+        guard let minimumAheadM, minimumAheadM == 1_000 || minimumAheadM == 2_000 else { return false }
+        return runs.contains { run in
+            guard let first = run.first, let last = run.last,
+                  last.alongM - first.alongM >= 80 else { return false }
+            return run.allSatisfy { pin.alongM - $0.alongM >= minimumAheadM }
+        }
+    }
+
+    static func distanceAllowsHandoff(_ meters: Double, accuracyM: Double,
+                                      minimumM: Double, maximumM: Double) -> Bool {
+        meters.isFinite && accuracyM.isFinite && accuracyM > 0 && accuracyM <= 15
+            && minimumM.isFinite && (minimumM == 1_000 || minimumM == 2_000)
+            && maximumM.isFinite && meters - accuracyM >= minimumM
+            && meters + accuracyM <= maximumM
+    }
+
+    static func distanceFromPin(_ point: RouteGeometrySupport.Point, pin: RouteGeometrySupport.Point) -> Double {
+        let latitude = (point.lat + pin.lat) / 2
+        return hypot((point.lon - pin.lon) * 111_320 * cos(latitude * .pi / 180),
+                     (point.lat - pin.lat) * 111_320)
+    }
 
     static func make(points: [RouteGeometrySupport.Point], eligible: [Bool],
                      pin: RouteGeometrySupport.Point, maximumAheadM: Double,
-                     requiredRoadName: String? = nil) -> BranchHandoffCorridor? {
-        guard points.count == eligible.count, maximumAheadM.isFinite, maximumAheadM >= 220,
+                     requiredRoadName: String? = nil, minimumAheadM: Double = 100) -> BranchHandoffCorridor? {
+        guard points.count == eligible.count, maximumAheadM.isFinite, minimumAheadM.isFinite, minimumAheadM >= 100, maximumAheadM >= minimumAheadM + 120,
               pin.alongM.isFinite else { return nil }
         var runs: [[Node]] = []
         var run: [Node] = []
@@ -588,7 +615,8 @@ struct BranchHandoffCorridor: Codable, Equatable {
         }
         for (index, p) in points.enumerated() {
             let remain = pin.alongM - p.alongM
-            guard eligible[index], remain.isFinite, remain >= 100, remain <= min(maximumAheadM, 10_000),
+            guard eligible[index], remain.isFinite, remain >= minimumAheadM + (minimumAheadM >= 1000 ? 20 : 0), remain <= min(maximumAheadM, 10_000),
+                  (minimumAheadM < 1000 || distanceFromPin(p, pin: pin) >= minimumAheadM + 20),
                   p.lat.isFinite, p.lon.isFinite, abs(p.lat) <= 90, abs(p.lon) <= 180 else {
                 flush(); continue
             }
@@ -609,7 +637,49 @@ struct BranchHandoffCorridor: Codable, Equatable {
         flush()
         guard !runs.isEmpty else { return nil }
         return BranchHandoffCorridor(pin: Node(lat: pin.lat, lon: pin.lon, alongM: pin.alongM),
-                                     runs: Array(runs.prefix(8)), requiredRoadName: requiredRoadName)
+                                     runs: Array(runs.prefix(8)), requiredRoadName: requiredRoadName, minimumAheadM: minimumAheadM)
+    }
+
+    /// Nearest-line distance alone accepts an opposite-direction traversal or
+    /// a loop returning to a pin. Match ordered, directed segments, including
+    /// the pin itself. Reject ambiguous repeated traversals instead of guessing.
+    private func orderedApproachMatches(_ nodes: [Node], path: [RouteGeometrySupport.Point]) -> Bool {
+        guard nodes.count >= 2, path.count >= 2 else { return false }
+        func project(_ node: Node, heading: Double?) -> Double? {
+            let lonScale = 111_320 * max(0.01, cos(node.lat * .pi / 180))
+            var candidates: [(along: Double, distance: Double, heading: Double)] = []
+            for (a, b) in zip(path, path.dropFirst()) {
+                let span = b.alongM - a.alongM
+                guard span > 0 else { continue }
+                let ax = (a.lon - node.lon) * lonScale, ay = (a.lat - node.lat) * 111_320
+                let dx = (b.lon - a.lon) * lonScale, dy = (b.lat - a.lat) * 111_320
+                let squared = dx * dx + dy * dy
+                guard squared.isFinite, squared > 0 else { continue }
+                let t = max(0, min(1, -(ax * dx + ay * dy) / squared))
+                let distance = hypot(ax + t * dx, ay + t * dy)
+                guard distance <= 20 else { continue }
+                candidates.append((a.alongM + t * span, distance,
+                    (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)))
+            }
+            guard let best = candidates.filter({ candidate in heading.map { Self.directionDifference(candidate.heading, $0) <= 45 } ?? true })
+                    .min(by: { $0.distance < $1.distance }),
+                  !candidates.contains(where: { abs($0.along - best.along) > 80 && $0.distance <= best.distance + 10 }) else { return nil }
+            return best.along
+        }
+        var previous: Double?
+        for i in nodes.indices {
+            let a = nodes[max(0, i - 1)], b = nodes[min(nodes.count - 1, i + 1)]
+            let dx = (b.lon - a.lon) * 111_320 * cos(nodes[i].lat * .pi / 180)
+            let dy = (b.lat - a.lat) * 111_320
+            let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+            guard let along = project(nodes[i], heading: heading),
+                  previous.map({ along >= $0 - 5 }) ?? true else { return false }
+            previous = along
+        }
+        guard let previous, let pinAlong = project(pin, heading: nil),
+              let last = nodes.last else { return false }
+        let expected = pin.alongM - last.alongM
+        return pinAlong > previous && abs((pinAlong - previous) - expected) <= max(120, expected * 0.15)
     }
 
     /// Only forward corridor segments after the preceding planned stop are
@@ -618,10 +688,10 @@ struct BranchHandoffCorridor: Codable, Equatable {
         let kept = runs.compactMap { run -> [Node]? in
             let nodes = run.filter { $0.alongM >= previousAlongM + 80 }
             guard let first = nodes.first, let last = nodes.last, last.alongM - first.alongM >= 80,
-                  RouteGeometrySupport.distances(from: nodes.map(\.point), to: path).allSatisfy({ $0 <= 20 }) else { return nil }
+                  orderedApproachMatches(nodes, path: path) else { return nil }
             return nodes
         }
-        return kept.isEmpty ? nil : BranchHandoffCorridor(pin: pin, runs: kept, requiredRoadName: requiredRoadName)
+        return kept.isEmpty ? nil : BranchHandoffCorridor(pin: pin, runs: kept, requiredRoadName: requiredRoadName, minimumAheadM: minimumAheadM)
     }
 
     func matchesPin(lat: Double, lon: Double) -> Bool {
@@ -669,7 +739,7 @@ struct BranchHandoffCorridor: Codable, Equatable {
                 let offset = hypot(ax + t * dx, ay + t * dy)
                 let along = a.alongM + span * t
                 let remain = pin.alongM - along
-                guard offset + fix.accuracyM <= 25, remain >= 100, remain <= maximumAheadM else { continue }
+                guard offset + fix.accuracyM <= 25, remain >= (minimumAheadM ?? 100), remain <= maximumAheadM else { continue }
                 let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
                 candidates.append(.init(run: runID, alongM: along, offsetM: offset, heading: heading))
             }

@@ -76,8 +76,49 @@ struct RouteGeometrySmoke {
         assert(check(&tracker, fix(560, 0, 6), route: road, road: true), "corroborated same-way progress")
     }
 
+    private static func verifyMinimumLeadPolicy() {
+        let path: [Point] = stride(from: 0.0, through: 6000.0, by: 40).map { point($0, 0, $0) }
+        let pin = point(5600, 0, 5600)
+        let all = path.map { _ in true }
+        let motorway = BranchHandoffCorridor.make(points: path, eligible: all, pin: pin,
+            maximumAheadM: 5000, requiredRoadName: "Synthetic motorway", minimumAheadM: 2000)!
+        assert(motorway.hasVerifiedMinimumLead, "new motorway minimum verified")
+        assert(motorway.runs.flatMap { $0 }.allSatisfy { pin.alongM - $0.alongM >= 2000 }, "no late motorway corridor")
+        assert(motorway.runs.flatMap { $0 }.contains { pin.alongM - $0.alongM >= 3000 }, "long motorway approach remains")
+        let urban = BranchHandoffCorridor.make(points: path, eligible: all, pin: pin,
+            maximumAheadM: 2000, minimumAheadM: 1000)!
+        assert(urban.hasVerifiedMinimumLead, "urban >=1km corridor")
+        let short = path.map { $0.alongM >= 4900 }
+        assert(BranchHandoffCorridor.make(points: path, eligible: short, pin: pin,
+            maximumAheadM: 5000, minimumAheadM: 1000) == nil, "short approach cannot fall through to 50m")
+        assert(motorway.validated(after: 4200, against: path) == nil, "previous stop can eliminate entire qualifying approach")
+        let reversed = path.reversed().map { point($0.alongM, 0, 6000 - $0.alongM) }
+        assert(motorway.validated(after: 0, against: reversed) == nil, "same road in reverse is not a verified approach")
+        assert(motorway.validated(after: 0, against: path)?.hasVerifiedMinimumLead == true, "forward matching road retains long approach")
+        assert(!BranchHandoffCorridor.distanceAllowsHandoff(500, accuracyM: 7, minimumM: 1000, maximumM: 5000),
+            "500m not eligible")
+        assert(!BranchHandoffCorridor.distanceAllowsHandoff(1500, accuracyM: 7, minimumM: 2000, maximumM: 5000),
+            "1.5km motorway not eligible")
+        assert(!BranchHandoffCorridor.distanceAllowsHandoff(2000, accuracyM: 7, minimumM: 2000, maximumM: 5000),
+            "minimum includes uncertainty margin")
+        assert(BranchHandoffCorridor.distanceAllowsHandoff(3500, accuracyM: 7, minimumM: 2000, maximumM: 5000),
+            "verified motorway window may be 3.5km")
+        assert(!BranchHandoffCorridor.distanceAllowsHandoff(5001, accuracyM: 7, minimumM: 2000, maximumM: 5000),
+            "configured upper bound unchanged")
+        assert(BranchHandoffCorridor.distanceAllowsHandoff(1100, accuracyM: 7, minimumM: 1000, maximumM: 2000),
+            "ordinary road min 1km")
+        let encoded = try! JSONEncoder().encode(motorway)
+        let decoded = try! JSONDecoder().decode(BranchHandoffCorridor.self, from: encoded)
+        assert(decoded == motorway && decoded.hasVerifiedMinimumLead, "new metadata roundtrip")
+        var old = try! JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        old.removeValue(forKey: "minimumAheadM")
+        let legacy = try! JSONDecoder().decode(BranchHandoffCorridor.self, from: JSONSerialization.data(withJSONObject: old))
+        assert(!legacy.hasVerifiedMinimumLead, "saved 274 pins require replan/manual, no close fallback")
+    }
+
     static func main() {
         verifyEarlyHandoff()
+        verifyMinimumLeadPolicy()
         let roads: [RouteGeometrySupport.RoadSpan] = [
             .init(name: "일반", startM: 0, endM: 1000, highway: false),
             .init(name: "간선 A", startM: 1000, endM: 7000, highway: true),

@@ -238,6 +238,13 @@ struct NaviModeView: View {
     var body: some View {
         VStack(spacing: 0) {
             statusBar
+            if model.activeAutoRoutingPin {
+                Text("카카오 별도 경유지 안내 · 선택 경로/차량 경로와 다를 수 있음")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DriveTheme.orange)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3)
+            }
             naviViewArea
                 // 0.7.145: 내비 목적지 검색 버튼을 상단 상태바에서 지도 좌하단으로 옮겼다.
                 .overlay(alignment: .bottomLeading) {

@@ -2657,6 +2657,9 @@ enum KakaoRecommendedRoutePlanner {
         /// 자동 경유지가 없을 때 팝업 주황 핀 자리에 표시할 한 줄 안내
         /// (예: "갈라진 구간에 안전 지점 없음 · 목적지만 전송").
         var autoWaypointNote: String? = nil
+        var manualHandoffCount: Int {
+            autoWaypoints.filter { $0.branchHandoffCorridor?.hasVerifiedMinimumLead != true }.count
+        }
         /// 경유지별로 실제 적용되는 자동 전환 거리(km). mergedWaypoints와 같은 순서다.
         var perStopSwitchKm: [Double] = []
         /// 카카오 응답 유료 요금(원, summary.fare.toll). 팝업 예상 통행료 표시에 쓴다(0.7.192).
@@ -3021,25 +3024,46 @@ enum KakaoRecommendedRoutePlanner {
                               let after = pointAt(in: base, alongM: along + 150) else { return false }
                         return bearingChange(before: before, mid: (point.lat, point.lon), after: after) <= 20
                     }
-                    guard let point = (window.preferLate ? eligible.last : eligible.first) else { continue }
+                    guard let fallback = (window.preferLate ? eligible.last : eligible.first) else { continue }
                     let desired = appliedDesiredKm(highway: true, context: context)
-                    // Shared motorway protection: confirm the same named
-                    // mainline before the pin, after its last known direction
-                    // change. Runtime also requires a fresh SDK road match,
-                    // raw GPS and forward progress (not planned route alone).
-                    let priorGuide = base.guideAlongM.filter { $0 < point.alongM }.max() ?? 0
-                    let earliest = max(priorGuide + 100, window.range.lowerBound - 350)
-                    let evidence = approachSamples.map { p in
-                        p.alongM >= earliest && p.alongM <= point.alongM - 100
-                            && roadName(in: base, at: p.alongM - 200) == window.name
-                            && roadName(in: base, at: p.alongM) == window.name
-                            && roadName(in: base, at: p.alongM + 100) == window.name
+                    let maximum = min(5_000, desired * 1000)
+                    let minimum = BranchHandoffCorridor.minimumLead(highway: true)
+                    func approachStart(_ point: RouteGeometrySupport.Point) -> Double {
+                        let priorGuide = base.guideAlongM.filter { $0 < point.alongM }.max() ?? 0
+                        let priorManual = base.sectionBoundsM.filter { $0 < point.alongM }.max() ?? 0
+                        let priorPin = pins.filter { $0.alongM < point.alongM }.map(\.alongM).max() ?? 0
+                        return max(priorGuide + 100, max(priorManual, priorPin) + 80)
                     }
-                    let early = BranchHandoffCorridor.make(points: approachSamples,
-                        eligible: evidence, pin: point, maximumAheadM: min(1000, desired * 1000),
-                        requiredRoadName: window.name)
-                    pins.append(AutoWaypointCandidate(alongM: point.alongM, lat: point.lat,
-                        lon: point.lon, road: window.name, desiredSwitchKm: desired,
+                    // Prefer 3–5 km evidence, then shorter but >=2 km, without
+                    // moving an anchor outside its required protection window.
+                    let ranked = eligible.sorted { l, r in
+                        let left = min(maximum, l.alongM - approachStart(l))
+                        let right = min(maximum, r.alongM - approachStart(r))
+                        if left != right { return left > right }
+                        return window.preferLate ? l.alongM > r.alongM : l.alongM < r.alongM
+                    }
+                    var selected = fallback
+                    var early: BranchHandoffCorridor? = nil
+                    for point in ranked.prefix(12) {
+                        let earliest = approachStart(point)
+                        guard point.alongM - earliest >= minimum + 120 else { continue }
+                        let evidence = approachSamples.map { p in
+                            p.alongM >= earliest && p.alongM <= point.alongM - minimum
+                                && roadName(in: base, at: p.alongM - 200) == window.name
+                                && roadName(in: base, at: p.alongM) == window.name
+                                && roadName(in: base, at: p.alongM + 100) == window.name
+                        }
+                        if let corridor = BranchHandoffCorridor.make(points: approachSamples,
+                            eligible: evidence, pin: point, maximumAheadM: maximum,
+                            requiredRoadName: window.name, minimumAheadM: minimum),
+                           corridor.hasVerifiedMinimumLead {
+                            selected = point
+                            early = corridor
+                            break
+                        }
+                    }
+                    pins.append(AutoWaypointCandidate(alongM: selected.alongM, lat: selected.lat,
+                        lon: selected.lon, road: window.name, desiredSwitchKm: desired,
                         switchKm: desired, highway: true, branchRadiusM: 50,
                         branchRequirementIDs: [requirement], earlyHandoff: early))
                 }
@@ -3050,6 +3074,7 @@ enum KakaoRecommendedRoutePlanner {
         }
 
         var attempts = 0
+        var bestHandoff: (option: RouteOption, diagnostic: String, covered: Int)?
         // 모든 후보 공통: 이탈 지점 핀 보강 재검증까지 최대 6회(0.8.27).
         let attemptCap = maxValidationAttempts
         var failureNotes: [String] = []
@@ -3205,13 +3230,22 @@ enum KakaoRecommendedRoutePlanner {
                 let hint = builtOption.autoSwitchHint
                 let km = String(format: "%.1fkm", checkRoute.distanceM / 1000)
                 let minutes = Int((checkRoute.durationSec / 60).rounded())
+                let coverage = Set(chosen.flatMap(\.branchRequirementIDs)).count
+                func retainHandoff(_ option: RouteOption, diagnostic: String) {
+                    if let best = bestHandoff {
+                        guard coverage > best.covered || (coverage == best.covered &&
+                            option.manualHandoffCount < best.option.manualHandoffCount) else { return }
+                    }
+                    bestHandoff = (option, diagnostic, coverage)
+                }
                 if priority == "FREE" {
                     let checkToll = checkRoute.tollFare
                     if checkToll == 0 {
                         // 유료 0원 확인: 바로 채택하고 남은 검증 호출을 아낀다.
-                        return OptionOutcome(
-                            option: builtOption,
-                            diagnostic: "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint) · 유료 0원)")
+                        let diagnostic = "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint) · 유료 0원)"
+                        if builtOption.manualHandoffCount == 0 { return OptionOutcome(option: builtOption, diagnostic: diagnostic) }
+                        retainHandoff(builtOption, diagnostic: diagnostic)
+                        break validation
                     }
                     retainPartial(chosen, checkRoute: checkRoute)
                     // 유료 요금이 남으면 가장 작은 요금의 후보를 남겨 두고, 자리(capAuto)가 있으면
@@ -3220,7 +3254,7 @@ enum KakaoRecommendedRoutePlanner {
                         + (checkToll.map { " · 유료 구간 일부 포함(약 \($0)원)" } ?? " · 유료 요금 미확인")
                     if tollFallback == nil || (checkToll ?? Int.max) < (tollFallback!.toll ?? Int.max) {
                         var uncertainOption = builtOption
-                        uncertainOption.autoWaypointNote = checkToll.map { "유료 통행료 약 \($0)원 · 무료 경로 미확인" } ?? "통행료 미확인 · 무료 경로 미확인"
+                        uncertainOption.autoWaypointNote = [builtOption.autoWaypointNote, checkToll.map { "유료 통행료 약 \($0)원 · 무료 경로 미확인" } ?? "통행료 미확인 · 무료 경로 미확인"].compactMap { $0 }.joined(separator: " · ")
                         tollFallback = (option: uncertainOption, toll: checkToll, diagnostic: tollNote)
                     }
                     failureNotes.append("\(chosen.count)곳 " + (checkToll.map { "유료 \($0)원" } ?? "유료 요금 미확인"))
@@ -3235,11 +3269,13 @@ enum KakaoRecommendedRoutePlanner {
                     }
                     break validation
                 }
-                return OptionOutcome(
-                    option: builtOption,
-                    diagnostic: "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint))")
+                let diagnostic = "\(priority) 자동 경유지 \(autoWaypoints.count)곳(\(km) · \(minutes)분 · \(hint))"
+                if builtOption.manualHandoffCount == 0 { return OptionOutcome(option: builtOption, diagnostic: diagnostic) }
+                retainHandoff(builtOption, diagnostic: diagnostic)
+                break validation
             }
         }
+        if let bestHandoff { return OptionOutcome(option: bestHandoff.option, diagnostic: bestHandoff.diagnostic) }
 
         // Full route verification failed: keep only geometry-safe divergent pins, not regular
         // spacing/fill pins. Preserve the selected base route's line/ETA; a failed requery is
@@ -3317,8 +3353,11 @@ enum KakaoRecommendedRoutePlanner {
             if tollPreviewBasis == .validated, note == nil, let early = candidate.earlyHandoff {
                 let previousManual = base.sectionBoundsM.filter { $0 < candidate.alongM }.max() ?? 0
                 let previousAuto = chosen.filter { $0.alongM < candidate.alongM }.map(\.alongM).max() ?? 0
-                stop.branchHandoffCorridor = early.validated(after: max(previousManual, previousAuto),
-                                                            against: displayRoute.points)
+                let validated = early.validated(after: max(previousManual, previousAuto),
+                                                against: displayRoute.points)
+                if validated?.hasVerifiedMinimumLead == true {
+                    stop.branchHandoffCorridor = validated
+                }
             }
             rawInsertions.append((index: item.index, order: offset, stop: stop,
                                   switchKm: candidate.switchKm, highway: candidate.highway))
@@ -3356,20 +3395,17 @@ enum KakaoRecommendedRoutePlanner {
         }
         let autoHighways = autoWaypoints.map { highwayByID[$0.id] ?? isHighwayRoad($0.place.roadAddress) }
         let coveredCount = Set(chosen.flatMap(\.branchRequirementIDs)).count
-        let branchRadii = autoWaypoints.compactMap(\.branchSwitchRadiusM)
         let partial = branchRequirementCount > coveredCount
-        let regularStops = autoWaypoints.filter { $0.branchSwitchRadiusM == nil }
+        let earlyCount = autoWaypoints.filter { $0.branchHandoffCorridor?.hasVerifiedMinimumLead == true }.count
+        let manualCount = autoWaypoints.count - earlyCount
         var hintParts: [String] = []
-        if !regularStops.isEmpty {
-            hintParts.append(switchHint(kms: regularStops.map { switchKmByID[$0.id] ?? autoSwitchKm },
-                                        highways: regularStops.map { highwayByID[$0.id] ?? false }))
-        }
-        if !branchRadii.isEmpty {
-            let earlyCount = autoWaypoints.filter { $0.branchHandoffCorridor != nil }.count
-            hintParts.append(earlyCount > 0 ? "진입 확인 우선 · 미확인 시 핀 근접" : "분기 핀 근접 후 전환")
-        }
+        if earlyCount > 0 { hintParts.append("일반 1km·고속도로 2km 이상 진입 확인 후 전환 \(earlyCount)곳") }
+        if manualCount > 0 { hintParts.append("조기 전환 미검증 \(manualCount)곳 · 수동 전환만") }
         if partial { hintParts.append("일부 분기 미확인") }
         let hint = hintParts.joined(separator: " · ")
+        let notes = [note, manualCount > 0 ? "조기 전환 거리 미검증 · 수동 전환 필요" : nil]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let combinedNote: String? = notes.isEmpty ? nil : notes
         return RouteOption(
             id: priority,
             label: candidateLabel(for: priority),
@@ -3383,7 +3419,7 @@ enum KakaoRecommendedRoutePlanner {
             switchKm: perStopSwitchKm.first ?? autoSwitchKm,
             usesHighwayWaypoint: autoHighways.contains(true),
             autoSwitchHint: hint,
-            autoWaypointNote: note,
+            autoWaypointNote: combinedNote,
             perStopSwitchKm: perStopSwitchKm,
             tollFare: tollFare,
             tollPreviewBasis: tollPreviewBasis)
@@ -3499,7 +3535,11 @@ enum KakaoRecommendedRoutePlanner {
                 return abs(prior.alongM - pin.alongM) >= max(180, radius + priorRadius + 100)
             }
         }
-        guard var pick = viable.min(by: { $0.score < $1.score }) else { return nil }
+        guard var pick = viable.min(by: { lhs, rhs in
+            let left = lhs.earlyHandoff?.hasVerifiedMinimumLead == true
+            let right = rhs.earlyHandoff?.hasVerifiedMinimumLead == true
+            return left != right ? left : lhs.score < rhs.score
+        }) else { return nil }
         // Requirement IDs for this reroute are unrelated to the original alternatives.
         pick.branchRequirementIDs = []
         return pick
@@ -3526,6 +3566,7 @@ enum KakaoRecommendedRoutePlanner {
         var branchRadiusM: Double? = nil
         var branchRequirementIDs: [Int] = []
         var earlyHandoff: BranchHandoffCorridor? = nil
+        var handoffLeadM: Double = 0
     }
 
     /// 자동 전환 거리 설정값 묶음.
@@ -3689,14 +3730,40 @@ enum KakaoRecommendedRoutePlanner {
             let score = Double(covered.count) * -1000 - min(separation, 1000) + turn * 8
                 - (stableRoad ? 80 : 0) - (specialRoad ? 120 : 0)
                 + min(centerDistance, 2_000) * 0.1
+            let minimumLead = BranchHandoffCorridor.minimumLead(highway: highway)
+            let maximumLead = min(5_000, desired * 1000)
+            // Cheap pre-ranking: ensure an uninterrupted candidate window before
+            // building exact corridor geometry for the selected pins. A short
+            // divergence stays manual-only, never a fabricated large radius.
+            var runStart: Double?
+            var potential = 0.0
+            let earliestIndex = max(0, index - Int(ceil(maximumLead / 40)) - 2)
+            for i in earliestIndex..<index {
+                let p = points[i], remain = along - p.alongM
+                let eligible = remain >= minimumLead + 20 && remain <= maximumLead
+                    && p.alongM >= anchorAlong + 80
+                    && BranchHandoffCorridor.distanceFromPin(p, pin: point) >= minimumLead + 20
+                    && covered.allSatisfy { id in
+                        let w = windows[id]
+                        return w.range.contains(i)
+                            && p.alongM >= points[w.range.lowerBound].alongM + 80
+                            && w.distances[i].isFinite && w.distances[i] >= 85
+                    }
+                if eligible {
+                    if runStart == nil { runStart = p.alongM }
+                    if let first = runStart, p.alongM - first >= 80 {
+                        potential = max(potential, along - first)
+                    }
+                } else { runStart = nil }
+            }
             pool.append(AutoWaypointCandidate(alongM: along, lat: point.lat, lon: point.lon, road: road,
                                                desiredSwitchKm: desired, switchKm: desired, highway: highway,
                                                separation: separation, score: score, branchRadiusM: radius,
-                                               branchRequirementIDs: covered))
+                                               branchRequirementIDs: covered, handoffLeadM: potential))
         }
         guard !pool.isEmpty else { return ([], windows.count + unresolvedPairs) }
 
-        func select(early: Bool) -> [AutoWaypointCandidate] {
+        func select(early: Bool, preferHandoff: Bool) -> [AutoWaypointCandidate] {
             // 상한(10곳)보다 분기가 많으면 길고 크게 갈라진 분기부터 채우고, 나머지는 미검증으로 남긴다(0.8.27).
             let chronological = windows.indices.sorted {
                 windows[$0].range.lowerBound < windows[$1].range.lowerBound
@@ -3709,7 +3776,8 @@ enum KakaoRecommendedRoutePlanner {
                 }
                 : chronological
             let inputs = pool.map {
-                RouteGeometrySupport.BranchCandidate(alongM: $0.alongM, score: $0.score,
+                RouteGeometrySupport.BranchCandidate(alongM: $0.alongM,
+                    score: $0.score - (preferHandoff && $0.handoffLeadM > 0 ? 15_000 + min(5_000, $0.handoffLeadM) : 0),
                                                      radiusM: $0.branchRadiusM ?? 0,
                                                      requirements: $0.branchRequirementIDs)
             }
@@ -3733,12 +3801,14 @@ enum KakaoRecommendedRoutePlanner {
                 }
                 pin.earlyHandoff = BranchHandoffCorridor.make(points: points, eligible: eligible,
                     pin: (pin.lat, pin.lon, pin.alongM),
-                    maximumAheadM: min(pin.desiredSwitchKm * 1000, 2000))
+                    maximumAheadM: min(pin.desiredSwitchKm * 1000, 5_000),
+                    minimumAheadM: BranchHandoffCorridor.minimumLead(highway: pin.highway))
                 return pin
             }
         }
         var sets: [[AutoWaypointCandidate]] = []
-        for selection in [select(early: true), select(early: false)] where !selection.isEmpty {
+        for selection in [select(early: true, preferHandoff: true), select(early: false, preferHandoff: true),
+                          select(early: true, preferHandoff: false), select(early: false, preferHandoff: false)] where !selection.isEmpty {
             if !sets.contains(where: { $0.map(\.alongM) == selection.map(\.alongM) }) { sets.append(selection) }
 
         }
@@ -3747,6 +3817,11 @@ enum KakaoRecommendedRoutePlanner {
             let left = Set(lhs.element.flatMap(\.branchRequirementIDs)).count
             let right = Set(rhs.element.flatMap(\.branchRequirementIDs)).count
             if left != right { return left > right }
+            let verifiedLeft = lhs.element.filter { $0.earlyHandoff?.hasVerifiedMinimumLead == true }.count
+            let verifiedRight = rhs.element.filter { $0.earlyHandoff?.hasVerifiedMinimumLead == true }.count
+            let manualLeft = lhs.element.count - verifiedLeft
+            let manualRight = rhs.element.count - verifiedRight
+            if manualLeft != manualRight { return manualLeft < manualRight }
             if lhs.element.count != rhs.element.count { return lhs.element.count < rhs.element.count }
             return lhs.offset < rhs.offset
         }.map { $0.element }
@@ -4459,7 +4534,9 @@ struct RouteCompareSheet: View {
 
     /// 주황/노란색 작은 글씨 1~2줄 + 연한 주황 둥근 배경. 폭이 좁으면 자동으로 줄바꿈한다.
     private func routeWarningBanner(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> some View {
-        Text(option.isFreeRoad ? Self.freeRoadWarning : Self.otherRouteWarning)
+        Text(option.manualHandoffCount > 0
+             ? "⚠️ 조기 전환 미검증 \(option.manualHandoffCount)곳: 자동 전환하지 않아요. 안전하게 정차한 뒤 다음 경유지를 직접 전환하세요."
+             : (option.isFreeRoad ? Self.freeRoadWarning : Self.otherRouteWarning))
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(DriveTheme.orange)
             .multilineTextAlignment(.leading)
