@@ -14,7 +14,7 @@
           "date": "2027-01-01T00:29:41Z",
           "size": 38620530,
           "minOSVersion": "16.2",
-          "localizedDescription": "테스트 · 빌드 270 · 97c6999\n• test 0.8.43 (270): FSD 마지막 확인 배지 개선",
+          "localizedDescription": "테스트 · 빌드 270 · 97c6999\n• 과속 경고 음성을 선택한 8번 고급 내비게이션형 여성 목소리로 교체 (오프라인 재생).\n• 기존 3음 차임, 경고 기준 및 음성 볼륨 유지. 음원 오류 시 기본 TTS 대체.\n• FSD 일시 수신 공백은 회색 시계 아이콘과 마지막 활성 확인 표시. 실제 비활성·비D 확인 시 즉시 숨김.\n• 신선한 활성 데이터만 초록색으로 표시. BLE 판정 및 주행 통계 유지.",
           "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53061480942/DriveLog-unsigned.ipa"
         },
         {
