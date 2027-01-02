@@ -3281,15 +3281,15 @@ enum KakaoRecommendedRoutePlanner {
                             ProtectionPinReselection.PlannedPin(alongM: $0.alongM,
                                                                 requirementIDs: $0.branchRequirementIDs)
                         },
-                        keptAlongM: Set(verified.map(\.alongM)),
-                        alternates: highwayAlternates),
+                        keptAlongM: Set(verified.map { $0.alongM }),
+                        alternates: highwayAlternates.mapValues { $0.map { $0.alongM } }),
                        let backup = highwayAlternates[choice.requirementID]?.first(where: {
                            $0.alongM == choice.alongM
                        }) {
                         let trial = geometryEligible(verified + [backup], route: base)
-                        let trialKey = trial.map(\.alongM)
+                        let trialKey: [Double] = trial.map { $0.alongM }
                         if trial.count == verified.count + 1,
-                           trialKey != chosen.map(\.alongM),
+                           trialKey != chosen.map { $0.alongM },
                            !expandedSets.contains(trialKey) {
                             failureNotes.append("보호구간 핀 재선정 시도(같은 구간 대체 후보 \(trial.count)곳 조합)")
                             chosen = trial
