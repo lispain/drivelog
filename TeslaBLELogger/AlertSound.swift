@@ -87,8 +87,11 @@ final class AlertSound {
     private var interruptionObserver: NSObjectProtocol?
 
     private var lastOverBeep: Date = .distantPast
-    private var voicePolicy = OverSpeedVoicePolicy()
+    private var voicePolicy = OverSpeedVoiceSerializationPolicy()
     private var preparedOutputIDs: [String] = []
+    /// 0.8.58: 카카오 SDK 단속 음성 ↔ 앱 과속 음성 직렬화 상태.
+    private var lastOverSpeedActive = false
+    private var pendingTimeoutWork: DispatchWorkItem?
     var onLog: ((String) -> Void)?
 
     private var isWarningVoicePlaying: Bool {
@@ -170,13 +173,75 @@ final class AlertSound {
     }
 
     func updateOverSpeedVoice(active: Bool) {
+        lastOverSpeedActive = active
         let enabled = DriveSettings.voiceGuide && DriveSettings.cameraAlerts && !CallState.isOnCall
         switch voicePolicy.evaluate(active: active, enabled: enabled, playing: isWarningVoicePlaying,
                                     now: ProcessInfo.processInfo.systemUptime) {
-        case .start: playOverSpeedVoice()
-        case .stop: stopOverSpeedVoice(reason: "음성 설정/통화/인터럽트")
-        case .none: break
+        case .play:
+            playOverSpeedVoice()
+        case .timeoutPlay:
+            onLog?("진단: 과속 음성 대기 상한 초과 · 재생")
+            playOverSpeedVoice()
+        case .timeoutDiscard:
+            onLog?("진단: 과속 음성 대기 상한 초과 · 폐기")
+        case .hold:
+            onLog?("진단: 과속 음성 대기 · 카카오 SDK 재생 중")
+            schedulePendingTimeout()
+        case .discardPending:
+            onLog?("진단: 대기 폐기 · 과속 해소")
+        case .stop:
+            stopOverSpeedVoice(reason: "음성 설정/통화/인터럽트")
+        case .none:
+            break
         }
+    }
+
+    /// 0.8.58: 카카오 SDK 단속 음성 재생 시작(willPlay).
+    /// 진행 중인 앱 과속 음성은 SDK 음성에 양보하고, 시작 예정이던 과속 음성은 종료 후로 보류한다.
+    func kakaoSafetyVoiceStarted() {
+        let enabled = DriveSettings.voiceGuide && DriveSettings.cameraAlerts && !CallState.isOnCall
+        switch voicePolicy.kakaoVoiceStarted(now: ProcessInfo.processInfo.systemUptime,
+                                             active: lastOverSpeedActive, enabled: enabled,
+                                             playing: isWarningVoicePlaying) {
+        case .stop:
+            stopOverSpeedVoice(reason: "카카오 단속 음성 시작")
+            schedulePendingTimeout()
+        default:
+            break
+        }
+    }
+
+    /// 0.8.58: 카카오 SDK 단속 음성 재생 종료(didFinish).
+    /// 최신 과속 상태를 다시 확인해 여전히 유효하면 재생하고, 해소됐으면 대기 음성을 폐기한다.
+    func kakaoSafetyVoiceFinished() {
+        pendingTimeoutWork?.cancel()
+        let enabled = DriveSettings.voiceGuide && DriveSettings.cameraAlerts && !CallState.isOnCall
+        switch voicePolicy.kakaoVoiceFinished(active: lastOverSpeedActive, enabled: enabled,
+                                              playing: isWarningVoicePlaying,
+                                              now: ProcessInfo.processInfo.systemUptime) {
+        case .play:
+            playOverSpeedVoice()
+        case .discardPending:
+            onLog?("진단: 대기 폐기 · 과속 해소")
+        default:
+            break
+        }
+    }
+
+    /// didFinish가 오지 않는 예외를 대비한 안전 대기 상한 검사 예약.
+    private func schedulePendingTimeout() {
+        pendingTimeoutWork?.cancel()
+        guard voicePolicy.pending else { return }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.voicePolicy.pending else { return }
+                self.updateOverSpeedVoice(active: self.lastOverSpeedActive)
+            }
+        }
+        pendingTimeoutWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + OverSpeedVoiceSerializationPolicy.maxWaitSeconds + 0.05,
+            execute: work)
     }
 
     /// 하차·주행 세션 종료 또는 알림 설정 꺼짐은 짧은 속도 변화와 달리 즉시 취소한다.
@@ -185,7 +250,9 @@ final class AlertSound {
         beepPlayer?.stop()
         beepPlayer = nil
         lastOverBeep = .distantPast
+        pendingTimeoutWork?.cancel()
         voicePolicy.resetDrivingSession()
+        lastOverSpeedActive = false
     }
 
     /// 통화 및 실제 오디오 인터럽트 시 진행 중인 음성/비프를 바로 멈춘다.
@@ -194,6 +261,8 @@ final class AlertSound {
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         beepPlayer?.stop()
         beepPlayer = nil
+        pendingTimeoutWork?.cancel()
+        voicePolicy.cancelPending()
     }
 
     /// 백그라운드 유휴 자동 절전(0.8.15): 재생 중인 비프·음성을 멈추고 오디오 세션을 반납한다.

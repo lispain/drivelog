@@ -250,6 +250,7 @@ struct RouteDetailSmoke {
         verifyProtectionPinReselection()
         verifyProtectionAlternatesAndRecovery()
         verifyCandidatePoolAndSubsetRecovery()
+        verifyLocalBoundaryAndDeviationDiagnostics()
         print("Route detail smoke tests passed")
     }
 
@@ -625,6 +626,129 @@ struct RouteDetailSmoke {
         precondition(diag.failureSummary.contains("핀축소 재검증 시도 2회"))
         precondition(diag.failureSummary.contains("실패간선상세[1/1]: \(detailText)"))
         precondition(diag.failureSummary.contains("전체경로불일치사유:"))
+    }
+
+    /// 0.8.58: Kakao destination-snap local boundary exception (25.3m same-direction
+    /// mainline vs opposite direction/parallel road) and deviation start/rejoin/
+    /// destination diagnostics. Synthetic values only.
+    static func verifyLocalBoundaryAndDeviationDiagnostics() {
+        typealias Boundary = StandaloneBoundaryPolicy
+        precondition(Boundary.strictToleranceM == 25)
+        precondition(StandaloneFailureTally.endpointToleranceM == Boundary.strictToleranceM)
+        let snap253 = Boundary.Snap(totalGapM: 25.3, lateralM: 25.1, longitudinalM: 3.2,
+                                    directionDeltaDegrees: 5, bodyMaxDeviationM: 4)
+        // 서울역→인천공항 25.3m(측방 25.1m·방향 5°·본선 연속) 국소 경계 허용.
+        precondition(Boundary.allowsLocalBoundary(startGapM: 0.8, snap: snap253,
+                                                   branchRadiusM: 50, shapeMatched: true))
+        // branchRadius가 25m 기준 이하로 좁으면 허용하지 않는다(로컬 상한은 40m).
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: snap253,
+                                                    branchRadiusM: 25, shapeMatched: true))
+        // 역방향/반대 차로(137°/161°/165°)는 절대 허용하지 않는다.
+        for angle in [137.0, 161.0, 165.0] {
+            let opposite = Boundary.Snap(totalGapM: 25.3, lateralM: 25.1, longitudinalM: 3.2,
+                                          directionDeltaDegrees: angle, bodyMaxDeviationM: 4)
+            precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: opposite,
+                                                        branchRadiusM: 50, shapeMatched: true))
+        }
+        let unknownDirection = Boundary.Snap(totalGapM: 25.3, lateralM: 25.1, longitudinalM: 3.2,
+                                              directionDeltaDegrees: nil, bodyMaxDeviationM: 4)
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: unknownDirection,
+                                                    branchRadiusM: 50, shapeMatched: true))
+        // 다른 노드(길이방향 −47m) 스냅은 계속 제외.
+        let otherNode = Boundary.Snap(totalGapM: 47.6, lateralM: 5.1, longitudinalM: -47,
+                                      directionDeltaDegrees: 5, bodyMaxDeviationM: 4)
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: otherNode,
+                                                    branchRadiusM: 90, shapeMatched: true))
+        // 국소 상한 40m를 넘는 측방 오차는 제외.
+        let wideLateral = Boundary.Snap(totalGapM: 43, lateralM: 43, longitudinalM: 2,
+                                        directionDeltaDegrees: 5, bodyMaxDeviationM: 4)
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: wideLateral,
+                                                    branchRadiusM: 90, shapeMatched: true))
+        // 나란한 다른 도로(본선 이탈)·형상 불일치·출발점 오차·25m 이내는 대상 아님.
+        let bodyOff = Boundary.Snap(totalGapM: 25.3, lateralM: 25.1, longitudinalM: 3.2,
+                                    directionDeltaDegrees: 5, bodyMaxDeviationM: 22)
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: bodyOff,
+                                                    branchRadiusM: 50, shapeMatched: true))
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: snap253,
+                                                    branchRadiusM: 50, shapeMatched: false))
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 30, snap: snap253,
+                                                    branchRadiusM: 50, shapeMatched: true))
+        precondition(!Boundary.allowsLocalBoundary(startGapM: nil, snap: snap253,
+                                                    branchRadiusM: 50, shapeMatched: true))
+        let within = Boundary.Snap(totalGapM: 24.9, lateralM: 24.8, longitudinalM: 2,
+                                   directionDeltaDegrees: 5, bodyMaxDeviationM: 4)
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0.8, snap: within,
+                                                    branchRadiusM: 50, shapeMatched: true))
+        precondition(Boundary.viaPinToleranceM(branchRadiusM: 50) == 40)
+        precondition(Boundary.viaPinToleranceM(branchRadiusM: 35) == 35)
+        precondition(Boundary.maxViaAttempts == 2)
+        let accepted = Boundary.acceptedDetail(snap: snap253, touchingPins: 1)
+        precondition(accepted.contains("국소경계허용") && accepted.contains("도착점차=25m"))
+        precondition(accepted.contains("측방=25m") && accepted.contains("방향=일치(5°)"))
+        precondition(accepted.contains("본선이탈=4m") && accepted.hasSuffix("간선=1)"))
+
+        // 0.8.58: 이탈 시작·재합류·도착까지 거리 진단(출발부 이탈, 핀 직전 재합류, 공항 출구부).
+        typealias Detail = StandaloneLegDetail
+        let metersPerLat = 111_320.0
+        func line(latShift: Double = 0, from: Double = 0, to: Double = 0, step: Double = 40) -> [Detail.Point] {
+            stride(from: 0.0, through: 10000.0, by: step).map { along in
+                let shifted = along >= from && along <= to ? latShift : 0
+                return (lat: shifted / metersPerLat, lon: along / metersPerLat, alongM: along)
+            }
+        }
+        let baseLine = line()
+        // ③ 공항 출구부(출발 1.0~3.0km) 80m 미세 분기.
+        let exitSplit = line(latShift: 80, from: 1000, to: 3000)
+        let exitMeasure = Detail.measure(expected: baseLine, actual: exitSplit)!
+        precondition(exitMeasure.deviationSpans.count == 1)
+        let exitText = Detail.deviationText(exitMeasure, endLabel: "핀")
+        precondition(exitText.contains("이탈시작=출발+1.0km(10%)"))
+        precondition(exitText.contains("재합류=핀 전 7.0km"))
+        precondition(exitText.contains("도착까지=9.0km"))
+        precondition(exitText.contains("이탈구간=1개"))
+        let exitDetail = Detail.text(for: exitMeasure, startGapM: 4, endGapM: 12, touchingPins: 1)
+        precondition(exitDetail.contains("이탈시작=출발+1.0km(10%)") && exitDetail.hasSuffix("간선=1"))
+        // ① 출발부부터 8km 다른 고속도로(80m 옆)로 달리다 핀 전 합류.
+        let departureSplit = line(latShift: 80, from: 0, to: 8000)
+        let departureMeasure = Detail.measure(expected: baseLine, actual: departureSplit)!
+        let departureText = Detail.deviationText(departureMeasure, endLabel: "핀")
+        precondition(departureText.contains("이탈시작=출발+0m(0%)"))
+        precondition(departureText.contains("재합류=핀 전 2.0km"))
+        precondition(departureText.contains("도착까지=10.0km"))
+        // ② 핀 직전(9.8km) 재합류: 이탈 시작 2.0km, 재합류는 핀 0.2km 전.
+        let rejoinSplit = line(latShift: 80, from: 2000, to: 9800)
+        let rejoinMeasure = Detail.measure(expected: baseLine, actual: rejoinSplit)!
+        let rejoinText = Detail.deviationText(rejoinMeasure, endLabel: "핀")
+        precondition(rejoinText.contains("이탈시작=출발+2.0km(20%)"))
+        precondition(rejoinText.contains("재합류=핀 전 0.2km"))
+        // 이탈 없음·25m 미만 스냅은 이탈 구간으로 세지 않는다.
+        let sameMeasure = Detail.measure(expected: baseLine, actual: baseLine)!
+        precondition(Detail.deviationText(sameMeasure, endLabel: "핀") == "이탈시작=없음")
+        let snap20 = line(latShift: 20, from: 1000, to: 3000)
+        precondition(Detail.measure(expected: baseLine, actual: snap20)!.deviationSpans.isEmpty)
+        // 전체 경로 불일치 상세(도착 라벨).
+        let wholeText = Detail.wholeRouteSummary(expected: baseLine, actual: exitSplit)
+        precondition(wholeText.hasPrefix("전체경로이탈상세: "))
+        precondition(wholeText.contains("이탈시작=출발+1.0km(10%)"))
+        precondition(wholeText.contains("재합류=도착 전 7.0km"))
+        precondition(wholeText.contains("최대이탈=80m") && wholeText.contains("누적이탈="))
+
+        // 진단 요약에 국소 경계 허용·via 조회·전체 경로 이탈 상세가 들어간다.
+        var diag = RouteCandidateDiagnostics()
+        diag.viaCheckAttempts = 1
+        diag.recordLocalBoundary(accepted)
+        diag.recordWholeRouteMismatchDetail(wholeText)
+        precondition(diag.localBoundaryAccepted == 1 && diag.localBoundaryDetails.count == 1)
+        precondition(diag.failureSummary.contains("국소경계허용 1회"))
+        precondition(diag.failureSummary.contains("국소경계 via조회 1회"))
+        precondition(diag.failureSummary.contains("국소경계허용상세[1]: \(accepted)"))
+        precondition(diag.failureSummary.contains(wholeText))
+        // 기존 안전 기준 유지: 25m 엄격 기준·FREE 1초 여유 그대로.
+        precondition(Boundary.strictToleranceM == StandaloneFailureTally.endpointToleranceM)
+        precondition(WholeRouteAcceptancePolicy.accepts(durationOverSec: 1.0, shapeMatched: true,
+                                                        pinsMatched: true, priority: "FREE"))
+        precondition(!WholeRouteAcceptancePolicy.accepts(durationOverSec: 0.5, shapeMatched: false,
+                                                         pinsMatched: true, priority: "FREE"))
     }
 }
 

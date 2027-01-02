@@ -603,6 +603,27 @@ struct RouteCandidateDiagnostics: Equatable {
     var standaloneFailureDetailTotal = 0
     static let maxStandaloneDetails = 4
 
+    // 0.8.58: local boundary acceptance (Kakao snap) and whole-route deviation details.
+    var localBoundaryAccepted = 0
+    var localBoundaryDetails: [String] = []
+    var viaCheckAttempts = 0
+    var wholeRouteMismatchDetails: [String] = []
+    static let maxLocalBoundaryDetails = 2
+    static let maxWholeRouteDetails = 2
+
+    mutating func recordLocalBoundary(_ text: String) {
+        localBoundaryAccepted += 1
+        if localBoundaryDetails.count < Self.maxLocalBoundaryDetails {
+            localBoundaryDetails.append(text)
+        }
+    }
+
+    mutating func recordWholeRouteMismatchDetail(_ text: String) {
+        if wholeRouteMismatchDetails.count < Self.maxWholeRouteDetails {
+            wholeRouteMismatchDetails.append(text)
+        }
+    }
+
     mutating func recordStandaloneDetail(_ text: String) {
         standaloneFailureDetailTotal += 1
         if standaloneFailureDetails.count < Self.maxStandaloneDetails {
@@ -636,6 +657,14 @@ struct RouteCandidateDiagnostics: Equatable {
         ]
         let details = standaloneDetailsSummary
         if !details.isEmpty { parts.append(details) }
+        parts.append("국소경계허용 \(localBoundaryAccepted)회 · 국소경계 via조회 \(viaCheckAttempts)회")
+        if !localBoundaryDetails.isEmpty {
+            parts.append("국소경계허용상세[\(localBoundaryDetails.count)]: "
+                + localBoundaryDetails.joined(separator: " / "))
+        }
+        if !wholeRouteMismatchDetails.isEmpty {
+            parts.append(wholeRouteMismatchDetails.joined(separator: " / "))
+        }
         parts.append("전체경로불일치사유: \(mismatchReasons.summary)")
         return parts.joined(separator: " · ")
     }
@@ -972,6 +1001,56 @@ struct StandaloneFailureTally: Equatable {
     }
 }
 
+/// 0.8.58: 카카오 단독 간선(핀 도착)의 국소 경계 허용 정책.
+/// 25m를 살짝 넘는 측방 스냅 오차는 같은 진행 방향(≤45°)과 끝점 직전 본선 연속이 함께
+/// 확인될 때만 후보로 인정한다. 반대 차로(>45°)·다른 노드(길이방향)·나란한 다른 도로(본선 이탈)는
+/// 계속 엄격 제외한다. 최종 허용은 호출 쪽의 `via` 보조 확인까지 통과해야 한다.
+struct StandaloneBoundaryPolicy {
+    static let strictToleranceM: Double = 25
+    /// 로컬 경계 허용 최대 측방 오차. 핀의 branchRadius로 더 좁힌다.
+    static let maxLocalLateralM: Double = 40
+    static let maxLongitudinalM: Double = 10
+    static let maxDirectionDeltaDegrees: Double = 45
+    /// 끝점 직전 본선 최대 이탈(같은 본선 연속 확인).
+    static let maxBodyDeviationM: Double = 15
+    /// 옵션당 `via` 보조 조회 최대 횟수.
+    static let maxViaAttempts: Int = 2
+
+    struct Snap: Equatable {
+        let totalGapM: Double
+        let lateralM: Double
+        let longitudinalM: Double
+        let directionDeltaDegrees: Double?
+        let bodyMaxDeviationM: Double
+    }
+
+    static func allowsLocalBoundary(startGapM: Double?, snap: Snap,
+                                    branchRadiusM: Double?, shapeMatched: Bool) -> Bool {
+        guard shapeMatched, let startGapM, startGapM.isFinite, startGapM <= strictToleranceM,
+              let branchRadiusM, branchRadiusM.isFinite, branchRadiusM > strictToleranceM else { return false }
+        let lateralLimit = min(maxLocalLateralM, branchRadiusM)
+        return snap.totalGapM.isFinite && snap.totalGapM > strictToleranceM
+            && snap.lateralM.isFinite && snap.lateralM <= lateralLimit
+            && snap.longitudinalM.isFinite && abs(snap.longitudinalM) <= maxLongitudinalM
+            && snap.bodyMaxDeviationM.isFinite && snap.bodyMaxDeviationM <= maxBodyDeviationM
+            && snap.directionDeltaDegrees.map { $0.isFinite && $0 <= maxDirectionDeltaDegrees } == true
+    }
+
+    /// `via` 보조 확인에서 핀에 가장 가까운 지점을 인정할 거리.
+    static func viaPinToleranceM(branchRadiusM: Double) -> Double {
+        min(maxLocalLateralM, branchRadiusM)
+    }
+
+    static func acceptedDetail(snap: Snap, touchingPins: Int) -> String {
+        let direction = snap.directionDeltaDegrees.map { "방향=일치(\(Int($0.rounded()))°)" } ?? "방향=미확인"
+        return "국소경계허용(도착점차=\(StandaloneFailureTally.meters(snap.totalGapM))"
+            + "·측방=\(StandaloneFailureTally.meters(snap.lateralM))"
+            + "·길이=\(StandaloneFailureTally.meters(abs(snap.longitudinalM)))"
+            + "·\(direction)·본선이탈=\(StandaloneFailureTally.meters(snap.bodyMaxDeviationM))"
+            + "·via확인·간선=\(min(max(touchingPins, 0), 2)))"
+    }
+}
+
 /// 0.8.53: 전체 경로(자동 경유지 포함) 검증 불일치 사유를 비식별 수치로 구분·누적한다.
 struct FullRouteMismatchTally: Equatable {
     var timeOver = 0
@@ -1189,6 +1268,18 @@ struct StandaloneLegDetail {
     static let deviationThresholdM: Double = 35
     static let directionAlignedMaxDegrees: Double = 45
     static let directionTailM: Double = 150
+    /// 0.8.58: 이탈 구간 최소 길이(이탈 시작·재합류 위치 진단용).
+    static let deviationMinLengthM: Double = 60
+    /// 이탈 구간 끝이 경로 끝에서 이만큼 남아 있으면 재합류로 본다.
+    static let deviationRejoinMarginM: Double = 30
+
+    /// 0.8.58: 기준 경로에서 deviationThresholdM 이상 벗어난 연속 이탈 구간.
+    struct DeviationSpan: Equatable {
+        let startFromOriginM: Double
+        let endFromOriginM: Double
+        let maxDeviationM: Double
+        let lengthM: Double
+    }
 
     struct Measurement: Equatable {
         var maxDeviationM: Double
@@ -1196,6 +1287,8 @@ struct StandaloneLegDetail {
         var deviationRatioPercent: Double
         var directionDeltaDegrees: Double?
         var directionAligned: Bool
+        var legLengthM: Double = 0
+        var deviationSpans: [DeviationSpan] = []
     }
 
     private static func valid(_ p: Point) -> Bool {
@@ -1287,6 +1380,36 @@ struct StandaloneLegDetail {
             if deviations[i] >= Self.deviationThresholdM { cumulative += step }
         }
         let ratio = total > 0 ? cumulative / total * 100 : 0
+        // 0.8.58: 이탈 시작(출발지 기준)·재합류(끝점 전 여부)를 수치로 남긴다.
+        let legLength = a1.alongM - a0.alongM
+        var spans: [DeviationSpan] = []
+        var runStart: Int?
+        var runMax = 0.0
+        for i in queries.indices {
+            if deviations[i] >= Self.deviationThresholdM {
+                if runStart == nil { runStart = i; runMax = 0 }
+                runMax = max(runMax, deviations[i])
+            } else if let start = runStart {
+                let length = queries[i].alongM - queries[start].alongM
+                if length >= Self.deviationMinLengthM {
+                    spans.append(DeviationSpan(
+                        startFromOriginM: queries[start].alongM - a0.alongM,
+                        endFromOriginM: queries[i - 1].alongM - a0.alongM,
+                        maxDeviationM: runMax, lengthM: length))
+                }
+                runStart = nil
+            }
+        }
+        if let start = runStart {
+            let lastIndex = queries.count - 1
+            let length = queries[lastIndex].alongM - queries[start].alongM
+            if length >= Self.deviationMinLengthM {
+                spans.append(DeviationSpan(
+                    startFromOriginM: queries[start].alongM - a0.alongM,
+                    endFromOriginM: queries[lastIndex].alongM - a0.alongM,
+                    maxDeviationM: runMax, lengthM: length))
+            }
+        }
         func bearing(_ a: Point, _ b: Point) -> Double? {
             let dLon = (b.lon - a.lon) * .pi / 180
             let lat1 = a.lat * .pi / 180, lat2 = b.lat * .pi / 180
@@ -1313,7 +1436,31 @@ struct StandaloneLegDetail {
         let aligned = delta.map { $0 <= Self.directionAlignedMaxDegrees } ?? false
         return Measurement(maxDeviationM: maxDeviation, cumulativeDeviationM: cumulative,
                            deviationRatioPercent: ratio, directionDeltaDegrees: delta,
-                           directionAligned: aligned)
+                           directionAligned: aligned, legLengthM: legLength,
+                           deviationSpans: spans)
+    }
+
+    private static func distanceText(_ meters: Double) -> String {
+        guard meters.isFinite else { return "?" }
+        if abs(meters) >= 1000 { return String(format: "%.1fkm", meters / 1000) }
+        return "\(Int(meters.rounded()))m"
+    }
+
+    /// 0.8.58: 이탈 시작(출발 기준)·재합류(끝점 전 여부)·도착지까지 거리(비식별 수치).
+    static func deviationText(_ measurement: Measurement, endLabel: String) -> String {
+        guard let first = measurement.deviationSpans.first,
+              let last = measurement.deviationSpans.last else { return "이탈시작=없음" }
+        let legLength = measurement.legLengthM
+        let percent = legLength > 0 ? Int((first.startFromOriginM / legLength * 100).rounded()) : 0
+        let toDestination = max(0, legLength - first.startFromOriginM)
+        let rejoin: String
+        if last.endFromOriginM < legLength - Self.deviationRejoinMarginM {
+            rejoin = "재합류=\(endLabel) 전 \(distanceText(legLength - last.endFromOriginM))"
+        } else {
+            rejoin = "재합류=없음"
+        }
+        return "이탈시작=출발+\(distanceText(first.startFromOriginM))(\(percent)%)"
+            + "·\(rejoin)·도착까지=\(distanceText(toDestination))·이탈구간=\(measurement.deviationSpans.count)개"
     }
 
     static func text(for measurement: Measurement, startGapM: Double?, endGapM: Double?,
@@ -1326,7 +1473,20 @@ struct StandaloneLegDetail {
         } ?? "방향=미확인"
         let maxText = "최대이탈=\(StandaloneFailureTally.meters(measurement.maxDeviationM))"
         let cumulative = "누적이탈=\(StandaloneFailureTally.meters(measurement.cumulativeDeviationM))(\(Int(measurement.deviationRatioPercent.rounded()))%)"
-        return "\(end)·\(start)·\(direction)·\(maxText)·\(cumulative)·\(edge)"
+        return "\(end)·\(start)·\(direction)·\(maxText)·\(cumulative)·\(deviationText(measurement, endLabel: "핀"))·\(edge)"
+    }
+
+    /// 0.8.58: 전체 경로 재호출 불일치의 이탈 시작·재합류·도착 거리 상세(비식별 수치).
+    static func wholeRouteSummary(expected: [Point], actual: [Point]) -> String {
+        guard let measurement = measure(expected: expected, actual: actual) else {
+            return "전체경로이탈상세: 미확인"
+        }
+        let maxText = "최대이탈=\(StandaloneFailureTally.meters(measurement.maxDeviationM))"
+        let cumulative = "누적이탈=\(StandaloneFailureTally.meters(measurement.cumulativeDeviationM))(\(Int(measurement.deviationRatioPercent.rounded()))%)"
+        let direction = measurement.directionDeltaDegrees.map {
+            "방향=\(measurement.directionAligned ? "일치" : "불일치")(\(Int($0.rounded()))°)"
+        } ?? "방향=미확인"
+        return "전체경로이탈상세: \(deviationText(measurement, endLabel: "도착"))·\(maxText)·\(cumulative)·\(direction)"
     }
 
     static func summary(expected: [Point], actual: [Point], startGapM: Double?,

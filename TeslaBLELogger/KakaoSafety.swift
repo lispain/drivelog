@@ -2072,14 +2072,22 @@ final class KakaoSafetyService: NSObject, ObservableObject,
 
     nonisolated func guidance(_ aGuidance: KNGuidance, willPlayVoiceGuide aVoiceGuide: KNGuide_Voice) {
         if aVoiceGuide.voiceCode == .safety || aVoiceGuide.voiceCode == .alram {
-            Task { @MainActor [weak self] in self?.onLog?("진단: 단속 음성 재생 시작 · 카카오 SDK") }
+            Task { @MainActor [weak self] in
+                self?.onLog?("진단: 단속 음성 재생 시작 · 카카오 SDK")
+                // 0.8.58: SDK 단속 음성 재생 중에는 앱 과속 음성(MP3)을 즉시 재생하지 않고 보류한다.
+                AlertSound.shared.kakaoSafetyVoiceStarted()
+            }
         }
         forwardToNaviView { $0.guidance(aGuidance, willPlayVoiceGuide: aVoiceGuide) }
     }
 
     nonisolated func guidance(_ aGuidance: KNGuidance, didFinishPlayVoiceGuide aVoiceGuide: KNGuide_Voice) {
         if aVoiceGuide.voiceCode == .safety || aVoiceGuide.voiceCode == .alram {
-            Task { @MainActor [weak self] in self?.onLog?("진단: 단속 음성 재생 종료 · 카카오 SDK") }
+            Task { @MainActor [weak self] in
+                self?.onLog?("진단: 단속 음성 재생 종료 · 카카오 SDK")
+                // 0.8.58: 종료 시 최신 과속 상태를 재확인해 대기 음성을 재생하거나 폐기한다.
+                AlertSound.shared.kakaoSafetyVoiceFinished()
+            }
         }
         forwardToNaviView { $0.guidance(aGuidance, didFinishPlayVoiceGuide: aVoiceGuide) }
     }

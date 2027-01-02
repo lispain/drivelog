@@ -3230,7 +3230,13 @@ enum KakaoRecommendedRoutePlanner {
                 let angle = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
                 return angle.isFinite ? Int(angle.rounded()) % 360 : nil
             }
-            for (from, to) in zip(anchors, anchors.dropFirst()) where from.pin != nil || to.pin != nil {
+            var viaAttempts = 0
+            let viaAttemptCap = StandaloneBoundaryPolicy.maxViaAttempts
+            var viaCache: [[Double]: FetchOutcome] = [:]
+            let anchorPairs: [(LegAnchor, LegAnchor)] = Array(zip(anchors, anchors.dropFirst()))
+            for (anchorIndex, pair) in anchorPairs.enumerated() where pair.0.pin != nil || pair.1.pin != nil {
+                let from = pair.0
+                let to = pair.1
                 // If an earlier edge forced removal, the next edge will be
                 // checked after the exact reduced set is re-fetched.
                 if let fromPin = from.pin, rejected.contains(fromPin.alongM) {
@@ -3283,17 +3289,71 @@ enum KakaoRecommendedRoutePlanner {
                 let earlyHandoffValid = to.pin.map({
                     $0.earlyHandoff?.validated(after: from.alongM, against: route.points)?.hasVerifiedMinimumLead == true
                 }) ?? true
-                guard RouteGeometrySupport.standaloneLegMatches(expected, route.points), earlyHandoffValid else {
+                let strictLegMatch = RouteGeometrySupport.standaloneLegMatches(expected, route.points)
+                // 0.8.58: 카카오가 핀을 destination으로 보낼 때 옆 차로/노드로 25m를 살짝 넘게
+                // 스냅되는 경우가 있다. 같은 방향(≤45°)·끝점 직전 본선 연속이 확인된 국소 경계
+                // 오차만 `via`(핀을 waypoint로 넣은 호출) 보조 확인까지 통과하면 인정한다.
+                // 반대 차로·다른 노드·나란한 다른 도로는 계속 제외하며, 전체 경로 검증·핀 위치·
+                // FREE tollFare==0 게이트는 그대로 따른다.
+                var localBoundaryApproved = false
+                var boundarySnap: RouteGeometrySupport.EndpointSnap?
+                if !strictLegMatch, earlyHandoffValid, naverContext == nil,
+                   let pin = to.pin, let radius = pin.branchRadiusM,
+                   let measured = RouteGeometrySupport.endpointSnap(expected: expected, actual: route.points) {
+                    let snap = StandaloneBoundaryPolicy.Snap(
+                        totalGapM: measured.totalGapM, lateralM: measured.lateralM,
+                        longitudinalM: measured.longitudinalM,
+                        directionDeltaDegrees: measured.directionDeltaDegrees,
+                        bodyMaxDeviationM: measured.bodyMaxDeviationM)
+                    if StandaloneBoundaryPolicy.allowsLocalBoundary(
+                        startGapM: startGap, snap: snap, branchRadiusM: radius,
+                        shapeMatched: shapeMatched) {
+                        let nextAnchor = anchorIndex + 2 < anchors.count ? anchors[anchorIndex + 2] : nil
+                        let viaKey = [start, to.alongM, lat, lon,
+                                      to.place.latitude, to.place.longitude,
+                                      nextAnchor?.place.latitude ?? 0, nextAnchor?.place.longitude ?? 0]
+                        var viaResponse = viaCache[viaKey]
+                        if viaResponse == nil, viaAttempts < viaAttemptCap,
+                           attempts + legAttempts + viaAttempts < providerBudget - 1,
+                           !stopValidation, !Task.isCancelled,
+                           let nextAnchor, nextAnchor.alongM > to.alongM {
+                            viaAttempts += 1
+                            branchDiagnostics.viaCheckAttempts += 1
+                            let result = await fetch(originLat: lat, originLon: lon,
+                                                     waypoints: [to.place], final: nextAnchor.place,
+                                                     apiKey: apiKey, priority: "RECOMMEND", avoid: nil)
+                            if mustStopProvider(result) { stopValidation = true }
+                            viaCache[viaKey] = result
+                            viaResponse = result
+                        }
+                        if let viaRoute = viaResponse?.route,
+                           RouteGeometrySupport.viaApproachConfirms(
+                               expected: expected, viaRoute: viaRoute.points,
+                               pinToleranceM: StandaloneBoundaryPolicy.viaPinToleranceM(branchRadiusM: radius)) {
+                            localBoundaryApproved = true
+                            boundarySnap = measured
+                        }
+                    }
+                }
+                guard (strictLegMatch || localBoundaryApproved), earlyHandoffValid else {
                     failed.formUnion(touching)
                     rejected.formUnion(touching)
                     branchDiagnostics.standaloneFailures.record(startGapM: startGap, endGapM: endGap,
                         shapeMatched: shapeMatched, earlyHandoffValid: earlyHandoffValid, touchingPins: touching.count)
                     // 0.8.57: 실패 간선마다 도착점 오차·진행 방향·최대/누적 이탈(비율)을 비식별 수치로 남긴다.
-                    // 임계값은 그대로 두고 다음 로그에서 실제 다른 도로인지 지도 표현 차이인지 구분한다.
+                    // 0.8.58: 이탈 시작·재합류 위치·도착까지 거리까지 함께 남긴다(제외 없음).
                     branchDiagnostics.recordStandaloneDetail(StandaloneLegDetail.summary(
                         expected: expected, actual: route.points,
                         startGapM: startGap, endGapM: endGap, touchingPins: touching.count))
                     continue
+                }
+                if localBoundaryApproved, let boundarySnap {
+                    branchDiagnostics.recordLocalBoundary(StandaloneBoundaryPolicy.acceptedDetail(
+                        snap: .init(totalGapM: boundarySnap.totalGapM, lateralM: boundarySnap.lateralM,
+                                    longitudinalM: boundarySnap.longitudinalM,
+                                    directionDeltaDegrees: boundarySnap.directionDeltaDegrees,
+                                    bodyMaxDeviationM: boundarySnap.bodyMaxDeviationM),
+                        touchingPins: touching.count))
                 }
             }
             // A later, exact reduced topology may recover a prior pin. Remove
@@ -3336,6 +3396,12 @@ enum KakaoRecommendedRoutePlanner {
                     branchDiagnostics.shapeOrTimeMismatches += 1
                     branchDiagnostics.mismatchReasons.record(durationOverSec: reportableOver,
                         shapeMatched: faithful, pinsMatched: pinsMatched, tollFare: checkRoute.tollFare)
+                    // 0.8.58: 전체 경로 불일치도 앞부분·출도착을 빼지 않고 이탈 시작·재합류·
+                    // 도착까지 거리를 비식별 수치로 남긴다(예: 공항 출구부 51m 실제 분기 구분).
+                    if !faithful {
+                        branchDiagnostics.recordWholeRouteMismatchDetail(
+                            StandaloneLegDetail.wholeRouteSummary(expected: base.points, actual: checkRoute.points))
+                    }
                     let mismatchReason = FullRouteMismatchTally.reason(durationOverSec: reportableOver,
                         shapeMatched: faithful, pinsMatched: pinsMatched, tollFare: checkRoute.tollFare)
                     failureNotes.append("\(chosen.count)곳 전체 경로 불일치(\(mismatchReason))")

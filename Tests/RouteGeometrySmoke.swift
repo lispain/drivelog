@@ -247,12 +247,85 @@ struct RouteGeometrySmoke {
                "genuinely late highway fix never sends")
     }
 
+    /// 0.8.58: Kakao destination-snap endpoint measurement and `via` supplemental
+    /// confirmation. Synthetic equator geometry only (no personal routes).
+    private static func verifyEndpointSnapAndViaConfirmation() {
+        let stepX = 40.0
+        func cumulative(_ points: [(x: Double, y: Double)]) -> [Point] {
+            var running = 0.0
+            var last: (x: Double, y: Double)?
+            var result: [Point] = []
+            for p in points {
+                if let last { running += hypot(p.x - last.x, p.y - last.y) }
+                result.append(point(p.x, p.y, running))
+                last = p
+            }
+            return result
+        }
+        let base = cumulative(stride(from: 0.0, through: 9920.0, by: stepX).map { (x: $0, y: 0.0) })
+        // 서울역→인천공항 유형: 끝점이 측방 25.1m·길이방향 −3.2m(도착점차 25.3m)로 스냅.
+        var snappedInput = Array(stride(from: 0.0, through: 9880.0, by: stepX).map { (x: $0, y: 0.0) })
+        snappedInput.append((x: 9916.8, y: 25.1))
+        let snapped = cumulative(snappedInput)
+        let snap = RouteGeometrySupport.endpointSnap(expected: base, actual: snapped)
+        assert(snap != nil, "endpoint snap measured")
+        assert(abs(snap!.totalGapM - 25.3) < 0.2, "total endpoint gap 25.3m")
+        assert(abs(snap!.lateralM - 25.1) < 0.2, "lateral snap 25.1m")
+        assert(abs(snap!.longitudinalM + 3.2) < 0.2, "longitudinal -3.2m")
+        assert((snap!.directionDeltaDegrees ?? 99) <= 15, "same direction within 45°")
+        assert(snap!.bodyMaxDeviationM <= 1, "mainline body stays on base")
+        assert(!RouteGeometrySupport.standaloneLegMatches(base, snapped),
+               "25m strict endpoint check still rejects 25.3m without boundary policy")
+
+        // 길이방향으로 다른 노드(파주 9160 유형: along −47m)로 스냅된 경우.
+        var otherNodeInput = Array(stride(from: 0.0, through: 9880.0, by: stepX).map { (x: $0, y: 0.0) })
+        otherNodeInput.append((x: 9873.0, y: 5.1))
+        let otherNode = RouteGeometrySupport.endpointSnap(expected: base, actual: cumulative(otherNodeInput))
+        assert(otherNode != nil && abs(otherNode!.longitudinalM + 47) < 1, "different node along-track")
+
+        // 반대 방향(137°/161° 유형): 끝점 꼬리가 반대로 향하면 directionDelta > 45.
+        var reverseInput = Array(stride(from: 0.0, through: 9600.0, by: stepX).map { (x: $0, y: 0.0) })
+        reverseInput.append((x: 9900.0, y: 0.0))
+        reverseInput.append((x: 9800.0, y: 12.0))
+        let reverseSnap = RouteGeometrySupport.endpointSnap(expected: base, actual: cumulative(reverseInput))
+        assert((reverseSnap?.directionDeltaDegrees ?? 0) > 90, "opposite carriageway direction detected")
+
+        // 나란한 다른 도로: 끝점 전 본선이 계속 20m 옆 도로로 달린 경우.
+        var parallelInput = Array(stride(from: 0.0, through: 9880.0, by: stepX).map { (x: $0, y: 20.0) })
+        parallelInput.append((x: 9916.8, y: 25.1))
+        let parallelSnap = RouteGeometrySupport.endpointSnap(expected: base, actual: cumulative(parallelInput))
+        assert(parallelSnap != nil && parallelSnap!.bodyMaxDeviationM > 15
+               && parallelSnap!.bodyMaxDeviationM < 30, "parallel road body deviation detected")
+
+        // via 보조 확인: 핀을 waypoint로 넣은 출발→핀→너머 응답이 기준선과 같은 본선·방향.
+        let viaRoute = cumulative(stride(from: 0.0, through: 14000.0, by: stepX).map { (x: $0, y: 0.0) })
+        assert(RouteGeometrySupport.viaApproachConfirms(expected: base, viaRoute: viaRoute, pinToleranceM: 40),
+               "via route through pin confirms same mainline")
+        // via 경로가 핀 가까이 오지 않으면 확인하지 않는다.
+        let farVia = cumulative(stride(from: 0.0, through: 14000.0, by: stepX).map { (x: $0, y: 120.0) })
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: base, viaRoute: farVia, pinToleranceM: 40),
+               "via route far from pin does not confirm")
+        // via 경로가 다른 도로로 우회했다가 핀 근처로 돌아오면 본선 연속 불일치로 제외.
+        let detourVia = cumulative(stride(from: 0.0, through: 14000.0, by: stepX).map { x in
+            (x: x, y: (x > 1500 && x < 9500) ? 220.0 : 0.0)
+        })
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: base, viaRoute: detourVia, pinToleranceM: 40),
+               "via route on another road is not mainline continuity")
+        // 같은 선이라도 핀까지 앞부분이 아니라 반대 방향으로 만나는 via는 불일치.
+        let reversedVia = cumulative(stride(from: 14000.0, through: 0.0, by: -stepX).map { (x: $0, y: 0.0) })
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: base, viaRoute: reversedVia, pinToleranceM: 40),
+               "reversed via route rejected")
+        assert(RouteGeometrySupport.directionDifferenceDegrees(5, 4) == 1, "direction difference")
+        assert(RouteGeometrySupport.directionDifferenceDegrees(355, 5) == 10, "wrap-around difference")
+    }
+
     static func main() {
         verifyPreviewSendPolicy()
         verifyEarlyHandoff()
         verifyDuplicateTimerRoadMismatch()
         verifyMinimumLeadPolicy()
         verifyFixedRangeAndStandalonePolicy()
+        verifyEndpointSnapAndViaConfirmation()
         let roads: [RouteGeometrySupport.RoadSpan] = [
             .init(name: "일반", startM: 0, endM: 1000, highway: false),
             .init(name: "간선 A", startM: 1000, endM: 7000, highway: true),

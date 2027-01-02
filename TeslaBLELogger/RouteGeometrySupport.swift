@@ -249,6 +249,128 @@ enum RouteGeometrySupport {
         return orderedTollGeometryMatches(expected, actual)
     }
 
+    // MARK: - 0.8.58 단독 간선 국소 경계·via 보조 확인 (비식별 수치)
+
+    /// 0.8.58: destination 단독 호출의 끝점이 기준 경로(출발→핀)에서 어떻게 어긋났는지 잰다.
+    /// 측방(옆 차로 스냅)·길이방향(다른 노드)·진행 방향 차이와 끝점 직전 본선의 최대 이탈.
+    struct EndpointSnap: Equatable {
+        let totalGapM: Double
+        let lateralM: Double
+        let longitudinalM: Double
+        let directionDeltaDegrees: Double?
+        let bodyMaxDeviationM: Double
+    }
+
+    private struct PolylineProjection {
+        let alongM: Double
+        let distanceM: Double
+    }
+
+    /// 점을 경로선(선분)에 투영한 누적 거리와 수직 거리.
+    private static func project(_ p: Point, onto path: [Point]) -> PolylineProjection? {
+        guard path.count >= 2, valid(p), path.allSatisfy(valid), let origin = path.first else { return nil }
+        let metersPerLat = 111_320.0
+        let metersPerLon = metersPerLat * max(0.01, cos(origin.lat * .pi / 180))
+        let px = (p.lon - origin.lon) * metersPerLon
+        let py = (p.lat - origin.lat) * metersPerLat
+        var best: (distanceSquared: Double, alongM: Double)?
+        for (a, b) in zip(path, path.dropFirst()) {
+            let ax = (a.lon - origin.lon) * metersPerLon, ay = (a.lat - origin.lat) * metersPerLat
+            let bx = (b.lon - origin.lon) * metersPerLon, by = (b.lat - origin.lat) * metersPerLat
+            let dx = bx - ax, dy = by - ay
+            let lengthSquared = dx * dx + dy * dy
+            let t: Double = lengthSquared > 0
+                ? min(1, max(0, ((px - ax) * dx + (py - ay) * dy) / lengthSquared))
+                : 0
+            let x = px - (ax + t * dx), y = py - (ay + t * dy)
+            let d2 = x * x + y * y
+            guard d2.isFinite else { continue }
+            if best == nil || d2 < best!.distanceSquared {
+                best = (d2, a.alongM + t * (b.alongM - a.alongM))
+            }
+        }
+        guard let best else { return nil }
+        return PolylineProjection(alongM: best.alongM, distanceM: sqrt(best.distanceSquared))
+    }
+
+    private static func tailBearing(_ points: [Point], spanM: Double) -> Double? {
+        guard let first = points.first, let last = points.last,
+              last.alongM > first.alongM, spanM.isFinite, spanM > 0 else { return nil }
+        let span = min(spanM, (last.alongM - first.alongM) * 0.5)
+        guard span > 0, let from = point(at: last.alongM - span, in: points) else { return nil }
+        let metersPerLat = 111_320.0
+        let metersPerLon = metersPerLat * max(0.01, cos(last.lat * .pi / 180))
+        let dx = (last.lon - from.lon) * metersPerLon
+        let dy = (last.lat - from.lat) * metersPerLat
+        guard hypot(dx, dy) >= 5 else { return nil }
+        let degrees = atan2(dx, dy) * 180 / .pi
+        guard degrees.isFinite else { return nil }
+        return (degrees + 360).truncatingRemainder(dividingBy: 360)
+    }
+
+    static func directionDifferenceDegrees(_ a: Double, _ b: Double) -> Double {
+        let difference = abs(a - b).truncatingRemainder(dividingBy: 360)
+        return min(difference, 360 - difference)
+    }
+
+    /// 0.8.58: 카카오 destination 단독 호출의 끝점이 기준 경로에서 측방으로 스냅된 경계 오차인지
+    /// 잴 수 있는 수치. 임계값 판정은 호출 쪽(StandaloneBoundaryPolicy)이 한다.
+    static func endpointSnap(expected: [Point], actual: [Point],
+                             tailM: Double = 150, bodyMarginM: Double = 150) -> EndpointSnap? {
+        guard expected.count >= 2, actual.count >= 2,
+              let eStart = expected.first, let eEnd = expected.last, let aEnd = actual.last,
+              expected.allSatisfy(valid), actual.allSatisfy(valid),
+              eEnd.alongM > eStart.alongM, aEnd.alongM > actual[0].alongM else { return nil }
+        guard let projection = project(aEnd, onto: expected),
+              let totalGap = distances(from: [eEnd], to: [aEnd]).first, totalGap.isFinite else { return nil }
+        let delta: Double?
+        if let expectedBearing = tailBearing(expected, spanM: tailM),
+           let actualBearing = tailBearing(actual, spanM: tailM) {
+            delta = directionDifferenceDegrees(expectedBearing, actualBearing)
+        } else {
+            delta = nil
+        }
+        // 끝점 직전의 본선(끝점 bodyMarginM 전까지)이 기준 경로에서 얼마나 벗어났는지.
+        let bodyQueries = sampled(actual, step: 40).filter { $0.alongM <= aEnd.alongM - bodyMarginM }
+        let bodyDistances = distances(from: bodyQueries, to: expected)
+        let bodyMax = bodyQueries.isEmpty ? Double.infinity : (bodyDistances.max() ?? Double.infinity)
+        return EndpointSnap(totalGapM: totalGap, lateralM: projection.distanceM,
+                            longitudinalM: projection.alongM - eEnd.alongM,
+                            directionDeltaDegrees: delta, bodyMaxDeviationM: bodyMax)
+    }
+
+    private static func prefixUpTo(alongM: Double, in points: [Point]) -> [Point]? {
+        guard let first = points.first, let last = points.last,
+              alongM.isFinite, first.alongM < alongM, alongM <= last.alongM,
+              let cut = point(at: alongM, in: points) else { return nil }
+        var result = points.filter { $0.alongM < alongM }
+        result.append(cut)
+        return result.count >= 2 ? result : nil
+    }
+
+    /// 0.8.58: 카카오 단독 간선 `via` 보조 확인.
+    /// `viaRoute`는 출발→핀(waypoint)→너머 목적지 응답이다. 기준 핀(기준 경로 끝점)에 가장
+    /// 가까운 지점까지의 앞부분이 expected와 같은 본선·같은 진행 방향(≤45°)인지 대조한다.
+    /// 후보 선정 보조로만 쓰며 단독 간선/전체 경로 검증을 대체하지 않는다.
+    static func viaApproachConfirms(expected: [Point], viaRoute: [Point], pinToleranceM: Double) -> Bool {
+        guard expected.count >= 2, viaRoute.count >= 2,
+              let eStart = expected.first, let eEnd = expected.last,
+              pinToleranceM.isFinite, pinToleranceM > 0,
+              expected.allSatisfy(valid), viaRoute.allSatisfy(valid) else { return false }
+        guard let projection = project(eEnd, onto: viaRoute),
+              projection.distanceM <= pinToleranceM,
+              let prefix = prefixUpTo(alongM: projection.alongM, in: viaRoute),
+              let prefixStart = prefix.first, let prefixEnd = prefix.last else { return false }
+        let expectedLength = eEnd.alongM - eStart.alongM
+        let prefixLength = prefixEnd.alongM - prefixStart.alongM
+        guard expectedLength > 0, prefixLength > 100,
+              abs(expectedLength - prefixLength) <= max(75, min(180, expectedLength * 0.005)),
+              orderedTollGeometryMatches(expected, prefix) else { return false }
+        guard let expectedBearing = tailBearing(expected, spanM: 150),
+              let viaBearing = tailBearing(prefix, spanM: 150) else { return false }
+        return directionDifferenceDegrees(expectedBearing, viaBearing) <= 45
+    }
+
     /// Cartographic sampling can drift gradually over a long trip. This is not
     /// sufficient by itself for a toll quote: the caller must also establish the
     /// selected provider's standard total and matched, in-order tollgate anchors.

@@ -66,7 +66,105 @@ struct OverSpeedVoicePolicy {
         // An actual system interruption continues until its end notification.
     }
 
+    /// 0.8.58: 카카오 SDK 단속 음성 종료 뒤 대기 과속 음성을 즉시 재생할 때
+    /// 재생 간격을 새 재생 시각부터 다시 센다.
+    mutating func authorizeRelease(at now: TimeInterval) {
+        guard now.isFinite else { return }
+        lastAttempt = now
+    }
+
     static func shouldCancelForRouteChange(categoryChange: Bool, sameOutput: Bool) -> Bool {
         !(categoryChange && sameOutput)
+    }
+}
+
+/// 0.8.58: 카카오 SDK 단속 음성 ↔ 앱 과속 음성(MP3) 직렬화 정책(16:49:21 겹침 수정).
+/// SDK 단속 음성이 재생 중일 때는 앱 과속 음성을 즉시 재생하지 않고 보류하며,
+/// 종료(didFinish) 때 최신 과속 상태를 다시 확인해 여전히 유효하면 그때 재생,
+/// 해소됐으면 대기를 폐기한다. didFinish가 오지 않는 예외를 대비해 대기 상한(9초)을 둔다.
+struct OverSpeedVoiceSerializationPolicy {
+    static let maxWaitSeconds: TimeInterval = 9
+
+    enum Action: Equatable {
+        case none
+        case play
+        case stop
+        case hold
+        case discardPending
+        case timeoutPlay
+        case timeoutDiscard
+    }
+
+    private(set) var voice = OverSpeedVoicePolicy()
+    private(set) var kakaoSafetyVoiceActive = false
+    private(set) var pendingSince: TimeInterval?
+
+    var interrupted: Bool { voice.interrupted }
+    var pending: Bool { pendingSince != nil }
+
+    mutating func setInterrupted(_ value: Bool) {
+        voice.setInterrupted(value)
+        if value { pendingSince = nil }
+    }
+
+    mutating func resetDrivingSession() {
+        voice.resetDrivingSession()
+        pendingSince = nil
+        kakaoSafetyVoiceActive = false
+    }
+
+    /// 대기 중인 과속 음성을 취소한다(통화·오디오 인터럽트·세션 종료 등).
+    mutating func cancelPending() { pendingSince = nil }
+
+    /// 주기 판정(0.2초 BLE·GPS 경신).
+    mutating func evaluate(active: Bool, enabled: Bool, playing: Bool, now: TimeInterval) -> Action {
+        guard now.isFinite else { return .none }
+        if let since = pendingSince, now - since >= Self.maxWaitSeconds {
+            pendingSince = nil
+            kakaoSafetyVoiceActive = false
+            guard active, enabled, !voice.interrupted, !playing else { return .timeoutDiscard }
+            voice.authorizeRelease(at: now)
+            return .timeoutPlay
+        }
+        if pendingSince != nil {
+            if !active || !enabled || voice.interrupted {
+                pendingSince = nil
+                return .discardPending
+            }
+            // 이미 대기 중이면 기본 정책을 다시 평가하지 않는다(반복 보류 로그·간격 예약 방지).
+            return .none
+        }
+        switch voice.evaluate(active: active, enabled: enabled, playing: playing, now: now) {
+        case .start:
+            if kakaoSafetyVoiceActive {
+                pendingSince = now
+                return .hold
+            }
+            return .play
+        case .stop:
+            return .stop
+        case .none:
+            return .none
+        }
+    }
+
+    /// 카카오 SDK 단속 음성 재생 시작(willPlay). 재생 중인 앱 과속 음성은 SDK에 양보한다.
+    mutating func kakaoVoiceStarted(now: TimeInterval, active: Bool, enabled: Bool, playing: Bool) -> Action {
+        kakaoSafetyVoiceActive = true
+        guard playing else { return .none }
+        if pendingSince == nil, active, enabled, !voice.interrupted, now.isFinite {
+            pendingSince = now
+        }
+        return .stop
+    }
+
+    /// 카카오 SDK 단속 음성 재생 종료(didFinish). 대기 중이던 과속 음성을 최신 상태로 재판정한다.
+    mutating func kakaoVoiceFinished(active: Bool, enabled: Bool, playing: Bool, now: TimeInterval) -> Action {
+        kakaoSafetyVoiceActive = false
+        guard pendingSince != nil, now.isFinite else { return .none }
+        pendingSince = nil
+        guard active, enabled, !voice.interrupted, !playing else { return .discardPending }
+        voice.authorizeRelease(at: now)
+        return .play
     }
 }
