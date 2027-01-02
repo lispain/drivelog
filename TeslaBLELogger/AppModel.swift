@@ -1132,6 +1132,7 @@ final class AppModel: ObservableObject {
     private var liveTickerTask: Task<Void, Never>?
     /// 앱이 앞에 떠 있는지(scenePhase != .background). 위치 프로필 계산에 쓴다(0.7.144).
     private var appInForeground = true
+    private var routePreviewLocationRequested = false
     private var lastSampleStaleLogAt: Date?
     private var lastSampleAt: Date?
     /// 백그라운드 유휴 자동 절전(0.8.15).
@@ -1703,6 +1704,44 @@ final class AppModel: ObservableObject {
         refreshLocationUsage()
     }
 
+    /// Prefer the newest actual phone fix, rather than only the throttled UI value.
+    /// Route previews may be requested away from the car, so don't substitute an old vehicle fix.
+    func freshRoutePreviewLocation(now: Date = Date()) -> CLLocation? {
+        [locationManager.lastLocation, lastPhoneLocation].compactMap { $0 }
+            .filter {
+                RouteDetailSupport.usablePreviewOrigin(latitude: $0.coordinate.latitude,
+                    longitude: $0.coordinate.longitude, age: now.timeIntervalSince($0.timestamp),
+                    accuracy: $0.horizontalAccuracy)
+            }.max { $0.timestamp < $1.timestamp }
+    }
+
+    /// Wake the paused low-power phone GPS only while a foreground route preview
+    /// is waiting. Bound the wait and restore the original profile on every exit.
+    func acquireRoutePreviewLocation() async -> CLLocation? {
+        guard appInForeground, selectedTab == 1,
+              !locationManager.routeLocationPermissionDenied else { return nil }
+        if let fix = freshRoutePreviewLocation() { return fix }
+        guard !routePreviewLocationRequested else { return nil }
+        routePreviewLocationRequested = true
+        defer {
+            routePreviewLocationRequested = false
+            refreshLocationUsage()
+        }
+        locationManager.requestPermission()
+        refreshLocationUsage()
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        while !Task.isCancelled, appInForeground, selectedTab == 1,
+              !locationManager.routeLocationPermissionDenied,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            if let fix = freshRoutePreviewLocation() { return fix }
+            do { try await Task.sleep(nanoseconds: 250_000_000) }
+            catch { return nil }
+        }
+        guard !Task.isCancelled, appInForeground, selectedTab == 1,
+              !locationManager.routeLocationPermissionDenied else { return nil }
+        return freshRoutePreviewLocation()
+    }
+
     /// 앱의 포그라운드/백그라운드 전환을 반영한다(0.7.144, 0.7.147 보완, 0.8.15 자동 절전).
     /// 백그라운드에서도 주행·기록·경로 안내 중에는 위치 업데이트를 유지하고,
     /// 주차 중이고 기록도 경로 안내도 없을 때만 멈춰 배터리를 아낸다.
@@ -1824,6 +1863,7 @@ final class AppModel: ObservableObject {
         // 최고 정확도가 필요한 상태: 기록 중 구간 · 기어 D/R 주행 · 활성 경로 안내 · 앞화면 내비 탭,
         // 또는 기록 중이면서 주차(P)는 아닌 상태.
         let high = isRecordingTrip || gearDriving || hasActivePiPRoute || naviForeground
+            || (routePreviewLocationRequested && appInForeground && selectedTab == 1)
             || (isLogging && !parkedSample)
         let active = high || keepInBackground || appInForeground
         // 저정밀 대기 상태에서의 자동 일시정지는 앱이 앞에 있을 때만 허용한다.

@@ -1196,6 +1196,7 @@ struct DashboardView: View {
                                   finalName: String? = nil) -> some View {
         let items = guide.map { detailTimelineItems($0) } ?? []
         let showChargerLegend = showsRestChargerLegend(items)
+        let legDistances = RouteDetailSupport.timelineLegDistances(items.map(\.distanceM))
         return VStack(alignment: .leading, spacing: 0) {
             // 헤더의 제목·접기를 누르면 바로 접힌다(상단 목적지 카드의 '접기'와 같은 동작).
             // 고속도로 진입 전에도 휴게소만 필터를 사용할 수 있다.
@@ -1288,12 +1289,17 @@ struct DashboardView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
             } else {
+                Text("구간 거리 · 첫 지점은 현재 위치부터")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DriveTheme.textTertiary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
                 // 패널 안에서만 스크롤한다. 펼쳐진 패널은 아래 속도계·하단 카드를 밀어내지 않고
                 // 그 위를 덮으므로, 바깥 화면은 제자리에 그대로 있다.
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 10) {
-                        ForEach(items) { item in
-                            routeTimelineCard(item)
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            routeTimelineCard(item, legDistanceM: legDistances[index])
                         }
                     }
                     .padding(.horizontal, 12)
@@ -1387,7 +1393,7 @@ struct DashboardView: View {
 
     /// 경로 상세 카드 상단 [아이콘 + 이름 + 거리]. 휴게소는 오른쪽 끝에 + 표시를 둬
     /// 눌러서 경유지로 추가할 수 있음을 알린다(0.7.132).
-    private func routeTimelineHeader(_ item: RouteTimelineItem, isRestArea: Bool) -> some View {
+    private func routeTimelineHeader(_ item: RouteTimelineItem, isRestArea: Bool, legDistanceM: Double?) -> some View {
         HStack(alignment: .center, spacing: 12) {
             if isRestArea {
                 RestChargerIconView(icon: .restArea, size: 52)
@@ -1412,7 +1418,7 @@ struct DashboardView: View {
 
             Spacer(minLength: 6)
 
-            Text(distanceText(item.distanceM))
+            Text(legDistanceM.map { distanceText($0) } ?? "—")
                 .font(.system(size: 22, weight: .heavy))
                 .foregroundStyle(DriveTheme.textPrimary)
                 .lineLimit(1)
@@ -1431,7 +1437,7 @@ struct DashboardView: View {
     /// A 카드형: 휴게소·분기점마다 큰 카드. 이름은 휴게소와 분기점 모두 같은 크기로 크게.
     /// 휴게소 카드는 상단 [휴게소 아이콘 + 이름 + 거리] 아래 구분선을 두고,
     /// 그 밑에 운영사(브랜드)별로 한 줄씩 [브랜드명] + [NACS 타일][DC콤보 타일]을 놓는다.
-    private func routeTimelineCard(_ item: RouteTimelineItem) -> some View {
+    private func routeTimelineCard(_ item: RouteTimelineItem, legDistanceM: Double?) -> some View {
         let isRestArea = item.kind == .restArea
         let restArea = item.restArea
         return VStack(alignment: .leading, spacing: 0) {
@@ -1441,13 +1447,13 @@ struct DashboardView: View {
                 Button {
                     presentRestAreaWaypointPrompt(restArea)
                 } label: {
-                    routeTimelineHeader(item, isRestArea: true)
+                    routeTimelineHeader(item, isRestArea: true, legDistanceM: legDistanceM)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(restArea.name) 경유지로 추가")
                 .accessibilityHint("경유지 여부와 업무용 토글을 고르는 팝업이 열립니다")
             } else {
-                routeTimelineHeader(item, isRestArea: false)
+                routeTimelineHeader(item, isRestArea: false, legDistanceM: legDistanceM)
             }
 
             if isRestArea {

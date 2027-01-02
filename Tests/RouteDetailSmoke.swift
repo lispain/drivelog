@@ -44,6 +44,20 @@ struct RouteDetailSmoke {
 
     static func main() {
         typealias R = RouteDetailSupport
+        precondition(R.timelineLegDistances([11900, 12600, 12800, 13100]) == [11900, 700, 200, 300])
+        precondition(R.timelineLegDistances([4000, 7000, 9000]) == [4000, 3000, 2000])
+        precondition(R.timelineLegDistances([4000, 9000]) == [4000, 5000]) // filtered list
+        precondition(R.timelineLegDistances([7000, 9000]) == [7000, 2000]) // first visible changes
+        precondition(R.timelineLegDistances([]).isEmpty)
+        precondition(R.timelineLegDistances([0, 0, 20]) == [0, 0, 20])
+        precondition(R.timelineLegDistances([10, .nan, 20]) == [10, nil, nil])
+        precondition(R.timelineLegDistances([10, 5]) == [10, nil])
+        precondition(R.usablePreviewOrigin(latitude: 10, longitude: 20, age: 30, accuracy: 50))
+        for (age, accuracy) in [(30.1, 10.0), (-1, 10), (1, 50.1), (1, 0), (1, Double.nan)] {
+            precondition(!R.usablePreviewOrigin(latitude: 10, longitude: 20, age: age, accuracy: accuracy))
+        }
+        precondition(!R.usablePreviewOrigin(latitude: 0, longitude: 0, age: 1, accuracy: 10))
+        precondition(!R.usablePreviewOrigin(latitude: .nan, longitude: 20, age: 1, accuracy: 10))
         for missing in [nil, "", "  \n"] as [String?] {
             precondition(!R.hasArrivalBatteryTarget(destination: missing, sampleFresh: true,
                 driveFresh: true, drivingContinuity: false))

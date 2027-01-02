@@ -16,6 +16,27 @@ struct ActiveRestStopInsertion: Equatable {
 /// Read-only full-route detail requests. Provider-specific waypoint limits
 /// avoid serial requests for an ordinary journey. Never drop a remaining stop.
 enum RouteDetailSupport {
+    /// Preview only: preserve the existing 50m/30s location gate.
+    static func usablePreviewOrigin(latitude: Double, longitude: Double,
+                                    age: TimeInterval, accuracy: Double) -> Bool {
+        latitude.isFinite && longitude.isFinite && abs(latitude) <= 90 && abs(longitude) <= 180
+            && (latitude != 0 || longitude != 0) && age.isFinite && age >= -0.5 && age <= 30
+            && accuracy.isFinite && accuracy > 0 && accuracy <= 50
+    }
+
+    /// Presentation only: first visible item is relative to the current origin,
+    /// each subsequent item is relative to the previous *visible* item.
+    /// Do not mutate cumulative route distances used by guidance or waypoint insertion.
+    static func timelineLegDistances(_ cumulativeMeters: [Double]) -> [Double?] {
+        var previous: Double? = 0
+        return cumulativeMeters.map { current in
+            guard current.isFinite, current >= 0 else { previous = nil; return nil }
+            defer { previous = current }
+            guard let previous, current >= previous else { return nil }
+            return current - previous
+        }
+    }
+
     /// An isolated energy field is not evidence of an active destination.
     /// Keep the existing short driving carryover, but never show an old parked
     /// or charging sample as a live arrival prediction.

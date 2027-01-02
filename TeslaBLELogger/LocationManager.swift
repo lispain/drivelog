@@ -26,6 +26,14 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         manager.allowsBackgroundLocationUpdates = true
     }
 
+    var routeLocationPermissionDenied: Bool {
+        manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted
+    }
+
+    var routeLocationReducedAccuracy: Bool {
+        manager.accuracyAuthorization == .reducedAccuracy
+    }
+
     func requestPermission() {
         // 0.8.10: 위치 권한은 '앱을 사용하는 동안'만 요청한다.
         // 주행·기록·안내가 켜진 뒤에는 백그라운드 위치 모드(allowsBackgroundLocationUpdates)로
@@ -78,6 +86,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
             if !manager.allowsBackgroundLocationUpdates {
                 manager.allowsBackgroundLocationUpdates = true
             }
+            if configuredActive { manager.startUpdatingLocation() }
         }
     }
 

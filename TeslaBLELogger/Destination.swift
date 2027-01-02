@@ -671,6 +671,7 @@ struct DestinationView: View {
     /// 경유지로 끼워 넣고 자동 전환으로 보낸다. 키가 없으면 기본으로 켜 둔다(이미 저장한 값은 그대로).
     @AppStorage(DriveSettingsKey.autoRouteWaypoints) private var autoRouteWaypoints = true
     @State private var planningAutoRoute = false
+    @State private var locatingRouteOrigin = false
     /// 추천경로 확인 팝업에 띄울 추천경로 계획(0.7.158). 확인 후 전송한다.
     @State private var pendingRoutePlan: PendingRoutePlan?
     /// 추천경로 자동 등록을 건너뛴 이유를 한 줄로 알려 주는 토스트(0.7.160).
@@ -1514,7 +1515,7 @@ struct DestinationView: View {
     /// 꺼져 있으면 기존처럼 목적지·경유지 구성에 맞는 문구를 쓴다.
     private var sendButtonTitle: String {
         if autoRouteWaypoints && finalStop != nil {
-            return planningAutoRoute ? "경로 확인 중…" : "경로 확인"
+            return locatingRouteOrigin ? "현재 위치 확인 중…" : (planningAutoRoute ? "경로 확인 중…" : "경로 확인")
         }
         return waypoints.isEmpty ? "목적지 전송"
             : (autoSwitch ? "경유지부터 전송" : "경유지·목적지 한 번에 전송")
@@ -1535,8 +1536,8 @@ struct DestinationView: View {
     ///   무관하게 지도 팝업을 연다(0.7.179 — 전송 표시가 남아 버튼이 잠기던 문제 수정).
     /// - 추천경로 OFF(바로 전송): 실제 전송 중일 때만 막는다. 차량 미연결이면 흐리게 표시하되 탭은 받는다.
     private var sendButtonEnabled: Bool {
-        guard finalStop != nil else { return false }
-        if autoRouteWaypoints { return !planningAutoRoute }
+        guard finalStop != nil, !planningAutoRoute else { return false }
+        if autoRouteWaypoints { return true }
         return !model.isSendingDestination
     }
 
@@ -1564,14 +1565,6 @@ struct DestinationView: View {
             showRouteToast("경로 API 키가 없어 확인할 수 없어요. 자동 등록을 끄면 직접 전송할 수 있어요.")
             return
         }
-        guard let origin = model.lastPhoneLocation,
-              origin.horizontalAccuracy > 0, origin.horizontalAccuracy <= 50,
-              Date().timeIntervalSince(origin.timestamp) >= -0.5,
-              Date().timeIntervalSince(origin.timestamp) <= 30 else {
-            model.appendLog("진단: 추천경로 확인 불가 · 신선한 현재 위치 없음 · 전송 보류")
-            showRouteToast("현재 위치를 확인한 뒤 다시 시도해 주세요.")
-            return
-        }
         guard manualWaypoints.count < 6 else {
             model.appendLog("진단: 추천경로 자동 등록 보류 · 수동 경유지 6개 이상")
             showRouteToast("수동 경유지가 많아 자동 등록을 확인할 수 없어요. 직접 전송하려면 자동 등록을 꺼 주세요.")
@@ -1584,13 +1577,31 @@ struct DestinationView: View {
         let naverCredentials = model.naverCredentials
         let generalSwitchKm = clampedAutoSwitchKm
         Task { @MainActor in
+            defer { planningAutoRoute = false; locatingRouteOrigin = false }
+            locatingRouteOrigin = model.freshRoutePreviewLocation() == nil
+            let origin = await model.acquireRoutePreviewLocation()
+            locatingRouteOrigin = false
+            guard model.selectedTab == 1, self.finalStop == finalStop,
+                  self.waypoints == manualWaypoints, self.autoRouteWaypoints else { return }
+            guard let origin else {
+                model.appendLog("진단: 추천경로 확인 불가 · 현재 위치 갱신 실패 · 전송 보류")
+                if model.locationManager.routeLocationPermissionDenied {
+                    showRouteToast("설정에서 DriveLog 위치 사용을 허용해 주세요.")
+                } else if model.locationManager.routeLocationReducedAccuracy {
+                    showRouteToast("설정에서 정확한 위치를 켜고 다시 시도해 주세요.")
+                } else {
+                    showRouteToast("현재 위치를 받지 못했어요. GPS 수신이 가능한 곳에서 다시 시도해 주세요.")
+                }
+                return
+            }
             let result = await Task.detached(priority: .userInitiated) {
                 await KakaoRecommendedRoutePlanner.plan(
                     originLat: origin.coordinate.latitude, originLon: origin.coordinate.longitude,
                     manualWaypoints: manualWaypoints, final: finalStop, apiKey: routeApiKey,
                     autoSwitchKm: generalSwitchKm, preferred: routeEngine, naver: naverCredentials)
             }.value
-            planningAutoRoute = false
+            guard model.selectedTab == 1, self.finalStop == finalStop,
+                  self.waypoints == manualWaypoints, self.autoRouteWaypoints else { return }
             model.appendLog("진단: 추천경로 \(result.diagnostic)")
             switch result {
             case .failed(let reason, _):
