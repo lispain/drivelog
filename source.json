@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/81efc0401046903fc42f70549ad71394d02b4306/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5f5cc8b3a02aada28e2092c3678fdf3952cbd215/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/81efc0401046903fc42f70549ad71394d02b4306/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5f5cc8b3a02aada28e2092c3678fdf3952cbd215/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.58",
+          "date": "2027-01-02T08:36:11Z",
+          "size": 38800563,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 285 · 5f5cc8b\n• test 0.8.58 (285): via 캐시 키 타입 명시([Double]) 빌드 오류 수정\n• test 0.8.58 (285): 스모크 재합류 표기 기대값 수정(200m)\n• test 0.8.58 (285): 카카오 via 보조·국소 경계 허용 · 이탈 시작/재합류 진단 · 단속 음성↔과속 MP3 직렬화",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53272162427/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.57",
           "date": "2027-01-02T07:54:02Z",
