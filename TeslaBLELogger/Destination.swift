@@ -3309,9 +3309,10 @@ enum KakaoRecommendedRoutePlanner {
                         startGapM: startGap, snap: snap, branchRadiusM: radius,
                         shapeMatched: shapeMatched) {
                         let nextAnchor = anchorIndex + 2 < anchors.count ? anchors[anchorIndex + 2] : nil
-                        let viaKey = [start, to.alongM, lat, lon,
-                                      to.place.latitude, to.place.longitude,
-                                      nextAnchor?.place.latitude ?? 0, nextAnchor?.place.longitude ?? 0]
+                        let viaKey: [Double] = [start, to.alongM, lat, lon,
+                                                to.place.latitude, to.place.longitude,
+                                                nextAnchor?.place.latitude ?? 0.0,
+                                                nextAnchor?.place.longitude ?? 0.0]
                         var viaResponse = viaCache[viaKey]
                         if viaResponse == nil, viaAttempts < viaAttemptCap,
                            attempts + legAttempts + viaAttempts < providerBudget - 1,
