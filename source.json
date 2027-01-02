@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/9be8f4b307d43c7360a9714a8fefc4b4496bc5e7/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/81efc0401046903fc42f70549ad71394d02b4306/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/9be8f4b307d43c7360a9714a8fefc4b4496bc5e7/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/81efc0401046903fc42f70549ad71394d02b4306/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.57",
+          "date": "2027-01-02T07:54:02Z",
+          "size": 38781742,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 284 · 81efc04\n• test 0.8.57 (284): 스모크 대체 후보 기대값 수정(간격·코리도어 카운트)\n• test 0.8.57 (284): 분기·FREE 대체후보 확장·제외사유 로그 · 실패 간선 정밀 진단 · FREE 1초 여유·핀 축소 재검증",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53268167747/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.56",
           "date": "2027-01-02T07:18:07Z",
