@@ -526,6 +526,11 @@ final class TeslaBLEService {
                 sample.routeEnergyAtArrival = lastKnownRouteEnergy
             }
         }
+        // Some responses carry energy-at-arrival even after the destination
+        // disappears. Do not expose that orphan value as an active prediction.
+        if (sample.routeDestination ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sample.routeEnergyAtArrival = nil
+        }
         if sample.gear == .unknown {
             if let lastKnownGearAt, now.timeIntervalSince(lastKnownGearAt) <= 3 { sample.gear = lastKnownGear }
         } else {

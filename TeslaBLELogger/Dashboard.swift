@@ -1861,7 +1861,7 @@ struct DashboardView: View {
     /// 기온·공조·고도·속도·정체를 무시하는 비례식 계산(0.7.144)은 완전히 제거했다(0.7.147).
     /// 값이 없으면(목적지 없음·필드 누락) nil.
     private func arrivalBatteryPercent(_ sample: VehicleSample) -> Int? {
-        sample.routeEnergyAtArrival.map { max(0, Int($0.rounded())) }
+        model.confirmedArrivalBatteryPercent(sample: sample)
     }
 
     /// 안내 시작 멘트 중복 방지용 여정 세션 키(0.7.155).

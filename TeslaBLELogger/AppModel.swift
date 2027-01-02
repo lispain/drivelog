@@ -795,6 +795,19 @@ final class AppModel: ObservableObject {
         "\(routeIndex)/\(routeStops.count)/" + routeStops.map { $0.id.uuidString }.joined(separator: ",")
     }
 
+    /// A battery forecast needs a real active vehicle destination, not an
+    /// orphan energy value or a restored parked sample.
+    func hasArrivalBatteryTarget(sample: VehicleSample) -> Bool {
+        RouteDetailSupport.hasArrivalBatteryTarget(destination: sample.routeDestination,
+            sampleFresh: isBLESampleFresh, driveFresh: sample.driveStateFresh,
+            drivingContinuity: isDrivingContinuity && sample.gear.isDriving)
+    }
+
+    func confirmedArrivalBatteryPercent(sample: VehicleSample) -> Int? {
+        guard hasArrivalBatteryTarget(sample: sample) else { return nil }
+        return RouteDetailSupport.arrivalBatteryPercent(sample.routeEnergyAtArrival)
+    }
+
     /// 남은 정차지별 도착 예상 배터리(0.7.157). 배터리 칸을 탭하면 경유지 1 → 경유지 2 →
     /// 최종 목적지 순서로 순환 표시하는 데 쓴다.
     /// - 현재 정차지: 차량 BLE `active_route_energy_at_arrival` 값을 그대로 쓴다.
@@ -803,11 +816,12 @@ final class AppModel: ObservableObject {
     ///   주행가능 거리에서 역산한다. 구간 거리는 직선거리 × 1.25(도로 보정) 추정이다.
     /// 경로가 없으면 빈 배열(호출 쪽이 차량 값 하나로 최종 목적지만 표시).
     func arrivalBatteryStops(sample: VehicleSample) -> [(label: String, percent: Int, isEstimate: Bool)] {
-        guard routeQueueVisible, routeIndex < routeStops.count,
+        guard hasArrivalBatteryTarget(sample: sample),
+              routeQueueVisible, routeIndex < routeStops.count,
               let current = sample.batteryPercent else { return [] }
         let remaining = Array(routeStops[routeIndex...])
         guard remaining.count > 1 else { return [] }
-        let carArrival = sample.routeEnergyAtArrival.map { max(0, Int($0.rounded())) }
+        let carArrival = confirmedArrivalBatteryPercent(sample: sample)
         // 소모율(%/km) 추정.
         var ratePerKm: Double?
         if let carArrival, let km = sample.routeKmToArrival, km > 5, current > carArrival {

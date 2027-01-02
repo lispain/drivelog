@@ -16,6 +16,23 @@ struct ActiveRestStopInsertion: Equatable {
 /// Read-only full-route detail requests. Provider-specific waypoint limits
 /// avoid serial requests for an ordinary journey. Never drop a remaining stop.
 enum RouteDetailSupport {
+    /// An isolated energy field is not evidence of an active destination.
+    /// Keep the existing short driving carryover, but never show an old parked
+    /// or charging sample as a live arrival prediction.
+    static func hasArrivalBatteryTarget(destination: String?, sampleFresh: Bool,
+                                         driveFresh: Bool, drivingContinuity: Bool) -> Bool {
+        guard sampleFresh, driveFresh || drivingContinuity,
+              let destination, !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    static func arrivalBatteryPercent(_ energy: Double?) -> Int? {
+        guard let energy, energy.isFinite else { return nil }
+        return Int(min(100, max(0, energy)).rounded())
+    }
+
     static func chunks<T>(_ stops: [T], maxWaypoints: Int = 5) -> [[T]] {
         let size = max(1, min(30, maxWaypoints) + 1)
         return stride(from: 0, to: stops.count, by: size).map {

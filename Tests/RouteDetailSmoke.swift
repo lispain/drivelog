@@ -43,6 +43,28 @@ struct RouteDetailSmoke {
     }
 
     static func main() {
+        typealias R = RouteDetailSupport
+        for missing in [nil, "", "  \n"] as [String?] {
+            precondition(!R.hasArrivalBatteryTarget(destination: missing, sampleFresh: true,
+                driveFresh: true, drivingContinuity: false))
+            precondition(!R.hasArrivalBatteryTarget(destination: missing, sampleFresh: true,
+                driveFresh: false, drivingContinuity: true))
+        }
+        precondition(R.hasArrivalBatteryTarget(destination: "Test destination", sampleFresh: true,
+            driveFresh: true, drivingContinuity: false))
+        precondition(R.hasArrivalBatteryTarget(destination: "Test destination", sampleFresh: true,
+            driveFresh: false, drivingContinuity: true))
+        precondition(!R.hasArrivalBatteryTarget(destination: "Test destination", sampleFresh: true,
+            driveFresh: false, drivingContinuity: false))
+        precondition(!R.hasArrivalBatteryTarget(destination: "Test destination", sampleFresh: false,
+            driveFresh: true, drivingContinuity: true))
+        precondition(R.arrivalBatteryPercent(19.2) == 19)
+        precondition(R.arrivalBatteryPercent(-2) == 0)
+        precondition(R.arrivalBatteryPercent(101) == 100)
+        precondition(R.arrivalBatteryPercent(.nan) == nil)
+        precondition(R.arrivalBatteryPercent(.infinity) == nil)
+        precondition(R.arrivalBatteryPercent(nil) == nil)
+        print("Arrival battery active-target policy smoke tests passed")
         typealias N = NaviPickedVehicleTransferPolicy
         precondition(N.requestsTransfer(manualPick: true, finalDestination: true, restInsertion: false))
         precondition(!N.requestsTransfer(manualPick: false, finalDestination: true, restInsertion: false))
