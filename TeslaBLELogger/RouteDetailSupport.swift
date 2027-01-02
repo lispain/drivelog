@@ -809,3 +809,41 @@ struct ProtectionPinReselection {
         return best
     }
 }
+
+// Only an explicitly confirmed destination from the app-owned map/search
+// prompt can use the new one-shot vehicle transfer. SDK route observations
+// and waypoint/rest insertion retain their existing behavior.
+enum NaviPickedVehicleTransferPolicy {
+    static func requestsTransfer(manualPick: Bool, finalDestination: Bool, restInsertion: Bool) -> Bool {
+        manualPick && finalDestination && !restInsertion
+    }
+
+    static func validCoordinate(latitude: Double, longitude: Double) -> Bool {
+        latitude.isFinite && longitude.isFinite &&
+            (-90...90).contains(latitude) && (-180...180).contains(longitude) &&
+            (latitude != 0 || longitude != 0)
+    }
+
+    static func matchesRequest(request: UUID, activeRequest: UUID?, group: UUID,
+                               currentGroup: UUID?) -> Bool {
+        activeRequest == request && currentGroup == group
+    }
+}
+
+enum NaviPickedVehicleTransferState: Equatable {
+    case sending, sent, unavailable, invalid, failed
+
+    var message: String {
+        switch self {
+        case .sending: return "차량으로 목적지 전송 중…"
+        case .sent: return "차량 목적지 전송 응답 확인"
+        case .unavailable: return "차량 미연결 · 앱 내비만 안내 중"
+        case .invalid: return "목적지 정보 미확인 · 앱 내비만 안내 중"
+        case .failed: return "차량 전송 미확인 · 앱 내비는 계속 안내"
+        }
+    }
+
+    var isWarning: Bool {
+        self == .unavailable || self == .invalid || self == .failed
+    }
+}

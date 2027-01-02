@@ -106,7 +106,7 @@ struct SendRecord: Identifiable, Codable {
     var isClient: Bool
     var clientName: String
     /// 내비 모드(KNNaviView) 안에서 직접 고른 목적지·경유지인지(0.7.118).
-    /// 차량 BLE로 보낸 기록이 아니라 앱 내비(KNSDK)가 경로의 기준이므로
+    /// 앱 내비(KNSDK)가 경로의 기준인 기록. 차량 전송 여부와 별개로
     /// 차 목적지와 어긋나도 앱 길안내·주행기록 연결을 지우지 않는다.
     var naviPicked: Bool? = nil
     /// 카카오 추천경로에서 자동으로 잡은 경유지인지(0.8.4). 최근 전송 목록에서는 뺀다.

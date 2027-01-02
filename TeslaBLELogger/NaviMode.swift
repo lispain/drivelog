@@ -238,6 +238,28 @@ struct NaviModeView: View {
     var body: some View {
         VStack(spacing: 0) {
             statusBar
+            if let state = model.naviPickedVehicleState {
+                HStack(spacing: 6) {
+                    if state == .sending { ProgressView().scaleEffect(0.7) }
+                    Text(state.message)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(state.isWarning ? DriveTheme.orange : DriveTheme.textPrimary)
+                        .lineLimit(1)
+                    if state != .sending {
+                        Button {
+                            model.dismissNaviPickedVehicleState()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(DriveTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("차량 전송 상태 닫기")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
             if model.activeAutoRoutingPin {
                 Text("카카오 별도 경유지 안내 · 선택 경로/차량 경로와 다를 수 있음")
                     .font(.system(size: 11, weight: .semibold))
@@ -511,7 +533,7 @@ struct NaviPromptOverlayHost: View {
                     })
                 .id(prompt.id)
                 .transition(.opacity)
-                .alert("휴게소 추가 실패", isPresented: Binding(
+                .alert("목적지 반영 실패", isPresented: Binding(
                     get: { activeRestError != nil },
                     set: { if !$0 { activeRestError = nil } })) {
                     Button("확인", role: .cancel) { activeRestError = nil }
@@ -543,6 +565,12 @@ struct NaviPromptOverlayHost: View {
             }
             return
         }
+        // A second confirmed route must not clear an outstanding vehicle
+        // transfer and then allow its late result to overwrite the new one.
+        guard !model.isSendingDestination else {
+            activeRestError = "차량 목적지 전송 중이에요. 응답이 끝난 뒤 다시 선택해 주세요."
+            return
+        }
         // 지금 최종 목적지가 없으면 경유지로 추가할 수 없으므로 새 목적지로 처리한다.
         let effectiveRole: NaviPlaceRole = (role == .waypoint && prompt.currentGoal == nil)
             ? .destination : role
@@ -554,6 +582,11 @@ struct NaviPromptOverlayHost: View {
                                  reason: effectiveRole == .waypoint ? "내비 모드 경유지" : "내비 모드 목적지",
                                  sessionKey: sessionKey)
         kakaoSafety.finishNaviPrompt()
+        if NaviPickedVehicleTransferPolicy.requestsTransfer(manualPick: prompt.source == .manualSearch,
+                    finalDestination: effectiveRole == .destination,
+                    restInsertion: prompt.activeRestInsertion != nil) {
+            model.sendNaviPickedDestinationToVehicle(result.goal, groupId: result.groupId)
+        }
         // 새 전송 그룹이다: 이전 그룹의 도착·접힘·종료 래치를 새 그룹 기준으로 비운다.
         let groupId = result.groupId.uuidString
         if guidanceGroupId != groupId {
@@ -627,7 +660,9 @@ struct NaviPlacePromptOverlay: View {
                 ? "경유지로 추가할지, 새 목적지로 변경할지 골라 주세요"
                 : "경유지 여부를 골라 주세요"
         }
-        return "업무용이면 켜 주세요"
+        return prompt.source == .manualSearch
+            ? "앱 내비와 연결된 차량에 목적지를 설정해요"
+            : "업무용이면 켜 주세요"
     }
 
     var body: some View {
@@ -705,7 +740,8 @@ struct NaviPlacePromptOverlay: View {
                         onCancel()
                     }
                     .frame(width: 96)
-                    DrivePrimaryButton(title: role == .waypoint ? "경유지로 추가" : "새 목적지로 설정",
+                    DrivePrimaryButton(title: role == .waypoint ? "경유지로 추가" :
+                                       (prompt.source == .manualSearch ? "목적지 설정 및 차량 전송" : "새 목적지로 설정"),
                                        tint: DriveTheme.blue) {
                         onConfirm(role, isBusiness ? .business : .personal)
                     }

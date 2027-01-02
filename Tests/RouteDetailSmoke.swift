@@ -43,6 +43,22 @@ struct RouteDetailSmoke {
     }
 
     static func main() {
+        typealias N = NaviPickedVehicleTransferPolicy
+        precondition(N.requestsTransfer(manualPick: true, finalDestination: true, restInsertion: false))
+        precondition(!N.requestsTransfer(manualPick: false, finalDestination: true, restInsertion: false))
+        precondition(!N.requestsTransfer(manualPick: true, finalDestination: false, restInsertion: false))
+        precondition(!N.requestsTransfer(manualPick: true, finalDestination: true, restInsertion: true))
+        precondition(N.validCoordinate(latitude: 37, longitude: 127))
+        precondition(!N.validCoordinate(latitude: 0, longitude: 0))
+        precondition(!N.validCoordinate(latitude: .nan, longitude: 127))
+        precondition(!N.validCoordinate(latitude: 91, longitude: 127))
+        let request = UUID(), currentGroup = UUID()
+        precondition(N.matchesRequest(request: request, activeRequest: request, group: currentGroup, currentGroup: currentGroup))
+        precondition(!N.matchesRequest(request: request, activeRequest: UUID(), group: currentGroup, currentGroup: currentGroup))
+        precondition(!N.matchesRequest(request: request, activeRequest: request, group: currentGroup, currentGroup: UUID()))
+        precondition(!N.matchesRequest(request: request, activeRequest: nil, group: currentGroup, currentGroup: currentGroup))
+        precondition(NaviPickedVehicleTransferState.failed.isWarning && !NaviPickedVehicleTransferState.sent.isWarning)
+        print("Explicit native-map destination vehicle transfer policy smoke tests passed")
         LiveTollSmoke.run()
         verifyVehicleETA()
         for count in 0...25 {

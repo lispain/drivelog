@@ -135,6 +135,9 @@ final class AppModel: ObservableObject {
     }
     @Published var isSendingDestination = false
     @Published var destinationStatus = ""
+    @Published private(set) var naviPickedVehicleState: NaviPickedVehicleTransferState?
+    private var naviPickedVehicleTask: Task<Void, Never>?
+    private var naviPickedVehicleRequest: UUID?
     @Published var sendRecords: [SendRecord] = [] {
         didSet {
             cachedSendRecordsDescending = nil
@@ -1832,6 +1835,12 @@ final class AppModel: ObservableObject {
                    priority: String = "RECOMMEND",
                    provider: RouteEngine? = nil,
                    selectedPreview: [CLLocationCoordinate2D]? = nil) {
+        // Don't overlap a confirmed native-map transfer with another vehicle command.
+        guard naviPickedVehicleTask == nil else {
+            destinationStatus = "내비 목적지를 전송 중이에요. 응답 뒤 다시 보내 주세요."
+            return
+        }
+        dismissNaviPickedVehicleState()
         // New routes cannot silently transmit unverifiable generated pins.
         // Existing active/restored routes keep their explicit manual controls.
         if waypoints.contains(where: { stop in
@@ -2136,6 +2145,7 @@ final class AppModel: ObservableObject {
     /// 도착 확정·안내 종료 때 저장된 경유 경로까지 지운다.
     /// 메모리 상태만 접으면 앱 재실행 때 restoreRouteState가 옛 경유지를 되살린다.
     func clearPersistedRouteState(reason: String) {
+        cancelNaviPickedVehicleTransfer()
         let hadRoute = !routeStops.isEmpty
             || UserDefaults.standard.data(forKey: Self.routeStateKey) != nil
         routeGeneration += 1
@@ -2158,6 +2168,7 @@ final class AppModel: ObservableObject {
     }
 
     func cancelRoute() {
+        cancelNaviPickedVehicleTransfer()
         routeGeneration += 1
         if isSendingDestination { isSendingDestination = false }
         routeStops = []
@@ -2813,6 +2824,7 @@ final class AppModel: ObservableObject {
     /// 내비 모드에서 새 목적지·경유지를 고르면 지금 진행 중이던 BLE 경유 경로 자동 전송 상태를 정리한다.
     /// 새 경로는 내비 모드(KNSDK)가 기준이므로 예전 경로의 자동 전환이 뒤늦게 차로 나가지 않게 한다.
     private func clearBleRouteForNaviPick() {
+        dismissNaviPickedVehicleState()
         guard !routeStops.isEmpty || isSendingDestination || !activeRouteText.isEmpty else { return }
         routeGeneration += 1
         isSendingDestination = false
@@ -2830,7 +2842,8 @@ final class AppModel: ObservableObject {
     /// - role == .destination: 최종 목적지를 이 장소로 바꿑다(기존 경유지는 산다).
     /// - 업무용/개인용 purpose는 전송 기록(SendRecord)에 남아 LogbookStore.autoLink가
     ///   목적지별로 주행구간에 그대로 적용한다(앱 목적지 전송과 같은 규칙).
-    /// - 차량으로의 BLE 전송은 하지 않는다. 내비 모드 안에서 이미 경로(KNTrip)가 잡혔기 때문이다.
+    /// - 앱 안내용 기록을 한 번만 생성한다. 명시적인 새 목적지 확정은 UI에서 별도 차량 전송을 요청하며,
+    ///   실패하더라도 내비 모드의 경로(KNTrip)와 업무 기록은 보존한다.
     /// - 반환: 내비 경로(KNTrip)를 맞출 때 쓸 최종 목적지와 경유지 목록.
     @discardableResult
     func applyNaviPickedPlace(_ place: DestinationPlace, role: NaviPlaceRole,
@@ -2905,6 +2918,101 @@ final class AppModel: ObservableObject {
         syncLogbookFromRecorder()
         syncPiPRouteActive()
         return (goal, vias, groupId)
+    }
+
+    // Explicit manual map/search destination transfer. A camera SDK
+    // reroute, waypoint insertion, or automatic retry never enters here.
+    func sendNaviPickedDestinationToVehicle(_ place: DestinationPlace, groupId: UUID) {
+        guard latestSendRecord?.groupId == groupId, !isSendingDestination,
+              naviPickedVehicleTask == nil else { return }
+        guard NaviPickedVehicleTransferPolicy.validCoordinate(latitude: place.latitude, longitude: place.longitude),
+              isSendable(place), vin.count == 17 else {
+            naviPickedVehicleState = .invalid
+            appendLog("진단: 내비 목적지 차량 전송 보류 · 목적지/차량 미확인")
+            return
+        }
+        // An explicitly picked point must never wake/reconnect later and
+        // overwrite a newer navigation choice after the user has moved on.
+        guard service.status == .connected else {
+            naviPickedVehicleState = .unavailable
+            appendLog("진단: 내비 목적지 차량 전송 보류 · BLE 미연결")
+            return
+        }
+        let request = UUID()
+        let sendVIN = vin
+        let generation = routeGeneration
+        naviPickedVehicleRequest = request
+        naviPickedVehicleState = .sending
+        isSendingDestination = true
+        destinationStatus = NaviPickedVehicleTransferState.sending.message
+        appendLog("진단: 내비 목적지 차량 전송 요청 · 사용자 확정")
+        naviPickedVehicleTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.naviPickedVehicleRequest == request {
+                    self.naviPickedVehicleTask = nil
+                    self.naviPickedVehicleRequest = nil
+                    self.isSendingDestination = false
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                guard generation == self.routeGeneration,
+                      NaviPickedVehicleTransferPolicy.matchesRequest(request: request,
+                          activeRequest: self.naviPickedVehicleRequest, group: groupId,
+                          currentGroup: self.latestSendRecord?.groupId) else { return }
+                try await self.service.sendDestination(vin: sendVIN, place: place, requireConnected: true)
+                try Task.checkCancellation()
+                guard generation == self.routeGeneration,
+                      NaviPickedVehicleTransferPolicy.matchesRequest(request: request,
+                          activeRequest: self.naviPickedVehicleRequest, group: groupId,
+                          currentGroup: self.latestSendRecord?.groupId) else { return }
+                // A transport response is not proof that the car selected
+                // the identical route. Keep the one app-side record/guide.
+                self.naviPickedVehicleState = .sent
+                self.destinationStatus = NaviPickedVehicleTransferState.sent.message
+                self.appendLog("진단: 내비 목적지 차량 전송 응답 수신")
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard let self, self.latestSendRecord?.groupId == groupId,
+                          self.naviPickedVehicleState == .sent else { return }
+                    self.dismissNaviPickedVehicleState()
+                }
+            } catch {
+                guard generation == self.routeGeneration,
+                      NaviPickedVehicleTransferPolicy.matchesRequest(request: request,
+                          activeRequest: self.naviPickedVehicleRequest, group: groupId,
+                          currentGroup: self.latestSendRecord?.groupId) else { return }
+                self.naviPickedVehicleState = .failed
+                self.destinationStatus = NaviPickedVehicleTransferState.failed.message
+                self.appendLog("진단: 내비 목적지 차량 전송 미확인 · 앱 안내 유지")
+            }
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.destinationSendTimeoutSeconds * 1_000_000_000))
+            guard let self, generation == self.routeGeneration,
+                  NaviPickedVehicleTransferPolicy.matchesRequest(request: request,
+                      activeRequest: self.naviPickedVehicleRequest, group: groupId,
+                      currentGroup: self.latestSendRecord?.groupId) else { return }
+            self.cancelNaviPickedVehicleTransfer()
+            self.naviPickedVehicleState = .failed
+            self.destinationStatus = NaviPickedVehicleTransferState.failed.message
+            self.appendLog("진단: 내비 목적지 차량 전송 시간 초과 · 앱 안내 유지")
+        }
+    }
+
+    func dismissNaviPickedVehicleState() {
+        if naviPickedVehicleState != .sending { naviPickedVehicleState = nil }
+    }
+
+    private func cancelNaviPickedVehicleTransfer() {
+        if let task = naviPickedVehicleTask {
+            naviPickedVehicleRequest = nil
+            naviPickedVehicleTask = nil
+            task.cancel()
+            isSendingDestination = false
+        }
+        naviPickedVehicleState = nil
     }
 
     /// 최근 전송 목록용. 집/회사는 처음부터 넣지 않는다.

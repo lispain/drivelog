@@ -558,14 +558,15 @@ final class TeslaBLEService {
     /// 목적지 BLE 직접 전송: Infotainment 세션 + AES-GCM 암호화 RoutableMessage.
     /// 기록 중이면 기존 연결을 쓰고, 아니면 일회성으로 연결해 보낸다.
     /// 실차 검증된 field 90 `location:위도|경도|encodeURIComponent(이름)` 형식 하나만 보낸다(2026-12-18).
-    func sendDestination(vin: String, place: DestinationPlace) async throws {
+    func sendDestination(vin: String, place: DestinationPlace, requireConnected: Bool = false) async throws {
         let name = place.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload = NavigationActionEncoder.waypointsLocation(
             name: name, latitude: place.latitude, longitude: place.longitude)
         let label = "location:위도|경도|이름(field 90)"
         // 어떤 주소가 실제로 나갔는지 로그에 남긴다. 저장된 주소가 엉뚱한 값이면 여기서 보인다.
         log("목적지 BLE 전송 시작: \(place.name) · \(place.address) · \(label), payload \(payload.count)B")
-        try await transmitDestination(payload: payload, label: label, vin: vin)
+        try await transmitDestination(payload: payload, label: label, vin: vin,
+                                      requireConnected: requireConnected)
     }
 
     /// 경유지 + 최종 목적지 일괄 전송(0.7.111). 경유지 자동 전환이 꺼져 있을 때
@@ -586,7 +587,10 @@ final class TeslaBLEService {
     }
 
     /// 만든 Action payload를 지금 연결이 있으면 그대로, 없으면 일회성 연결로 보낸다.
-    private func transmitDestination(payload: Data, label: String, vin: String) async throws {
+    private func transmitDestination(payload: Data, label: String, vin: String,
+                                     requireConnected: Bool = false) async throws {
+        try Task.checkCancellation()
+        if requireConnected, status != .connected { throw TeslaError.notConnected }
         if let vehicle {
             guard !destinationCommandPending else { throw TeslaError.vehicleBusy }
             destinationCommandPending = true
@@ -596,11 +600,14 @@ final class TeslaBLEService {
                 try Task.checkCancellation()
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
+            try Task.checkCancellation()
             guard self.vehicle === vehicle else { throw TeslaError.notConnected }
+            if requireConnected, status != .connected { throw TeslaError.notConnected }
             vehicle.flags = TeslaVehicle.defaultFlags
             try await send(payload, label: label, using: vehicle)
             return
         }
+        if requireConnected { throw TeslaError.notConnected }
         let connection = try BLEConnection(vin: vin.uppercased())
         try await connection.connect(timeout: 20)
         defer { connection.close() }
