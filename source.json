@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8beadcecd5165aad10a1d66f78e9789a1ec2a2ed/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/e09cc1c9e4b5adb0d6cb2acf9b09829a60e58d60/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/8beadcecd5165aad10a1d66f78e9789a1ec2a2ed/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/e09cc1c9e4b5adb0d6cb2acf9b09829a60e58d60/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.53",
+          "date": "2027-01-02T04:42:42Z",
+          "size": 38727538,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 280 · e09cc1c\n• test 0.8.53 (280): 과속 음성 끊김 방지 · 반복 간격 및 오디오 인터럽트 구분",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53249088353/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.52",
           "date": "2027-01-02T04:31:57Z",
