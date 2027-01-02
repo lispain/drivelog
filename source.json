@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c8744f420abd0964326bf236633cb27760c8e6a8/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/f56188af8bd3030c7939c8ee716b6c0964d78c20/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c8744f420abd0964326bf236633cb27760c8e6a8/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/f56188af8bd3030c7939c8ee716b6c0964d78c20/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.60",
+          "date": "2027-01-02T12:50:48Z",
+          "size": 38830144,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 287 · f56188a\n• test 0.8.60 (287): 경로 확인 시 현재 위치 재수신 · 경로 상세 구간거리 표시",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53298413438/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.59",
           "date": "2027-01-02T12:06:19Z",
