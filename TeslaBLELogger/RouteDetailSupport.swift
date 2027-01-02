@@ -589,6 +589,12 @@ struct RouteCandidateDiagnostics: Equatable {
     var protectionReselectAttempts = 0
     var protectionReselectAccepted = 0
 
+    // 0.8.53: alternate collection and non-identifying failure diagnostics.
+    var protectionAlternates = 0
+    var singlePinRecoveryAttempts = 0
+    var standaloneFailures = StandaloneFailureTally()
+    var mismatchReasons = FullRouteMismatchTally()
+
     var generationSummary: String {
         "후보생성: 분기구간 \(divergenceWindows)개(미분기 대안 \(unresolvedAlternatives)) · 고속보호 \(highwayProtectionWindows)구간 · 후보점 \(pooledCandidates)개 → 선택 \(selectedCandidates)곳 · 조기전환 구간 미충족 제외 \(generationDroppedCorridor)곳"
     }
@@ -597,7 +603,12 @@ struct RouteCandidateDiagnostics: Equatable {
         "검증제외: 기하 제외 \(geometryExcluded)곳 · 단독 불일치 \(legMismatch)곳 / 단독 미확인 \(legUnverified)곳 · 제외된 핀 이후 건너뛴 구간 \(legSkippedAfterReject)개 · 단독 조회 \(legQueries)회 · 전체 경로 형태/시간 불일치 \(shapeOrTimeMismatches)회 · 재경로 실패 \(fullRouteRejections)회 · 보호구간 재선정 시도 \(protectionReselectAttempts)회 · 통과 \(protectionReselectAccepted)회"
     }
 
-    var summary: String { generationSummary + " · " + verificationSummary }
+    /// 0.8.53: 좌표·장소명 없는 실패 사유 요약(보호 대체 후보 수·단독 실패 사유·전체 경로 불일치 구분).
+    var failureSummary: String {
+        "실패진단: 보호대체후보 \(protectionAlternates)개 · 단독 재검증 시도 \(singlePinRecoveryAttempts)회 · \(standaloneFailures.summary) · 전체경로불일치사유: \(mismatchReasons.summary)"
+    }
+
+    var summary: String { generationSummary + " · " + verificationSummary + " · " + failureSummary }
 }
 
 
@@ -780,6 +791,8 @@ struct ProtectionPinReselection {
     struct Choice: Equatable {
         let requirementID: Int
         let alongM: Double
+        /// 재선정으로 교체할 실패 핀 위치(0.8.53: 전체 경로 불일치 교체에도 쓴다).
+        let fromAlongM: Double
         let distanceFromFailedM: Double
     }
 
@@ -814,7 +827,7 @@ struct ProtectionPinReselection {
                     let distance = abs(along - pin.alongM)
                     if best == nil || distance < best!.distanceFromFailedM {
                         best = Choice(requirementID: requirement, alongM: along,
-                                      distanceFromFailedM: distance)
+                                      fromAlongM: pin.alongM, distanceFromFailedM: distance)
                     }
                 }
             }
@@ -824,6 +837,139 @@ struct ProtectionPinReselection {
         attempts += 1
         pendingAcceptance = true
         return best
+    }
+}
+
+/// 0.8.53: 같은 보호 구간 안 대체 후보 선택 정책.
+/// 기존 분기 핀이 보호 구간을 덮고 있어도 대체 후보를 수집하고, 상위 샘플이 300m 안에
+/// 몰려 있어도 전체 후보를 순회해 서로 ≥300m 떨어진 대체 후보를 확보한다.
+struct ProtectionWindowAlternates {
+    static let maxWindowCandidates = 3
+    static let minSpacingM: Double = ProtectionPinReselection.minSpacingM
+
+    /// 이미 선택된 위치(기존 핀 포함)와 minSpacingM 이상 떨어졌는지.
+    static func isSpaced(alongM: Double, from selected: [Double],
+                        minSpacingM: Double = ProtectionWindowAlternates.minSpacingM) -> Bool {
+        alongM.isFinite && selected.allSatisfy { abs($0 - alongM) >= minSpacingM }
+    }
+
+    /// `orderedAlongM`: 우선순위 순 후보. `anchors`: 기존 핀 위치(대체 후보로 다시 넣지 않음).
+    /// 반환: 기존 핀·서로와 ≥minSpacingM 떨어진 최대 maxCount개의 alongM.
+    static func select(orderedAlongM: [Double], anchors: [Double],
+                       maxCount: Int = ProtectionWindowAlternates.maxWindowCandidates) -> [Double] {
+        guard maxCount > 0 else { return [] }
+        var chosen: [Double] = []
+        for along in orderedAlongM {
+            guard isSpaced(alongM: along, from: anchors + chosen) else { continue }
+            chosen.append(along)
+            if chosen.count >= maxCount { break }
+        }
+        return chosen
+    }
+}
+
+/// 0.8.53: 자동 경유지 전체 조합의 단독 접근 검증이 일부 실패했을 때, 0개로 확정하기 전에
+/// 실패한 핀을 하나씩 단독 조합(유지 핀 + 실패 핀 1개)으로 다시 검증하도록 순서를 정한다.
+/// 실제 통과 여부는 항상 같은 제공자의 전체 경로·단독 재검증으로만 판정하며 횟수를 제한한다.
+struct SinglePinRecovery {
+    static let attemptLimit = 2
+
+    private(set) var attempts = 0
+    private var tried: Set<Double> = []
+
+    var canAttempt: Bool { attempts < Self.attemptLimit }
+
+    mutating func chooseNext(failed: [Double]) -> Double? {
+        guard canAttempt else { return nil }
+        for along in failed where along.isFinite && !tried.contains(along) {
+            tried.insert(along)
+            attempts += 1
+            return along
+        }
+        return nil
+    }
+}
+
+/// 0.8.53: 단독 접근 검증 실패 사유를 비식별 수치·코드로만 누적한다. 좌표·장소명 없음.
+struct StandaloneFailureTally: Equatable {
+    static let endpointToleranceM: Double = 25
+    var startGap = 0
+    var endGap = 0
+    var shapeMismatch = 0
+    var earlyHandoff = 0
+    var noResponse = 0
+    var edge0 = 0
+    var edge1 = 0
+    var edge2 = 0
+
+    static func meters(_ value: Double) -> String {
+        guard value.isFinite else { return "?" }
+        return "\(Int(value.rounded()))m"
+    }
+
+    /// `touchingPins`: 이 간선에 걸린 자동 핀 수(0~2). 반환: 실패 사유 상세(비식별).
+    static func reason(startGapM: Double?, endGapM: Double?, shapeMatched: Bool,
+                       earlyHandoffValid: Bool?, touchingPins: Int) -> String {
+        let edge = "간선=\(min(max(touchingPins, 0), 2))"
+        guard let startGapM, let endGapM else { return "응답없음(\(edge))" }
+        let gaps = "시작점차=\(meters(startGapM))·도착점차=\(meters(endGapM))"
+        if startGapM > endpointToleranceM || endGapM > endpointToleranceM {
+            return "\(gaps)·\(edge)"
+        }
+        if !shapeMatched { return "경로형상불일치(\(gaps)·\(edge))" }
+        if earlyHandoffValid == false { return "조기전환미달(\(gaps)·\(edge))" }
+        return "통과(\(edge))"
+    }
+
+    mutating func record(startGapM: Double?, endGapM: Double?, shapeMatched: Bool,
+                         earlyHandoffValid: Bool?, touchingPins: Int) {
+        switch min(max(touchingPins, 0), 2) {
+        case 0: edge0 += 1
+        case 1: edge1 += 1
+        default: edge2 += 1
+        }
+        guard let startGapM, let endGapM else { noResponse += 1; return }
+        if startGapM > Self.endpointToleranceM { startGap += 1 }
+        else if endGapM > Self.endpointToleranceM { endGap += 1 }
+        else if !shapeMatched { shapeMismatch += 1 }
+        else if earlyHandoffValid == false { earlyHandoff += 1 }
+    }
+
+    var summary: String {
+        "단독실패사유: 시작점차 \(startGap)회 · 도착점차 \(endGap)회 · 경로형상불일치 \(shapeMismatch)회 · 조기전환미달 \(earlyHandoff)회 · 응답없음 \(noResponse)회 · 간선=0/1/2: \(edge0)/\(edge1)/\(edge2)"
+    }
+}
+
+/// 0.8.53: 전체 경로(자동 경유지 포함) 검증 불일치 사유를 비식별 수치로 구분·누적한다.
+struct FullRouteMismatchTally: Equatable {
+    var timeOver = 0
+    var shape = 0
+    var pin = 0
+    var toll = 0
+
+    mutating func record(durationOverSec: Double, shapeMatched: Bool, pinsMatched: Bool,
+                         tollFare: Int?) {
+        if durationOverSec > 0 { timeOver += 1 }
+        if !shapeMatched { shape += 1 }
+        else if !pinsMatched { pin += 1 }
+        if let tollFare, tollFare > 0 { toll += 1 }
+    }
+
+    /// 예: `시간초과=37초·형상불일치·유료통행료=1200원`.
+    static func reason(durationOverSec: Double, shapeMatched: Bool, pinsMatched: Bool,
+                       tollFare: Int?) -> String {
+        var parts: [String] = []
+        if durationOverSec.isFinite && durationOverSec > 0 {
+            parts.append("시간초과=\(Int(durationOverSec.rounded()))초")
+        }
+        if !shapeMatched { parts.append("형상불일치") }
+        else if !pinsMatched { parts.append("핀위치불일치") }
+        if let tollFare, tollFare > 0 { parts.append("유료통행료=\(tollFare)원") }
+        return parts.isEmpty ? "불일치" : parts.joined(separator: "·")
+    }
+
+    var summary: String {
+        "시간초과 \(timeOver)회 · 형상불일치 \(shape)회 · 핀위치불일치 \(pin)회 · 유료통행료 \(toll)회"
     }
 }
 

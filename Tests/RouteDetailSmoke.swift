@@ -248,6 +248,7 @@ struct RouteDetailSmoke {
         precondition(diag.summary.contains(diag.generationSummary) && diag.summary.contains(diag.verificationSummary))
         verifyCameraGuidePolicies()
         verifyProtectionPinReselection()
+        verifyProtectionAlternatesAndRecovery()
         print("Route detail smoke tests passed")
     }
 
@@ -340,7 +341,7 @@ struct RouteDetailSmoke {
         var policy = Policy()
         // Closest untried alternate inside the same window is tried first.
         let first = policy.chooseNext(planned: planned, keptAlongM: [20000], alternates: alternates)
-        precondition(first == Policy.Choice(requirementID: 0, alongM: 500, distanceFromFailedM: 500))
+        precondition(first == Policy.Choice(requirementID: 0, alongM: 500, fromAlongM: 1000, distanceFromFailedM: 500))
         precondition(policy.attempts == 1)
         // Next choice skips the already tried alternate.
         let second = policy.chooseNext(planned: planned, keptAlongM: [20000], alternates: alternates)
@@ -372,6 +373,101 @@ struct RouteDetailSmoke {
         diag.protectionReselectAccepted = 1
         precondition(diag.verificationSummary.contains("보호구간 재선정 시도 2회"))
         precondition(diag.verificationSummary.contains("통과 1회"))
+    }
+
+    /// 0.8.53: same-window alternate collection (even when a covering pin exists and
+    /// past dense top-12 samples), single-pin recovery and non-identifying failure
+    /// diagnostics. Synthetic values only.
+    static func verifyProtectionAlternatesAndRecovery() {
+        typealias Window = ProtectionWindowAlternates
+        // A covering branch pin already sits in the window: alternates are still
+        // collected, never re-including the covering pin, all ≥300m apart.
+        let covering = [1000.0, 1150.0, 1400.0, 1700.0, 2000.0, 2500.0, 2800.0]
+        let picked = Window.select(orderedAlongM: covering, anchors: [1000])
+        precondition(picked == [1400, 1700, 2000])
+        precondition(!picked.contains(1000))
+        precondition(zip([1000] + picked, picked).allSatisfy { abs($1 - $0) >= 300 })
+        // With those alternates the reselector replaces a failed covering branch pin.
+        var coveringPolicy = ProtectionPinReselection()
+        let coveringChoice = coveringPolicy.chooseNext(
+            planned: [.init(alongM: 1000, requirementIDs: [0])],
+            keptAlongM: [], alternates: [0: picked])
+        precondition(coveringChoice == ProtectionPinReselection.Choice(
+            requirementID: 0, alongM: 1400, fromAlongM: 1000, distanceFromFailedM: 400))
+        precondition(coveringPolicy.attempts == 1)
+
+        // More than 12 dense samples within 300m of the anchor: the old prefix(12)
+        // left no alternate; iterating the whole ranked list yields spaced ones.
+        var dense: [Double] = []
+        for index in 0..<12 { dense.append(50 + Double(index) * 20) }
+        dense += [320, 640, 960, 1280, 1600]
+        precondition(Window.select(orderedAlongM: Array(dense.prefix(12)), anchors: [0]).isEmpty)
+        let spaced = Window.select(orderedAlongM: dense, anchors: [0])
+        precondition(spaced == [320, 640, 960])
+        precondition(zip(spaced, spaced.dropFirst()).allSatisfy { $0.1 - $0.0 >= 300 })
+        precondition(Window.maxWindowCandidates == 3 && Window.minSpacingM == ProtectionPinReselection.minSpacingM)
+        precondition(Window.isSpaced(alongM: 1300, from: [1000]))
+        precondition(!Window.isSpaced(alongM: 1299, from: [1000]))
+
+        // Single failed pin recovery: each failed pin once, bounded attempts.
+        var recovery = SinglePinRecovery()
+        precondition(recovery.chooseNext(failed: [1200, 24000]) == 1200)
+        precondition(recovery.chooseNext(failed: [1200, 24000]) == 24000)
+        precondition(recovery.chooseNext(failed: [1200, 24000, 99999]) == nil)
+        precondition(recovery.attempts == SinglePinRecovery.attemptLimit)
+
+        // Non-identifying standalone failure reasons (numbers/codes only).
+        precondition(StandaloneFailureTally.reason(startGapM: 42.3, endGapM: 5.4,
+            shapeMatched: true, earlyHandoffValid: true, touchingPins: 2) == "시작점차=42m·도착점차=5m·간선=2")
+        precondition(StandaloneFailureTally.reason(startGapM: 3, endGapM: 80,
+            shapeMatched: true, earlyHandoffValid: nil, touchingPins: 1) == "시작점차=3m·도착점차=80m·간선=1")
+        precondition(StandaloneFailureTally.reason(startGapM: 4, endGapM: 6,
+            shapeMatched: false, earlyHandoffValid: true, touchingPins: 2)
+            == "경로형상불일치(시작점차=4m·도착점차=6m·간선=2)")
+        precondition(StandaloneFailureTally.reason(startGapM: 4, endGapM: 6,
+            shapeMatched: true, earlyHandoffValid: false, touchingPins: 1)
+            == "조기전환미달(시작점차=4m·도착점차=6m·간선=1)")
+        precondition(StandaloneFailureTally.reason(startGapM: nil, endGapM: nil,
+            shapeMatched: false, earlyHandoffValid: nil, touchingPins: 2) == "응답없음(간선=2)")
+        var tally = StandaloneFailureTally()
+        tally.record(startGapM: 42.3, endGapM: 5.4, shapeMatched: true, earlyHandoffValid: true, touchingPins: 1)
+        tally.record(startGapM: 4, endGapM: 6, shapeMatched: false, earlyHandoffValid: true, touchingPins: 2)
+        tally.record(startGapM: 4, endGapM: 35, shapeMatched: true, earlyHandoffValid: true, touchingPins: 1)
+        tally.record(startGapM: 4, endGapM: 6, shapeMatched: true, earlyHandoffValid: false, touchingPins: 2)
+        tally.record(startGapM: nil, endGapM: nil, shapeMatched: false, earlyHandoffValid: nil, touchingPins: 1)
+        precondition(tally.startGap == 1 && tally.endGap == 1 && tally.shapeMismatch == 1
+            && tally.earlyHandoff == 1 && tally.noResponse == 1)
+        precondition(tally.edge0 == 0 && tally.edge1 == 3 && tally.edge2 == 2)
+        precondition(tally.summary.contains("시작점차 1회") && tally.summary.contains("경로형상불일치 1회"))
+        precondition(tally.summary.contains("간선=0/1/2: 0/3/2"))
+
+        // Whole-route mismatch reasons split by cause (FREE included).
+        typealias Mismatch = FullRouteMismatchTally
+        precondition(Mismatch.reason(durationOverSec: 37.4, shapeMatched: true, pinsMatched: true, tollFare: 0)
+            == "시간초과=37초")
+        precondition(Mismatch.reason(durationOverSec: 0, shapeMatched: false, pinsMatched: false, tollFare: nil)
+            == "형상불일치")
+        precondition(Mismatch.reason(durationOverSec: 0, shapeMatched: true, pinsMatched: false, tollFare: 1200)
+            == "핀위치불일치·유료통행료=1200원")
+        precondition(Mismatch.reason(durationOverSec: -5, shapeMatched: true, pinsMatched: true, tollFare: 800)
+            == "유료통행료=800원")
+        var mismatches = Mismatch()
+        mismatches.record(durationOverSec: 37.4, shapeMatched: true, pinsMatched: true, tollFare: 0)
+        mismatches.record(durationOverSec: 0, shapeMatched: false, pinsMatched: false, tollFare: 1200)
+        precondition(mismatches.timeOver == 1 && mismatches.shape == 1 && mismatches.toll == 1)
+        precondition(mismatches.summary == "시간초과 1회 · 형상불일치 1회 · 핀위치불일치 0회 · 유료통행료 1회")
+
+        // Diagnostics summary carries alternates count and non-identifying reasons.
+        var diag = RouteCandidateDiagnostics()
+        diag.protectionAlternates = 3
+        diag.singlePinRecoveryAttempts = 2
+        diag.standaloneFailures = tally
+        diag.mismatchReasons = mismatches
+        precondition(diag.failureSummary.contains("보호대체후보 3개"))
+        precondition(diag.failureSummary.contains("단독 재검증 시도 2회"))
+        precondition(diag.failureSummary.contains("단독실패사유:"))
+        precondition(diag.failureSummary.contains("시간초과 1회"))
+        precondition(diag.summary.contains(diag.failureSummary))
     }
 }
 

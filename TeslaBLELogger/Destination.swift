@@ -2889,6 +2889,15 @@ enum KakaoRecommendedRoutePlanner {
             manualStops: base.sectionBoundsM)
 
         var branchDiagnostics = RouteCandidateDiagnostics()
+        // 0.8.52/0.8.53: 보호구간 핀 재선정·단독 조합 재검증 상태. 모든 반환 경로에서 진단에 반영한다.
+        var reselector = ProtectionPinReselection()
+        var singleRecovery = SinglePinRecovery()
+        var singleRecoveryQueue: [AutoWaypointCandidate] = []
+        func syncRecoveryDiagnostics() {
+            branchDiagnostics.protectionReselectAttempts = reselector.attempts
+            branchDiagnostics.protectionReselectAccepted = reselector.accepted
+            branchDiagnostics.singlePinRecoveryAttempts = singleRecovery.attempts
+        }
         if !others.isEmpty {
             let branchPlan = divergentCandidateSets(in: base, others: others,
                                                    capAuto: capAuto)
@@ -2901,6 +2910,7 @@ enum KakaoRecommendedRoutePlanner {
             branchDiagnostics.generationDroppedCorridor = branchPlan.droppedCorridor
             if candidateSets.isEmpty {
                 guard !highwayWindows.isEmpty else {
+                    syncRecoveryDiagnostics()
                     return OptionOutcome(option: plainOption(base: base, priority: priority,
                                             manualWaypoints: manualWaypoints, autoSwitchKm: autoSwitchKm,
                                             note: "분기 구분 가능한 안전 경유지 없음 · 차량 경로 다를 수 있음"),
@@ -2922,8 +2932,9 @@ enum KakaoRecommendedRoutePlanner {
             candidateNote = "동일 경로 · 자동 경유지 0곳 재검증"
         }
 
-        // 0.8.52: 보호 구간별 같은 구간 안 대체 후보(첫 후보 + 최대 2개). 단독 접근 불일치로
-        // 핀을 버려야 할 때 같은 제공자로 전체/단독을 다시 검증할 후보로만 쓴다.
+        // 0.8.52/0.8.53: 보호 구간별 같은 구간 안 대체 후보(첫 후보 + 최대 2개). 단독 접근 불일치나
+        // 전체 경로 불일치로 핀을 바꿔야 할 때 같은 제공자로 전체/단독을 다시 검증할 후보로만 쓴다.
+        // 0.8.53: 기존 분기 핀이 보호 창을 덮어도 대체 후보를 항상 수집한다.
         var highwayAlternates: [Int: [AutoWaypointCandidate]] = [:]
         // Preserve branch coverage and add mainline anchors at entry/exit only
         // if there is no qualifying existing/manual pin in a long named corridor.
@@ -2936,13 +2947,14 @@ enum KakaoRecommendedRoutePlanner {
                 var pins = existing
                 for (offset, window) in highwayWindows.enumerated() {
                     let requirement = requirementBase + offset
-                    if let index = pins.firstIndex(where: {
+                    let coveringIndex = pins.firstIndex(where: {
                         window.range.contains($0.alongM) && $0.road == window.name
-                    }) {
+                    })
+                    if let index = coveringIndex {
                         pins[index].branchRequirementIDs.append(requirement)
-                        continue
+                    } else {
+                        guard pins.count < capAuto else { continue }
                     }
-                    guard pins.count < capAuto else { continue }
                     let eligible = samples.filter { point in
                         let along = point.alongM
                         guard window.range.contains(along),
@@ -2975,13 +2987,14 @@ enum KakaoRecommendedRoutePlanner {
                         return window.preferLate ? l.alongM > r.alongM : l.alongM < r.alongM
                     }
                     var windowCandidates: [AutoWaypointCandidate] = []
-                    for point in ranked.prefix(12) {
+                    // 0.8.53: 기존 핀(있으면)을 기준으로 두고, 대체 후보는 그 핀과 ≥300m 떨어진 다른 위치만 담는다.
+                    var spacingAnchors: [Double] = coveringIndex.map { index in [pins[index].alongM] } ?? []
+                    // 0.8.53: ranked.prefix(12) 제한 제거 — 상위 12개가 300m 안에 몰려도 전체를 순회해
+                    // 서로 ≥300m 떨어진 후보를 최대 maxWindowCandidates개까지 확보한다(기존 조건 그대로).
+                    for point in ranked {
                         let earliest = approachStart(point)
                         guard point.alongM - earliest >= minimum + 120 else { continue }
-                        // 같은 구간 안 대체 후보는 첫 후보와 떨어진 다른 지점이어야 한다.
-                        guard windowCandidates.allSatisfy({
-                            abs($0.alongM - point.alongM) >= ProtectionPinReselection.minSpacingM
-                        }) else { continue }
+                        guard ProtectionWindowAlternates.isSpaced(alongM: point.alongM, from: spacingAnchors) else { continue }
                         let evidence = approachSamples.map { p in
                             p.alongM >= earliest && p.alongM <= point.alongM - minimum
                                 && roadName(in: base, at: p.alongM - 200) == window.name
@@ -2997,8 +3010,16 @@ enum KakaoRecommendedRoutePlanner {
                                 road: window.name, desiredSwitchKm: desired, switchKm: desired,
                                 highway: true, branchRadiusM: 50,
                                 branchRequirementIDs: [requirement], earlyHandoff: corridor))
-                            if windowCandidates.count >= 3 { break }
+                            spacingAnchors.append(point.alongM)
+                            if windowCandidates.count >= ProtectionWindowAlternates.maxWindowCandidates { break }
                         }
+                    }
+                    if coveringIndex != nil {
+                        // 기존 분기 핀은 그대로 두고, 같은 구간 안 다른 위치만 대체 후보로 보관한다.
+                        if !windowCandidates.isEmpty {
+                            highwayAlternates[requirement] = windowCandidates
+                        }
+                        continue
                     }
                     guard let selected = windowCandidates.first else { continue }
                     pins.append(selected)
@@ -3012,11 +3033,11 @@ enum KakaoRecommendedRoutePlanner {
             candidateNote += " · 고속화도로 주요 구간 보호 \(highwayWindows.count)구간"
         }
         branchDiagnostics.highwayProtectionWindows = highwayWindows.count
+        branchDiagnostics.protectionAlternates = highwayAlternates.values.reduce(0) { $0 + $1.count }
 
         var attempts = 0
-        // 0.8.52: 같은 보호 구간 핀 재선정 재검증 몫을 상한에 조금 더 둔다(재선정 자체도 횟수 제한).
-        let attemptCap = maxValidationAttempts + ProtectionPinReselection.attemptLimit
-        var reselector = ProtectionPinReselection()
+        // 0.8.52/0.8.53: 같은 보호 구간 재선정과 단독 조합 재검증 몫을 상한에 둔다(각각 횟수 제한).
+        let attemptCap = maxValidationAttempts + ProtectionPinReselection.attemptLimit + SinglePinRecovery.attemptLimit
         var failureNotes: [String] = []
         var tollFallback: (option: RouteOption, toll: Int?, diagnostic: String)? = nil
         var bestHandoff: (option: RouteOption, diagnostic: String, covered: Int)?
@@ -3190,17 +3211,28 @@ enum KakaoRecommendedRoutePlanner {
                    to.alongM > start {
                     expected = [expectedA] + base.points.filter { $0.alongM > start && $0.alongM < to.alongM } + [expectedB]
                 }
-                guard let route = response?.route, expected.count >= 2 else {
+                guard let route = response?.route, expected.count >= 2,
+                      let actualStart = route.points.first, let actualEnd = route.points.last else {
                     // Budget, cancellation, throttling and missing response are
                     // absence of evidence, never proof a route diverged.
                     untested.formUnion(touching)
                     rejected.formUnion(touching)
+                    branchDiagnostics.standaloneFailures.record(startGapM: nil, endGapM: nil,
+                        shapeMatched: false, earlyHandoffValid: nil, touchingPins: touching.count)
                     continue
                 }
-                guard RouteGeometrySupport.standaloneLegMatches(expected, route.points),
-                      to.pin.map({ $0.earlyHandoff?.validated(after: from.alongM, against: route.points)?.hasVerifiedMinimumLead == true }) ?? true else {
+                // 0.8.53: 실패 사유를 비식별 수치로 남긴다(좌표·장소명 없음).
+                let startGap = RouteGeometrySupport.distances(from: [expected[0]], to: [actualStart]).first
+                let endGap = RouteGeometrySupport.distances(from: [expected[expected.count - 1]], to: [actualEnd]).first
+                let shapeMatched = RouteGeometrySupport.orderedTollGeometryMatches(expected, route.points)
+                let earlyHandoffValid = to.pin.map({
+                    $0.earlyHandoff?.validated(after: from.alongM, against: route.points)?.hasVerifiedMinimumLead == true
+                }) ?? true
+                guard RouteGeometrySupport.standaloneLegMatches(expected, route.points), earlyHandoffValid else {
                     failed.formUnion(touching)
                     rejected.formUnion(touching)
+                    branchDiagnostics.standaloneFailures.record(startGapM: startGap, endGapM: endGap,
+                        shapeMatched: shapeMatched, earlyHandoffValid: earlyHandoffValid, touchingPins: touching.count)
                     continue
                 }
             }
@@ -3226,9 +3258,48 @@ enum KakaoRecommendedRoutePlanner {
                     failureNotes.append("\(chosen.count)곳 재경로 실패(\(check.reason ?? "응답 없음"))")
                     break validation
                 }
-                if checkRoute.durationSec > base.durationSec + timeBudget || !shapeAndPinsMatch(checkRoute, pins: chosen) {
+                let durationOverSec = checkRoute.durationSec - (base.durationSec + timeBudget)
+                let faithful = RouteGeometrySupport.isFaithful(base.points, checkRoute.points)
+                let pinsMatched = chosen.allSatisfy { pin in
+                    guard let radius = pin.branchRadiusM else { return false }
+                    let point: RouteGeometrySupport.Point = (lat: pin.lat, lon: pin.lon, alongM: pin.alongM)
+                    return (RouteGeometrySupport.distances(from: [point], to: checkRoute.points).first ?? .infinity)
+                        <= min(25, radius / 2)
+                }
+                if durationOverSec > 0 || !faithful || !pinsMatched {
                     branchDiagnostics.shapeOrTimeMismatches += 1
-                    failureNotes.append("\(chosen.count)곳 전체 경로 시간/형태 불일치")
+                    branchDiagnostics.mismatchReasons.record(durationOverSec: durationOverSec,
+                        shapeMatched: faithful, pinsMatched: pinsMatched, tollFare: checkRoute.tollFare)
+                    let mismatchReason = FullRouteMismatchTally.reason(durationOverSec: durationOverSec,
+                        shapeMatched: faithful, pinsMatched: pinsMatched, tollFare: checkRoute.tollFare)
+                    failureNotes.append("\(chosen.count)곳 전체 경로 불일치(\(mismatchReason))")
+                    reselector.finishVerification(fullyVerified: false)
+                    // 0.8.53: 같은 보호 구간 대체 후보로 교체해 다시 검증한다(FREE 포함, 요청 한도·안전 게이트 유지).
+                    if let choice = reselector.chooseNext(
+                        planned: chosen.map {
+                            ProtectionPinReselection.PlannedPin(alongM: $0.alongM,
+                                                                requirementIDs: $0.branchRequirementIDs)
+                        },
+                        keptAlongM: [],
+                        alternates: highwayAlternates.mapValues { $0.map { $0.alongM } }),
+                       let backup = highwayAlternates[choice.requirementID]?.first(where: {
+                           $0.alongM == choice.alongM
+                       }),
+                       let replacedIndex = chosen.firstIndex(where: { $0.alongM == choice.fromAlongM }) {
+                        var replaced = chosen
+                        replaced[replacedIndex] = backup
+                        replaced.sort { $0.alongM < $1.alongM }
+                        let trial = geometryEligible(replaced, route: base)
+                        let trialKey = trial.map { $0.alongM }
+                        if trial.count == chosen.count,
+                           trialKey != chosen.map { $0.alongM },
+                           !expandedSets.contains(trialKey) {
+                            failureNotes.append("보호구간 대체 후보 교체 시도(같은 구간 대체 후보 \(trial.count)곳 조합)")
+                            chosen = trial
+                            continue validation
+                        }
+                        reselector.finishVerification(fullyVerified: false)
+                    }
                     if chosen.count < capAuto,
                        let extra = detourCandidate(base: base, checkRoute: checkRoute, existing: chosen) {
                         let trial = geometryEligible(chosen + [extra], route: base)
@@ -3274,6 +3345,11 @@ enum KakaoRecommendedRoutePlanner {
                 if verified.count != chosen.count {
                     failureNotes.append("조기 전환/단독 접근 미검증 \(chosen.count - verified.count)곳 제외 · \(legVerificationSummary())")
                     reselector.finishVerification(fullyVerified: false)
+                    let verifiedAlong = Set(verified.map { $0.alongM })
+                    for pin in geometricallyVerified where !verifiedAlong.contains(pin.alongM)
+                        && !singleRecoveryQueue.contains(where: { $0.alongM == pin.alongM }) {
+                        singleRecoveryQueue.append(pin)
+                    }
                     // 0.8.52: 같은 보호 구간에서 다른 후보를 재선정해 이 제공자의 전체 경로·단독
                     // 접근 요청으로 다시 검증한다. 다른 제공자의 통과 증거는 쓰지 않는다.
                     if let choice = reselector.chooseNext(
@@ -3295,6 +3371,28 @@ enum KakaoRecommendedRoutePlanner {
                             chosen = trial
                             continue validation
                         }
+                        // 재선정 후보를 실제로 검증하지 못했으므로 통과로 세지 않는다.
+                        reselector.finishVerification(fullyVerified: false)
+                    }
+                    // 0.8.53: 0개로 확정하기 전에 실패한 핀을 하나씩 단독 조합(유지 핀 + 실패 핀 1개)으로
+                    // 다시 검증해 검증 통과한 최대 커버리지를 유지한다. 전체/단독 재검증은 그대로 수행한다.
+                    while let nextAlong = singleRecovery.chooseNext(
+                        failed: singleRecoveryQueue.map { $0.alongM }) {
+                        guard let pin = singleRecoveryQueue.first(where: { $0.alongM == nextAlong })
+                        else { continue }
+                        var trialPins = verified + [pin]
+                        trialPins.sort { $0.alongM < $1.alongM }
+                        let trialKey = trialPins.map { $0.alongM }
+                        guard trialKey != chosen.map({ $0.alongM }),
+                              !expandedSets.contains(trialKey) else { continue }
+                        let trial = geometryEligible(trialPins, route: base)
+                        let eligibleKey = trial.map { $0.alongM }
+                        guard trial.count == trialPins.count,
+                              eligibleKey != chosen.map({ $0.alongM }),
+                              !expandedSets.contains(eligibleKey) else { continue }
+                        failureNotes.append("단독 조합 재검증 시도(유지 \(verified.count)곳 + 실패 핀 1곳)")
+                        chosen = trial
+                        continue validation
                     }
                     chosen = verified
                     // Requery the reduced set. Never reuse a rejected polyline,
@@ -3303,8 +3401,7 @@ enum KakaoRecommendedRoutePlanner {
                 }
                 // All edges are checked for this exact ordered set only.
                 reselector.finishVerification(fullyVerified: true)
-                branchDiagnostics.protectionReselectAttempts = reselector.attempts
-                branchDiagnostics.protectionReselectAccepted = reselector.accepted
+                syncRecoveryDiagnostics()
                 chosen = verified.map { original in
                     var pin = original
                     pin.earlyHandoff?.standaloneValidated = true
@@ -3312,6 +3409,7 @@ enum KakaoRecommendedRoutePlanner {
                 }
 
                 if chosen.isEmpty {
+                    syncRecoveryDiagnostics()
                     var plain = plainOption(base: checkRoute, priority: priority, manualWaypoints: manualWaypoints,
                                             autoSwitchKm: autoSwitchKm, note: "")
                     plain.autoWaypointNote = branchRequirementCount == 0 && excludedPinPositions.isEmpty
@@ -3366,17 +3464,20 @@ enum KakaoRecommendedRoutePlanner {
                 break validation
             }
         }
-        if let bestHandoff { return OptionOutcome(option: bestHandoff.option, diagnostic: bestHandoff.diagnostic) }
+        if let bestHandoff {
+            syncRecoveryDiagnostics()
+            return OptionOutcome(option: bestHandoff.option, diagnostic: bestHandoff.diagnostic)
+        }
 
         // 무료 도로(FREE): 시도 캡 안에 유료 0원 후보가 없었으면 가장 적은 유료 요금 후보를 채택하고 솔직히 남긴다.
         if let fallback = tollFallback {
+            syncRecoveryDiagnostics()
             return OptionOutcome(option: fallback.option, diagnostic: fallback.diagnostic)
         }
 
         // 초기 경로는 정상 수신했는데 자동 경유지 검증만 모두 실패한 경우.
         // nil → .failed로 버리지 않고, 자동 경유지 없는 후보로 지도 확인 팝업을 띄운다.
-        branchDiagnostics.protectionReselectAttempts = reselector.attempts
-        branchDiagnostics.protectionReselectAccepted = reselector.accepted
+        syncRecoveryDiagnostics()
         let failureDetail = failureNotes.isEmpty ? "후보 0개" : failureNotes.joined(separator: " / ")
         let diagnostic = "\(priority) 자동 경유지 검증 미완료(시도 \(attempts)회 · \(candidateNote) · \(failureDetail)) · \(legVerificationSummary()) · \(branchDiagnostics.summary) · 목적지만 전송 팝업"
         return OptionOutcome(
