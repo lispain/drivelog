@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/b58aa4ad357458d7de3616cee543a9ead5b6ff54/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/aee644774bda5ee73b1a1f64a975d098dde6ca24/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/b58aa4ad357458d7de3616cee543a9ead5b6ff54/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/aee644774bda5ee73b1a1f64a975d098dde6ca24/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.55",
+          "date": "2027-01-02T07:02:42Z",
+          "size": 38743423,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 282 · aee6447\n• test 0.8.55 (282): 목적지 미설정 시 도착 예상 배터리 숨김",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53262806914/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.54",
           "date": "2027-01-02T05:47:30Z",
