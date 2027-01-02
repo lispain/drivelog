@@ -479,7 +479,7 @@ struct RouteDetailSmoke {
         typealias Div = DivergenceAlternateSupport
         var tally = AlternateExclusionTally()
         let orderedByRequirement: [Int: [(candidate: Int, alongM: Double)]] = [
-            0: [(1, 4800), (2, 5200), (3, 5900), (4, 6500), (5, 7200)],
+            0: [(1, 4800), (2, 5600), (3, 5900), (4, 6500), (5, 7200)],
             1: [(6, 12000), (7, 12600)],
             2: []
         ]
