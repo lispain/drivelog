@@ -397,9 +397,11 @@ struct RouteGeometrySmoke {
         assert(abs(snapB!.totalGapM - 32.73) < 0.5 && abs(snapB!.lateralM - 32.7) < 0.5
                && abs(snapB!.longitudinalM + 1.4) < 0.5, "32.8m endpoint gap")
         assert(abs((snapB!.directionDeltaDegrees ?? 0) - 168.35) < 1.0, "opposite direction ~168°")
-        assert(snapB!.bodyMaxDeviationM > 400 && snapB!.bodyMaxDeviationM < 500)
+        assert(snapB!.bodyMaxDeviationM > 400 && snapB!.bodyMaxDeviationM < 500,
+               "max deviation ~487m")
         assert(!RouteGeometrySupport.orderedTollGeometryMatches(expB, destB)
-               && !RouteGeometrySupport.standaloneLegMatches(expB, destB))
+               && !RouteGeometrySupport.standaloneLegMatches(expB, destB),
+               "strict destination fails for 32.8m/168.3° snap")
         let viaB = straight(to: 15000, y: 0.2)
         assert(RouteGeometrySupport.viaApproachConfirms(expected: expB, viaRoute: viaB, pinToleranceM: 40),
                "via approach confirms the 0.2m mainline")
@@ -415,7 +417,8 @@ struct RouteGeometrySmoke {
         assert(!RouteGeometrySupport.viaApproachConfirms(expected: expA, viaRoute: farVia, pinToleranceM: 40),
                "off-route pin 60m away cannot pass via (tolerance 40m)")
         let reversedViaB = cumulative(stride(from: 8720.0, through: 0.0, by: -40).map { (x: $0, y: 0.0) })
-        assert(!RouteGeometrySupport.viaApproachConfirms(expected: expB, viaRoute: reversedViaB, pinToleranceM: 40))
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: expB, viaRoute: reversedViaB, pinToleranceM: 40),
+               "reversed via route rejected")
 
         // 네이버 단독 destination 교차검증: 같은 본선(0.2m) 통과, 다른 길·반대 방향·끝점 초과는 거부.
         let naverOk = straight(to: 8720, y: 0.2)
@@ -444,9 +447,11 @@ struct RouteGeometrySmoke {
         edgeVertices.append((8720, 38))
         let naver38 = cumulative(resample(edgeVertices, step: 20))
         assert(RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naver38,
-                                                                      pinToleranceM: 40))
+                                                                      pinToleranceM: 40),
+               "38m endpoint within 40m tolerance")
         assert(!RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naver38,
-                                                                       pinToleranceM: 35))
+                                                                       pinToleranceM: 35),
+               "38m endpoint exceeds 35m tolerance")
     }
 
     static func main() {
