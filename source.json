@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5f5cc8b3a02aada28e2092c3678fdf3952cbd215/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c8744f420abd0964326bf236633cb27760c8e6a8/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/5f5cc8b3a02aada28e2092c3678fdf3952cbd215/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c8744f420abd0964326bf236633cb27760c8e6a8/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.59",
+          "date": "2027-01-02T12:06:19Z",
+          "size": 38821614,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 286 · c8744f4\n• test 0.8.59 (286): 스모크 assert 메시지 누락 수정\n• test 0.8.59 (286): 카카오 via 직접 승인 · 자동전환 네이버 교차검증",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53294014762/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.58",
           "date": "2027-01-02T08:36:11Z",
