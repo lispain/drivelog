@@ -1,14 +1,22 @@
 {
   "name": "드라이브로그",
   "identifier": "com.lispain.drivelog.source.test",
-  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/ddc882391a9ff62d166697a75977312e64bc6d24/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c364512c2c5226c8d638f02470d21175fb830fe1/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
   "apps": [
     {
       "name": "드라이브로그",
       "bundleIdentifier": "com.lispain.teslablelogger",
       "developerName": "lispain",
-      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/ddc882391a9ff62d166697a75977312e64bc6d24/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/lispain/drivelog/c364512c2c5226c8d638f02470d21175fb830fe1/TeslaBLELogger/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "versions": [
+        {
+          "version": "0.8.51",
+          "date": "2027-01-02T03:14:07Z",
+          "size": 38706424,
+          "minOSVersion": "16.2",
+          "localizedDescription": "테스트 · 빌드 278 · c364512\n• test 0.8.51 (278): FSD 갱신 유예 · BLE 단일 조회·우선 재시도 · 경로 문구·진단 정리",
+          "downloadURL": "https://github.com/lispain/drivelog/releases/download/store-test-53239747384/DriveLog-unsigned.ipa"
+        },
         {
           "version": "0.8.50",
           "date": "2027-01-01T23:44:42Z",
