@@ -720,7 +720,7 @@ struct RouteDetailSmoke {
         let rejoinMeasure = Detail.measure(expected: baseLine, actual: rejoinSplit)!
         let rejoinText = Detail.deviationText(rejoinMeasure, endLabel: "핀")
         precondition(rejoinText.contains("이탈시작=출발+2.0km(20%)"))
-        precondition(rejoinText.contains("재합류=핀 전 0.2km"))
+        precondition(rejoinText.contains("재합류=핀 전 200m"))
         // 이탈 없음·25m 미만 스냅은 이탈 구간으로 세지 않는다.
         let sameMeasure = Detail.measure(expected: baseLine, actual: baseLine)!
         precondition(Detail.deviationText(sameMeasure, endLabel: "핀") == "이탈시작=없음")
