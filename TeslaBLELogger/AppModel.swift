@@ -1157,6 +1157,7 @@ final class AppModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         recorder.onLog = { [weak self] message in self?.appendLog(message) }
+        AlertSound.shared.onLog = { [weak self] message in self?.appendLog(message) }
         KakaoSafetyService.shared.onLog = { [weak self] message in self?.appendLog(message) }
         RouteGuideService.shared.onLog = { [weak self] message in self?.appendLog(message) }
         // 분류·수정·확정·삭제 즉시 해당 월 백업.
@@ -1398,8 +1399,11 @@ final class AppModel: ObservableObject {
     /// 켜지는 순간 앱 비프가 울리며 켜져 있는 동안 반복된다.
     /// BLE 샘플(주행 중 0.2초)과 폰 GPS 콜백 양쪽에서 불러 판정이 늦지 않게 한다.
     private func updateOverSpeedWarning(sampleSpeedKmh: Double? = nil) {
-        guard DriveSettings.cameraAlerts, isDrivingContinuity || hasPhoneDrivingFallback,
-              let camera = KakaoSafetyService.shared.alert,
+        guard DriveSettings.cameraAlerts, isDrivingContinuity || hasPhoneDrivingFallback else {
+            OverSpeedWarning.shared.reset()
+            return
+        }
+        guard let camera = KakaoSafetyService.shared.alert,
               let limit = camera.limitKmh,
               let speed = DriveLiveState.shared.displaySpeedKmh ?? sampleSpeedKmh
                   ?? recentPhoneDrivingSpeedKmh else {

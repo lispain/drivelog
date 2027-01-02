@@ -50,7 +50,7 @@ final class CallObserver: NSObject, CXCallObserverDelegate {
         CallState.set(onCall)
         // 통화가 막 시작됐으면 이미 울리던 안내를 바로 끊는다.
         if onCall, !wasOnCall {
-            Task { @MainActor in AlertSound.shared.stopSpeaking() }
+            Task { @MainActor in AlertSound.shared.stopSpeaking(reason: "통화 시작") }
         }
     }
 
@@ -87,7 +87,13 @@ final class AlertSound {
     private var interruptionObserver: NSObjectProtocol?
 
     private var lastOverBeep: Date = .distantPast
-    private var lastOverVoice: Date = .distantPast
+    private var voicePolicy = OverSpeedVoicePolicy()
+    private var preparedOutputIDs: [String] = []
+    var onLog: ((String) -> Void)?
+
+    private var isWarningVoicePlaying: Bool {
+        overSpeedVoicePlayer?.isPlaying == true || overSpeedFallbackSynthesizer.isSpeaking
+    }
 
     private init() {
         #if canImport(CallKit)
@@ -98,21 +104,47 @@ final class AlertSound {
         // 다음 경고음 때 오디오 세션을 새로 준비한다(끊긴 세션에 재생을 걸어 앱이 죽는 일 방지).
         let center = NotificationCenter.default
         routeObserver = center.addObserver(forName: AVAudioSession.routeChangeNotification,
-                                           object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.audioSessionChanged() }
+                                           object: nil, queue: .main) { [weak self] notification in
+            let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+            let previous = (notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
+                            as? AVAudioSessionRouteDescription)?.outputs.map(\.uid)
+            Task { @MainActor in self?.audioRouteChanged(reason: reason, previousOutputIDs: previous) }
         }
         interruptionObserver = center.addObserver(forName: AVAudioSession.interruptionNotification,
-                                                  object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.audioSessionChanged() }
+                                                  object: nil, queue: .main) { [weak self] notification in
+            let type = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            Task { @MainActor in self?.audioInterrupted(type: type) }
         }
     }
 
-    /// 라우트·세션 변경(전화·블루투스·다른 앱) 시 재생을 멈추고 세션을 정리한다.
-    private func audioSessionChanged() {
-        stopOverSpeedVoice()
-        beepPlayer?.stop()
-        beepPlayer = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    private func audioRouteChanged(reason: UInt, previousOutputIDs: [String]?) {
+        let current = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid)
+        let previous = previousOutputIDs.flatMap { $0.isEmpty ? nil : $0 } ?? preparedOutputIDs
+        let sameOutput = !previous.isEmpty && previous == current
+        let categoryChange = reason == AVAudioSession.RouteChangeReason.categoryChange.rawValue
+        preparedOutputIDs = current
+        // setCategory itself emits route notifications. An unchanged physical
+        // output must not interrupt and deactivate our freshly started voice.
+        guard OverSpeedVoicePolicy.shouldCancelForRouteChange(categoryChange: categoryChange,
+                                                              sameOutput: sameOutput) else { return }
+        if isWarningVoicePlaying || beepPlayer?.isPlaying == true {
+            onLog?("진단: 오디오 출력 변경 · reason=\(reason)")
+        }
+        stopSpeaking(reason: "오디오 출력 변경")
+        // Don't deactivate the shared session in response to its own route
+        // notification. Prepare the current output on the next actual alert.
+    }
+
+    private func audioInterrupted(type: UInt?) {
+        if type == AVAudioSession.InterruptionType.ended.rawValue {
+            voicePolicy.setInterrupted(false)
+            onLog?("진단: 오디오 인터럽트 종료")
+            return
+        }
+        guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
+        voicePolicy.setInterrupted(true)
+        onLog?("진단: 오디오 인터럽트 시작")
+        stopSpeaking(reason: "오디오 인터럽트")
     }
 
     // MARK: 공개 API
@@ -129,22 +161,36 @@ final class AlertSound {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             #endif
         }
-        if now.timeIntervalSince(lastOverVoice) > 20 {
-            lastOverVoice = now
-            playOverSpeedVoice()
+    }
+
+    /// 과속 해제는 현재 화면/차임에만 반영한다. 진행 중인 문장은 끝까지,
+    /// 같은 경고의 음성 반복간격은 짧은 데이터 공백에도 그대로 유지한다.
+    func overSpeedCleared() {
+        lastOverBeep = .distantPast
+    }
+
+    func updateOverSpeedVoice(active: Bool) {
+        let enabled = DriveSettings.voiceGuide && DriveSettings.cameraAlerts && !CallState.isOnCall
+        switch voicePolicy.evaluate(active: active, enabled: enabled, playing: isWarningVoicePlaying,
+                                    now: ProcessInfo.processInfo.systemUptime) {
+        case .start: playOverSpeedVoice()
+        case .stop: stopOverSpeedVoice(reason: "음성 설정/통화/인터럽트")
+        case .none: break
         }
     }
 
-    /// 과속 경고가 꺼지면 다음 켜짐 때 비프·음성이 바로 나갈 수 있게 간격을 초기화한다.
-    func overSpeedCleared() {
-        stopOverSpeedVoice()
+    /// 하차·주행 세션 종료 또는 알림 설정 꺼짐은 짧은 속도 변화와 달리 즉시 취소한다.
+    func resetOverSpeed() {
+        stopOverSpeedVoice(reason: "주행/경고 종료")
+        beepPlayer?.stop()
+        beepPlayer = nil
         lastOverBeep = .distantPast
-        lastOverVoice = .distantPast
+        voicePolicy.resetDrivingSession()
     }
 
-    /// 통화가 시작되면 진행 중인 비프·음성을 바로 멈춘다(설정은 그대로 둔다).
-    func stopSpeaking() {
-        stopOverSpeedVoice()
+    /// 통화 및 실제 오디오 인터럽트 시 진행 중인 음성/비프를 바로 멈춘다.
+    func stopSpeaking(reason: String = "오디오 정리") {
+        stopOverSpeedVoice(reason: reason)
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         beepPlayer?.stop()
         beepPlayer = nil
@@ -162,7 +208,7 @@ final class AlertSound {
     /// 과속 경고음(0.8.17): 680 → 925 → 680Hz 3음 차임.
     /// 통화 중 차단·마스터 설정(cameraAlerts)·볼륨(alertVolume) 조건은 기존 비프와 같다.
     private func overSpeedChime() {
-        guard !CallState.isOnCall else { return }
+        guard !CallState.isOnCall, !voicePolicy.interrupted else { return }
         guard DriveSettings.cameraAlerts else { return }
         guard let data = makeChimeWavData(), prepareAudioSession() else { return }
         playWav(data)
@@ -186,8 +232,12 @@ final class AlertSound {
     private func prepareAudioSession() -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            if session.category != .playback || session.mode != .default ||
+                session.categoryOptions != [.mixWithOthers] {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try session.setActive(true)
+            preparedOutputIDs = session.currentRoute.outputs.map(\.uid)
             return true
         } catch {
             return false
@@ -237,26 +287,35 @@ final class AlertSound {
     /// 과속 경고 문장만 선택한 8번 음원으로 재생한다. 차임과 독립적으로 보존하고
     /// 기존 음성 볼륨을 적용한다. 파일 오류가 있을 때만 기존 한국어 TTS로 대체한다.
     private func playOverSpeedVoice() {
-        guard !CallState.isOnCall,
+        guard !CallState.isOnCall, !voicePolicy.interrupted, !isWarningVoicePlaying,
               DriveSettings.voiceGuide, DriveSettings.cameraAlerts else { return }
-        stopOverSpeedVoice()
-        guard prepareAudioSession(), !CallState.isOnCall else { return }
+        guard prepareAudioSession(), !CallState.isOnCall else {
+            onLog?("진단: 과속 음성 재생 실패 · 오디오 세션")
+            return
+        }
         let volume = DriveSettings.voiceVolume
         if let url = Bundle.main.url(forResource: "OverSpeedWarningVoice", withExtension: "mp3"),
            let player = try? AVAudioPlayer(contentsOf: url) {
             player.volume = Float(volume)
             if player.prepareToPlay(), !CallState.isOnCall {
                 overSpeedVoicePlayer = player
-                if player.play() { return }
+                if player.play() {
+                    onLog?("진단: 과속 음성 재생 시작 · 앱 MP3")
+                    return
+                }
                 overSpeedVoicePlayer = nil
             }
         }
         // 일반 내비 음성과 섞여 대기하지 않도록 과속 fallback도 독립적으로 정리한다.
         guard !CallState.isOnCall else { return }
+        onLog?("진단: 과속 음성 재생 시작 · 앱 TTS")
         overSpeedFallbackSynthesizer.speak(makeUtterance("제한속도를 초과했습니다. 속도를 줄이세요.", volume: volume))
     }
 
-    private func stopOverSpeedVoice() {
+    private func stopOverSpeedVoice(reason: String) {
+        if isWarningVoicePlaying {
+            onLog?("진단: 과속 음성 재생 중지 · \(reason)")
+        }
         overSpeedVoicePlayer?.stop()
         overSpeedVoicePlayer = nil
         if overSpeedFallbackSynthesizer.isSpeaking {
@@ -268,7 +327,7 @@ final class AlertSound {
     /// 안내 종료 멘트 앱 fallback처럼 다른 음성 스위치와 무관하게 한 문장만 내야 할 때 쓴다.
     /// 통화 중에는 말하지 않고, ko-KR·.playback + .mixWithOthers 세션 규칙을 그대로 따른다.
     func speakOnce(_ text: String, volume: Double) {
-        guard !CallState.isOnCall else { return }
+        guard !CallState.isOnCall, !voicePolicy.interrupted else { return }
         utter(text, volume: volume)
     }
 
@@ -321,10 +380,12 @@ final class OverSpeedWarning: ObservableObject {
             isActive = false
             AlertSound.shared.overSpeedCleared()
         }
+        AlertSound.shared.updateOverSpeedVoice(active: active)
     }
 
-    /// 하차·연결 끊김 등으로 경고를 즉시 끈다.
+    /// 하차·연결 끊김·경고 설정 꺼짐 등은 진행 중인 문장까지 즉시 종료한다.
     func reset() {
-        update(active: false, limitKmh: nil)
+        if isActive { isActive = false }
+        AlertSound.shared.resetOverSpeed()
     }
 }

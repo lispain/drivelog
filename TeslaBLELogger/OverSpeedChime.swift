@@ -37,3 +37,36 @@ enum OverSpeedChime {
         return raw.map { Int16(($0 * scale).rounded(.toNearestOrEven)) }
     }
 }
+
+// Independent one-shot speech policy. Live threshold changes affect whether a
+// new phrase may start, not whether the phrase already underway can finish.
+// Use monotonic elapsed time so a clock change cannot restart it.
+struct OverSpeedVoicePolicy {
+    enum Action: Equatable { case none, start, stop }
+    private var lastAttempt: TimeInterval?
+    private(set) var interrupted = false
+
+    mutating func evaluate(active: Bool, enabled: Bool, playing: Bool,
+                           now: TimeInterval) -> Action {
+        guard enabled, !interrupted else { return playing ? .stop : .none }
+        guard active, !playing, now.isFinite else { return .none }
+        if let lastAttempt, now < lastAttempt + 20 { return .none }
+        // Reserve the interval for this attempt, even on a playback error:
+        // do not repeatedly retry failed audio on every GPS/BLE sample.
+        lastAttempt = now
+        return .start
+    }
+
+    mutating func setInterrupted(_ value: Bool) {
+        interrupted = value
+    }
+
+    mutating func resetDrivingSession() {
+        lastAttempt = nil
+        // An actual system interruption continues until its end notification.
+    }
+
+    static func shouldCancelForRouteChange(categoryChange: Bool, sameOutput: Bool) -> Bool {
+        !(categoryChange && sameOutput)
+    }
+}

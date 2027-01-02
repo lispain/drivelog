@@ -2071,10 +2071,16 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     }
 
     nonisolated func guidance(_ aGuidance: KNGuidance, willPlayVoiceGuide aVoiceGuide: KNGuide_Voice) {
+        if aVoiceGuide.voiceCode == .safety || aVoiceGuide.voiceCode == .alram {
+            Task { @MainActor [weak self] in self?.onLog?("진단: 단속 음성 재생 시작 · 카카오 SDK") }
+        }
         forwardToNaviView { $0.guidance(aGuidance, willPlayVoiceGuide: aVoiceGuide) }
     }
 
     nonisolated func guidance(_ aGuidance: KNGuidance, didFinishPlayVoiceGuide aVoiceGuide: KNGuide_Voice) {
+        if aVoiceGuide.voiceCode == .safety || aVoiceGuide.voiceCode == .alram {
+            Task { @MainActor [weak self] in self?.onLog?("진단: 단속 음성 재생 종료 · 카카오 SDK") }
+        }
         forwardToNaviView { $0.guidance(aGuidance, didFinishPlayVoiceGuide: aVoiceGuide) }
     }
 

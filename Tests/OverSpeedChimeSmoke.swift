@@ -31,5 +31,26 @@ struct OverSpeedChimeSmoke {
         try! voice.read(into: buffer)
         precondition(buffer.frameLength > 0, "Voice failed to decode")
         print("Selected 8th voice asset smoke tests passed")
+
+        var policy = OverSpeedVoicePolicy()
+        precondition(policy.evaluate(active: true, enabled: true, playing: false, now: 0) == .start)
+        // A single inactive sample must neither stop nor reset an in-flight phrase.
+        precondition(policy.evaluate(active: false, enabled: true, playing: true, now: 0.3) == .none)
+        precondition(policy.evaluate(active: true, enabled: true, playing: true, now: 0.5) == .none)
+        precondition(policy.evaluate(active: true, enabled: true, playing: false, now: 4) == .none)
+        precondition(policy.evaluate(active: false, enabled: true, playing: false, now: 21) == .none)
+        precondition(policy.evaluate(active: true, enabled: true, playing: false, now: 21) == .start)
+        precondition(policy.evaluate(active: true, enabled: true, playing: true, now: 42) == .none)
+        precondition(policy.evaluate(active: true, enabled: false, playing: true, now: 42) == .stop)
+        policy.setInterrupted(true)
+        precondition(policy.evaluate(active: true, enabled: true, playing: true, now: 43) == .stop)
+        policy.resetDrivingSession()
+        precondition(policy.evaluate(active: true, enabled: true, playing: false, now: 44) == .none)
+        policy.setInterrupted(false)
+        precondition(policy.evaluate(active: true, enabled: true, playing: false, now: 45) == .start)
+        precondition(!OverSpeedVoicePolicy.shouldCancelForRouteChange(categoryChange: true, sameOutput: true))
+        precondition(OverSpeedVoicePolicy.shouldCancelForRouteChange(categoryChange: true, sameOutput: false))
+        precondition(OverSpeedVoicePolicy.shouldCancelForRouteChange(categoryChange: false, sameOutput: true))
+        print("Overspeed voice continuity, cooldown and interruption smoke tests passed")
     }
 }
