@@ -249,6 +249,7 @@ struct RouteDetailSmoke {
         verifyCameraGuidePolicies()
         verifyProtectionPinReselection()
         verifyProtectionAlternatesAndRecovery()
+        verifyCandidatePoolAndSubsetRecovery()
         print("Route detail smoke tests passed")
     }
 
@@ -468,6 +469,162 @@ struct RouteDetailSmoke {
         precondition(diag.failureSummary.contains("단독실패사유:"))
         precondition(diag.failureSummary.contains("시간초과 1회"))
         precondition(diag.summary.contains(diag.failureSummary))
+    }
+
+    /// 0.8.57: general/FREE divergence alternates, protection-window exclusion tally,
+    /// FREE 1-second rounding slack vs strict shape gate, reduced pin subset recovery
+    /// and per-edge numeric failure detail. Synthetic values only.
+    static func verifyCandidatePoolAndSubsetRecovery() {
+        // General divergence / FREE (no highway windows) alternate selection.
+        typealias Div = DivergenceAlternateSupport
+        var tally = AlternateExclusionTally()
+        let orderedByRequirement: [Int: [(candidate: Int, alongM: Double)]] = [
+            0: [(1, 4800), (2, 5200), (3, 5900), (4, 6500), (5, 7200)],
+            1: [(6, 12000), (7, 12600)],
+            2: []
+        ]
+        let picked = Div.choose(
+            requirements: [0, 1, 2],
+            ordered: { orderedByRequirement[$0] ?? [] },
+            anchors: [5000],
+            accept: { _, candidate in candidate != 2 },
+            tally: &tally)
+        // Requirement 0: 4800 is within 300m of the anchor, candidate 2 fails the corridor
+        // gate, the rest are ≥300m apart and capped at maxPerRequirement.
+        precondition(picked.filter { $0.requirement == 0 }.map(\.alongM) == [5900, 6500, 7200])
+        precondition(picked.filter { $0.requirement == 1 }.map(\.alongM) == [12000, 12600])
+        precondition(picked.filter { $0.requirement == 2 }.isEmpty)
+        precondition(tally.spacing == 1 && tally.corridor == 1 && tally.zeroWindows == 1)
+        precondition(Div.maxPerRequirement == 3 && Div.minSpacingM == 300)
+
+        // Protection window exclusion reasons when alternates end up at 0.
+        var exclusions = AlternateExclusionTally()
+        exclusions.record(.spacing, count: 2)
+        exclusions.record(.roadName)
+        exclusions.record(.approach, count: 3)
+        exclusions.record(.boundary)
+        exclusions.record(.turn)
+        exclusions.record(.corridor, count: 2)
+        exclusions.zeroWindows = 1
+        precondition(exclusions.total == 10)
+        precondition(exclusions.summary == "간격 2 · 도로명 1 · 진입거리 3 · 경계 1 · 회전 1 · 코리도어 2 · 대체0개창 1")
+        var merged = AlternateExclusionTally()
+        merged.merge(exclusions)
+        precondition(merged == exclusions)
+
+        // FREE 1-second rounding slack only; shape/pin gates stay strict.
+        typealias Whole = WholeRouteAcceptancePolicy
+        precondition(Whole.accepts(durationOverSec: 1.0, shapeMatched: true, pinsMatched: true, priority: "FREE"))
+        precondition(!Whole.accepts(durationOverSec: 1.01, shapeMatched: true, pinsMatched: true, priority: "FREE"))
+        precondition(!Whole.accepts(durationOverSec: 0.5, shapeMatched: false, pinsMatched: true, priority: "FREE"),
+                     "Shape mismatch never passes on FREE rounding slack")
+        precondition(!Whole.accepts(durationOverSec: 0.5, shapeMatched: true, pinsMatched: false, priority: "FREE"))
+        precondition(!Whole.accepts(durationOverSec: 0.2, shapeMatched: true, pinsMatched: true, priority: "RECOMMEND"),
+                     "Rounding slack applies to FREE only")
+        precondition(Whole.accepts(durationOverSec: 0, shapeMatched: true, pinsMatched: true, priority: "OPTIMAL"))
+        precondition(!Whole.exceedsTime(durationOverSec: 1, priority: "FREE"))
+        precondition(Whole.exceedsTime(durationOverSec: 1.001, priority: "FREE"))
+        precondition(Whole.exceedsTime(durationOverSec: 0.001, priority: "RECOMMEND"))
+        precondition(Whole.exceedsTime(durationOverSec: .nan, priority: "FREE"))
+        precondition(Whole.reportableOverSeconds(durationOverSec: 0.5, priority: "FREE") == 0)
+        precondition(Whole.reportableOverSeconds(durationOverSec: 2.5, priority: "FREE") == 2.5)
+        precondition(Whole.reportableOverSeconds(durationOverSec: 2.5, priority: "RECOMMEND") == 2.5)
+
+        // Full-route mismatch: reduced pin subset recovery.
+        typealias Subset = PinSubsetRecovery
+        var recovery = Subset()
+        let planned3 = [
+            Subset.PlannedPin(alongM: 1000, requirementIDs: [0]),
+            Subset.PlannedPin(alongM: 5000, requirementIDs: [1]),
+            Subset.PlannedPin(alongM: 9000, requirementIDs: [2])
+        ]
+        // Dropping one pin keeps 2 requirements; ties resolve by alongM order.
+        precondition(recovery.chooseNext(planned: planned3) == [1000, 5000])
+        let pair = [planned3[0], planned3[1]]
+        // Reducing the failed 2-pin pair reaches a single pin.
+        precondition(recovery.chooseNext(planned: pair) == [1000])
+        precondition(recovery.chooseNext(planned: pair) == [5000])
+        precondition(recovery.attempts == 3)
+        precondition(!recovery.canAttempt)
+        precondition(recovery.chooseNext(planned: pair) == nil)
+        // Already-expanded sets are skipped without consuming an attempt.
+        var excluded = Subset()
+        precondition(excluded.chooseNext(planned: pair, excluding: [[1000]]) == [5000])
+        precondition(excluded.attempts == 1)
+
+        // Simulate: 2-pin set fails whole-route; reduced 1-pin set passes strict shape
+        // and FREE toll==0, so one verified pin survives instead of dropping all pins.
+        var simulation = Subset()
+        let failedPair = [Subset.PlannedPin(alongM: 2000, requirementIDs: [0]),
+                          Subset.PlannedPin(alongM: 8000, requirementIDs: [1])]
+        var survived: [Double] = []
+        var steps = 0
+        var current = failedPair
+        while steps < 4, let reduced = simulation.chooseNext(planned: current) {
+            steps += 1
+            let singlePass = reduced == [2000]
+                && Whole.accepts(durationOverSec: 0.6, shapeMatched: true, pinsMatched: true, priority: "FREE")
+            if singlePass { survived = reduced; break }
+            current = reduced.map { Subset.PlannedPin(alongM: $0, requirementIDs: []) }
+        }
+        precondition(survived == [2000] && simulation.attempts == 1)
+
+        // Per-edge numeric failure detail (arrival gap, heading, deviation).
+        typealias Detail = StandaloneLegDetail
+        func line(lat: Double, lonStart: Double, lonEnd: Double, count: Int) -> [Detail.Point] {
+            (0...count).map { i in
+                let t = Double(i) / Double(count)
+                return (lat: lat, lon: lonStart + (lonEnd - lonStart) * t, alongM: t * 1000)
+            }
+        }
+        let expectedLine = line(lat: 37.5, lonStart: 127.0, lonEnd: 127.0113, count: 10)
+        // Same road drawn slightly differently: no deviation, same arrival heading.
+        let same = Detail.measure(expected: expectedLine, actual: expectedLine)
+        precondition(same != nil && same!.maxDeviationM < 1 && same!.cumulativeDeviationM < 1)
+        precondition(same!.directionAligned && (same!.directionDeltaDegrees ?? 99) < 1)
+        // Same general path, but a ~300m middle stretch is drawn 80m north: small detour with
+        // the same arrival heading (looks like a cartographic representation difference).
+        let northShift = 80.0 / 111_320.0
+        let detour = expectedLine.map { p -> Detail.Point in
+            p.alongM > 300 && p.alongM < 620
+                ? (lat: p.lat + northShift, lon: p.lon, alongM: p.alongM) : p
+        }
+        let detourMeasure = Detail.measure(expected: expectedLine, actual: detour)
+        precondition(detourMeasure != nil)
+        precondition(detourMeasure!.maxDeviationM > 70 && detourMeasure!.maxDeviationM < 90)
+        precondition(detourMeasure!.cumulativeDeviationM > 150 && detourMeasure!.cumulativeDeviationM < 450)
+        precondition(detourMeasure!.deviationRatioPercent > 10 && detourMeasure!.deviationRatioPercent < 50)
+        precondition(detourMeasure!.directionAligned)
+        // Actual route turns onto another heading just before arrival.
+        let branchEnd: [Detail.Point] = [
+            (lat: 37.5, lon: 127.0, alongM: 0.0),
+            (lat: 37.5, lon: 127.0102, alongM: 900.0),
+            (lat: 37.5009, lon: 127.0102, alongM: 1000.0)
+        ]
+        let directionMeasure = Detail.measure(expected: expectedLine, actual: branchEnd)
+        precondition(directionMeasure != nil)
+        precondition(directionMeasure!.directionDeltaDegrees != nil && !directionMeasure!.directionAligned)
+        let detailText = Detail.text(for: detourMeasure!, startGapM: 4, endGapM: 80, touchingPins: 1)
+        precondition(detailText.contains("도착점차=80m") && detailText.contains("시작점차=4m"))
+        precondition(detailText.contains("방향=일치(") && detailText.contains("최대이탈="))
+        precondition(detailText.contains("누적이탈=") && detailText.contains("%"))
+        precondition(detailText.hasSuffix("간선=1"))
+
+        // Diagnostics carry exclusion reasons, subset attempts and capped per-edge details.
+        var diag = RouteCandidateDiagnostics()
+        diag.protectionExclusions = exclusions
+        diag.subsetRecoveryAttempts = 2
+        for index in 0..<6 { diag.recordStandaloneDetail("상세\(index)") }
+        precondition(diag.standaloneFailureDetailTotal == 6)
+        precondition(diag.standaloneFailureDetails.count == RouteCandidateDiagnostics.maxStandaloneDetails)
+        precondition(diag.standaloneFailureDetails.first == "상세0")
+        diag.standaloneFailureDetails = [detailText]
+        diag.standaloneFailureDetailTotal = 1
+        precondition(diag.failureSummary.contains("보호대체후보 0개"))
+        precondition(diag.failureSummary.contains("보호창제외(간격 2 · 도로명 1 · 진입거리 3"))
+        precondition(diag.failureSummary.contains("핀축소 재검증 시도 2회"))
+        precondition(diag.failureSummary.contains("실패간선상세[1/1]: \(detailText)"))
+        precondition(diag.failureSummary.contains("전체경로불일치사유:"))
     }
 }
 

@@ -595,6 +595,27 @@ struct RouteCandidateDiagnostics: Equatable {
     var standaloneFailures = StandaloneFailureTally()
     var mismatchReasons = FullRouteMismatchTally()
 
+    // 0.8.57: protection window alternate exclusion reasons, pin subset recovery and
+    // per-edge non-identifying numeric failure details (capped).
+    var protectionExclusions = AlternateExclusionTally()
+    var subsetRecoveryAttempts = 0
+    var standaloneFailureDetails: [String] = []
+    var standaloneFailureDetailTotal = 0
+    static let maxStandaloneDetails = 4
+
+    mutating func recordStandaloneDetail(_ text: String) {
+        standaloneFailureDetailTotal += 1
+        if standaloneFailureDetails.count < Self.maxStandaloneDetails {
+            standaloneFailureDetails.append(text)
+        }
+    }
+
+    var standaloneDetailsSummary: String {
+        guard !standaloneFailureDetails.isEmpty else { return "" }
+        return "실패간선상세[\(standaloneFailureDetails.count)/\(standaloneFailureDetailTotal)]: "
+            + standaloneFailureDetails.joined(separator: " / ")
+    }
+
     var generationSummary: String {
         "후보생성: 분기구간 \(divergenceWindows)개(미분기 대안 \(unresolvedAlternatives)) · 고속보호 \(highwayProtectionWindows)구간 · 후보점 \(pooledCandidates)개 → 선택 \(selectedCandidates)곳 · 조기전환 구간 미충족 제외 \(generationDroppedCorridor)곳"
     }
@@ -603,9 +624,20 @@ struct RouteCandidateDiagnostics: Equatable {
         "검증제외: 기하 제외 \(geometryExcluded)곳 · 단독 불일치 \(legMismatch)곳 / 단독 미확인 \(legUnverified)곳 · 제외된 핀 이후 건너뛴 구간 \(legSkippedAfterReject)개 · 단독 조회 \(legQueries)회 · 전체 경로 형태/시간 불일치 \(shapeOrTimeMismatches)회 · 재경로 실패 \(fullRouteRejections)회 · 보호구간 재선정 시도 \(protectionReselectAttempts)회 · 통과 \(protectionReselectAccepted)회"
     }
 
-    /// 0.8.53: 좌표·장소명 없는 실패 사유 요약(보호 대체 후보 수·단독 실패 사유·전체 경로 불일치 구분).
+    /// 0.8.53/0.8.57: 좌표·장소명 없는 실패 사유 요약(보호 대체 후보 수·보호 창 제외 사유·
+    /// 단독 실패 사유·실패 간선 정밀 진단·전체 경로 불일치 구분).
     var failureSummary: String {
-        "실패진단: 보호대체후보 \(protectionAlternates)개 · 단독 재검증 시도 \(singlePinRecoveryAttempts)회 · \(standaloneFailures.summary) · 전체경로불일치사유: \(mismatchReasons.summary)"
+        var parts = [
+            "실패진단: 보호대체후보 \(protectionAlternates)개",
+            "보호창제외(\(protectionExclusions.summary))",
+            "단독 재검증 시도 \(singlePinRecoveryAttempts)회",
+            "핀축소 재검증 시도 \(subsetRecoveryAttempts)회",
+            standaloneFailures.summary
+        ]
+        let details = standaloneDetailsSummary
+        if !details.isEmpty { parts.append(details) }
+        parts.append("전체경로불일치사유: \(mismatchReasons.summary)")
+        return parts.joined(separator: " · ")
     }
 
     var summary: String { generationSummary + " · " + verificationSummary + " · " + failureSummary }
@@ -970,6 +1002,341 @@ struct FullRouteMismatchTally: Equatable {
 
     var summary: String {
         "시간초과 \(timeOver)회 · 형상불일치 \(shape)회 · 핀위치불일치 \(pin)회 · 유료통행료 \(toll)회"
+    }
+}
+
+/// 0.8.57: 전체 경로(자동 경유지 포함) 검증 허용 정책.
+/// FREE(무료 도로)만 1초 반올림 여유를 두며, 형상·핀 위치 불일치는 절대 통과시키지 않는다.
+enum WholeRouteAcceptancePolicy {
+    static let freeRoundingSlackSeconds: Double = 1
+
+    static func roundingSlackSeconds(priority: String) -> Double {
+        priority == "FREE" ? freeRoundingSlackSeconds : 0
+    }
+
+    static func exceedsTime(durationOverSec: Double, priority: String) -> Bool {
+        guard durationOverSec.isFinite else { return true }
+        return durationOverSec > roundingSlackSeconds(priority: priority)
+    }
+
+    static func accepts(durationOverSec: Double, shapeMatched: Bool, pinsMatched: Bool,
+                        priority: String) -> Bool {
+        shapeMatched && pinsMatched && !exceedsTime(durationOverSec: durationOverSec, priority: priority)
+    }
+
+    /// 불일치 사유·집계에는 실제로 초과한 경우에만 시간 차이를 넘긴다(허용 여유 안의 값은 0).
+    static func reportableOverSeconds(durationOverSec: Double, priority: String) -> Double {
+        exceedsTime(durationOverSec: durationOverSec, priority: priority) ? durationOverSec : 0
+    }
+}
+
+/// 0.8.57: 대체 후보(보호 창·분기 창)가 0개일 때 어느 조건에서 제외됐는지 세는
+/// 비식별 카운터. 좌표·도로명 문자열 없이 개수만 남긴다.
+struct AlternateExclusionTally: Equatable {
+    enum Reason: Equatable {
+        case spacing, roadName, approach, boundary, turn, corridor
+    }
+
+    var spacing = 0
+    var roadName = 0
+    var approach = 0
+    var boundary = 0
+    var turn = 0
+    var corridor = 0
+    /// 대체 후보를 하나도 얻지 못한 창의 수.
+    var zeroWindows = 0
+
+    mutating func record(_ reason: Reason, count: Int = 1) {
+        guard count > 0 else { return }
+        switch reason {
+        case .spacing: spacing += count
+        case .roadName: roadName += count
+        case .approach: approach += count
+        case .boundary: boundary += count
+        case .turn: turn += count
+        case .corridor: corridor += count
+        }
+    }
+
+    mutating func merge(_ other: AlternateExclusionTally) {
+        spacing += other.spacing
+        roadName += other.roadName
+        approach += other.approach
+        boundary += other.boundary
+        turn += other.turn
+        corridor += other.corridor
+        zeroWindows += other.zeroWindows
+    }
+
+    var total: Int { spacing + roadName + approach + boundary + turn + corridor }
+
+    var summary: String {
+        "간격 \(spacing) · 도로명 \(roadName) · 진입거리 \(approach) · 경계 \(boundary) · 회전 \(turn) · 코리도어 \(corridor) · 대체0개창 \(zeroWindows)"
+    }
+}
+
+/// 0.8.57: 일반 분기·FREE 갈라진 구간까지 확장한 대체 후보 선택 정책.
+/// 후보는 점수 오름차순으로 시도하고, 선택 핀(anchors)·이미 고른 대체 후보와
+/// minSpacingM 이상 떨어져야 하며, 요구(창)마다 최대 maxPerRequirement개만 고른다.
+struct DivergenceAlternateSupport {
+    static let maxPerRequirement = ProtectionWindowAlternates.maxWindowCandidates
+    static let minSpacingM: Double = ProtectionPinReselection.minSpacingM
+
+    struct Pick<Candidate> {
+        let requirement: Int
+        let candidate: Candidate
+        let alongM: Double
+    }
+
+    /// `ordered(requirement)`: 그 요구를 덮는 후보를 점수 순으로 돌려준다.
+    /// `accept`: 실제로 쓸 수 있는 후보인지(조기 전환 코리도어 검증 등) 판정한다.
+    static func choose<Candidate>(requirements: [Int],
+                                  ordered: (Int) -> [(candidate: Candidate, alongM: Double)],
+                                  anchors: [Double],
+                                  accept: (Int, Candidate) -> Bool,
+                                  tally: inout AlternateExclusionTally,
+                                  maxPerRequirement: Int = DivergenceAlternateSupport.maxPerRequirement) -> [Pick<Candidate>] {
+        var picks: [Pick<Candidate>] = []
+        guard maxPerRequirement > 0 else { return picks }
+        for requirement in requirements {
+            var chosen: [Double] = []
+            for item in ordered(requirement) {
+                guard item.alongM.isFinite else {
+                    tally.record(.boundary)
+                    continue
+                }
+                guard ProtectionWindowAlternates.isSpaced(alongM: item.alongM, from: anchors + chosen) else {
+                    tally.record(.spacing)
+                    continue
+                }
+                guard accept(requirement, item.candidate) else {
+                    tally.record(.corridor)
+                    continue
+                }
+                chosen.append(item.alongM)
+                picks.append(Pick(requirement: requirement, candidate: item.candidate, alongM: item.alongM))
+                if chosen.count >= maxPerRequirement { break }
+            }
+            if chosen.isEmpty { tally.zeroWindows += 1 }
+        }
+        return picks
+    }
+}
+
+/// 0.8.57: 전체 경로 불일치(2곳 이상 조합)가 나도 바로 포기하지 않고, 핀 수를 줄인
+/// 축소 조합(핀 수 -1 → … → 1곳 단독)을 다시 검증하도록 순서를 정한다.
+/// 통과 판정은 항상 같은 제공자의 전체 경로·단독 접근 재검증과 엄격한 형상·무료
+/// 통행료 게이트로만 하며 시도 횟수를 제한한다.
+struct PinSubsetRecovery {
+    static let attemptLimit = 3
+
+    struct PlannedPin: Equatable {
+        let alongM: Double
+        let requirementIDs: [Int]
+    }
+
+    private(set) var attempts = 0
+    private var tried: Set<[Double]> = []
+
+    var canAttempt: Bool { attempts < Self.attemptLimit }
+
+    /// 실패한 조합에서 줄인 조합을 하나 고른다(반환: 남길 핀의 alongM, 오름차순).
+    /// 우선순위: 크기 N-1 조합(남는 요구 수 많은 순 → alongM 사전순), 그 다음 1곳 단독.
+    mutating func chooseNext(planned: [PlannedPin], excluding: Set<[Double]> = []) -> [Double]? {
+        guard canAttempt, planned.count >= 2 else { return nil }
+        let sorted = planned.sorted { $0.alongM < $1.alongM }
+        var proposals: [[Double]] = []
+        var seen = Set<[Double]>()
+        func add(_ pins: [PlannedPin]) {
+            guard !pins.isEmpty, pins.count < sorted.count else { return }
+            let key = pins.map(\.alongM).sorted()
+            guard seen.insert(key).inserted else { return }
+            proposals.append(key)
+        }
+        // 1) 한 곳씩 뺀 조합: 요구 커버리지를 최대한 유지하는 순.
+        var reduced: [(pins: [PlannedPin], coverage: Int)] = []
+        for dropIndex in sorted.indices {
+            let kept = sorted.enumerated().filter { $0.offset != dropIndex }.map(\.element)
+            let coverage = Set(kept.flatMap(\.requirementIDs)).count
+            reduced.append((kept, coverage))
+        }
+        reduced.sort { lhs, rhs in
+            if lhs.coverage != rhs.coverage { return lhs.coverage > rhs.coverage }
+            return lhs.pins.map(\.alongM).lexicographicallyPrecedes(rhs.pins.map(\.alongM))
+        }
+        for item in reduced { add(item.pins) }
+        // 2) 1곳 단독 조합: 요구 커버리지 많은 순.
+        let singles = sorted.sorted { lhs, rhs in
+            let left = Set(lhs.requirementIDs).count, right = Set(rhs.requirementIDs).count
+            if left != right { return left > right }
+            return lhs.alongM < rhs.alongM
+        }
+        for pin in singles { add([pin]) }
+        guard let next = proposals.first(where: { !tried.contains($0) && !excluding.contains($0) })
+        else { return nil }
+        tried.insert(next)
+        attempts += 1
+        return next
+    }
+}
+
+/// 0.8.57: 단독 접근(간선) 실패 정밀 진단. 좌표·장소명 없이 수치만 남긴다.
+/// 도착점 오차(m)·진행 방향 차이(도/일치 여부)·최대 이탈(m)·누적 이탈(m·비율)을
+/// 계산해 실제 다른 도로인지 지도 표현 차이인지 다음 로그에서 구분할 수 있게 한다.
+struct StandaloneLegDetail {
+    typealias Point = (lat: Double, lon: Double, alongM: Double)
+
+    static let deviationThresholdM: Double = 35
+    static let directionAlignedMaxDegrees: Double = 45
+    static let directionTailM: Double = 150
+
+    struct Measurement: Equatable {
+        var maxDeviationM: Double
+        var cumulativeDeviationM: Double
+        var deviationRatioPercent: Double
+        var directionDeltaDegrees: Double?
+        var directionAligned: Bool
+    }
+
+    private static func valid(_ p: Point) -> Bool {
+        p.lat.isFinite && p.lon.isFinite && p.alongM.isFinite
+            && (-90.0...90.0).contains(p.lat) && (-180.0...180.0).contains(p.lon)
+    }
+
+    /// alongM 기준 등간격 표본(선분 선형 보간).
+    static func samples(_ points: [Point], stepM: Double) -> [Point] {
+        guard points.count >= 2, let first = points.first, let last = points.last,
+              first.alongM.isFinite, last.alongM.isFinite, last.alongM > first.alongM,
+              stepM.isFinite, stepM > 0 else { return [] }
+        let length = last.alongM - first.alongM
+        let count = max(1, Int((length / stepM).rounded(.up)))
+        var result: [Point] = []
+        result.reserveCapacity(count + 1)
+        var index = 0
+        for i in 0...count {
+            let target = first.alongM + length * Double(i) / Double(count)
+            while index + 1 < points.count - 1 && points[index + 1].alongM < target { index += 1 }
+            let a = points[index], b = points[index + 1]
+            let span = b.alongM - a.alongM
+            let t = span > 0 ? min(1, max(0, (target - a.alongM) / span)) : 0
+            result.append((lat: a.lat + t * (b.lat - a.lat),
+                           lon: a.lon + t * (b.lon - a.lon), alongM: target))
+        }
+        return result
+    }
+
+    static func point(in points: [Point], at alongM: Double) -> Point? {
+        guard let first = points.first, let last = points.last,
+              alongM.isFinite, first.alongM <= alongM, alongM <= last.alongM,
+              points.count >= 2 else { return nil }
+        var lower = 0, upper = points.count - 1
+        while upper - lower > 1 {
+            let mid = (lower + upper) / 2
+            if points[mid].alongM < alongM { lower = mid } else { upper = mid }
+        }
+        let a = points[lower], b = points[upper]
+        let span = b.alongM - a.alongM
+        let t = span > 0 ? min(1, max(0, (alongM - a.alongM) / span)) : 0
+        return (a.lat + t * (b.lat - a.lat), a.lon + t * (b.lon - a.lon), alongM)
+    }
+
+    static func measure(expected: [Point], actual: [Point], stepM: Double = 40) -> Measurement? {
+        guard expected.count >= 2, actual.count >= 2,
+              let e0 = expected.first, let e1 = expected.last,
+              let a0 = actual.first, let a1 = actual.last,
+              expected.allSatisfy({ Self.valid($0) }), actual.allSatisfy({ Self.valid($0) }),
+              e1.alongM > e0.alongM, a1.alongM > a0.alongM else { return nil }
+        let queries = samples(actual, stepM: stepM)
+        guard queries.count >= 2 else { return nil }
+        let metersPerLat = 111_320.0
+        let metersPerLon = metersPerLat * max(0.01, cos(e0.lat * .pi / 180))
+        func xy(_ p: Point) -> (x: Double, y: Double) {
+            ((p.lon - e0.lon) * metersPerLon, (p.lat - e0.lat) * metersPerLat)
+        }
+        let segments = zip(expected, expected.dropFirst()).map { (a: xy($0), b: xy($1)) }
+        func distance(_ x: Double, _ y: Double) -> Double {
+            var best = Double.infinity
+            for segment in segments {
+                let dx = segment.b.x - segment.a.x, dy = segment.b.y - segment.a.y
+                let lengthSquared = dx * dx + dy * dy
+                let t = lengthSquared > 0
+                    ? min(1, max(0, ((x - segment.a.x) * dx + (y - segment.a.y) * dy) / lengthSquared))
+                    : 0
+                let px = x - (segment.a.x + t * dx), py = y - (segment.a.y + t * dy)
+                let d2 = px * px + py * py
+                if d2 < best { best = d2 }
+            }
+            return best.isFinite ? sqrt(best) : .infinity
+        }
+        let projected = queries.map { xy($0) }
+        var deviations: [Double] = []
+        deviations.reserveCapacity(queries.count)
+        var maxDeviation = 0.0
+        for p in projected {
+            let d = distance(p.x, p.y)
+            guard d.isFinite else { return nil }
+            deviations.append(d)
+            maxDeviation = max(maxDeviation, d)
+        }
+        var cumulative = 0.0
+        var total = 0.0
+        for i in 0..<(projected.count - 1) {
+            let step = hypot(projected[i + 1].x - projected[i].x, projected[i + 1].y - projected[i].y)
+            guard step.isFinite else { return nil }
+            total += step
+            if deviations[i] >= Self.deviationThresholdM { cumulative += step }
+        }
+        let ratio = total > 0 ? cumulative / total * 100 : 0
+        func bearing(_ a: Point, _ b: Point) -> Double? {
+            let dLon = (b.lon - a.lon) * .pi / 180
+            let lat1 = a.lat * .pi / 180, lat2 = b.lat * .pi / 180
+            let y = sin(dLon) * cos(lat2)
+            let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+            let degrees = atan2(y, x) * 180 / .pi
+            guard degrees.isFinite else { return nil }
+            return (degrees + 360).truncatingRemainder(dividingBy: 360)
+        }
+        func tailBearing(_ points: [Point]) -> Double? {
+            guard let start = points.first, let end = points.last else { return nil }
+            let span = min(Self.directionTailM, (end.alongM - start.alongM) * 0.5)
+            guard span > 0, let from = point(in: points, at: end.alongM - span) else { return nil }
+            let moved = hypot((end.lon - from.lon) * metersPerLon, (end.lat - from.lat) * metersPerLat)
+            guard moved >= 5 else { return nil }
+            return bearing(from, end)
+        }
+        var delta: Double?
+        if let expectedBearing = tailBearing(expected), let actualBearing = tailBearing(actual) {
+            var difference = abs(expectedBearing - actualBearing)
+            if difference > 180 { difference = 360 - difference }
+            delta = difference
+        }
+        let aligned = delta.map { $0 <= Self.directionAlignedMaxDegrees } ?? false
+        return Measurement(maxDeviationM: maxDeviation, cumulativeDeviationM: cumulative,
+                           deviationRatioPercent: ratio, directionDeltaDegrees: delta,
+                           directionAligned: aligned)
+    }
+
+    static func text(for measurement: Measurement, startGapM: Double?, endGapM: Double?,
+                     touchingPins: Int) -> String {
+        let edge = "간선=\(min(max(touchingPins, 0), 2))"
+        let end = endGapM.map { "도착점차=\(StandaloneFailureTally.meters($0))" } ?? "도착점차=?"
+        let start = startGapM.map { "시작점차=\(StandaloneFailureTally.meters($0))" } ?? "시작점차=?"
+        let direction = measurement.directionDeltaDegrees.map {
+            "방향=\(measurement.directionAligned ? "일치" : "불일치")(\(Int($0.rounded()))°)"
+        } ?? "방향=미확인"
+        let maxText = "최대이탈=\(StandaloneFailureTally.meters(measurement.maxDeviationM))"
+        let cumulative = "누적이탈=\(StandaloneFailureTally.meters(measurement.cumulativeDeviationM))(\(Int(measurement.deviationRatioPercent.rounded()))%)"
+        return "\(end)·\(start)·\(direction)·\(maxText)·\(cumulative)·\(edge)"
+    }
+
+    static func summary(expected: [Point], actual: [Point], startGapM: Double?,
+                        endGapM: Double?, touchingPins: Int) -> String {
+        guard let measurement = measure(expected: expected, actual: actual) else {
+            let edge = "간선=\(min(max(touchingPins, 0), 2))"
+            let end = endGapM.map { "도착점차=\(StandaloneFailureTally.meters($0))" } ?? "도착점차=?"
+            return "\(end)·방향=미확인·최대이탈=미확인·누적이탈=미확인·\(edge)"
+        }
+        return text(for: measurement, startGapM: startGapM, endGapM: endGapM, touchingPins: touchingPins)
     }
 }
 
