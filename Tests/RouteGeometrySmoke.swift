@@ -36,6 +36,15 @@ struct RouteGeometrySmoke {
             manualAutoSwitch: true, manualSwitchKm: 3, automaticSwitchKm: 5, perStopSwitchKm: [5, 3])
         assert(declined.waypoints == manual && declined.autoSwitch && declined.switchKm == 3 &&
                declined.perStopSwitchKm == nil, "declining pins preserves manual sequential preference")
+        // 0.8.59: via로만 승인돼 네이버 교차검증을 통과하지 못한 핀은 자동 전환 대신
+        // 전체 경유지 일괄 전송(수동 유지)으로만 보낸다. 핀 자체는 유지된다.
+        let manualOnly = RoutePreviewSendPolicy.selection(
+            manual: manual, merged: ["via-approved pin", "M"], automaticPinCount: 1, includeAutomatic: true,
+            manualAutoSwitch: true, manualSwitchKm: 3, automaticSwitchKm: 5, perStopSwitchKm: [5, 3],
+            automaticAutoSwitchAllowed: false)
+        assert(manualOnly.waypoints == ["via-approved pin", "M"] && !manualOnly.autoSwitch &&
+               manualOnly.switchKm == 5 && manualOnly.perStopSwitchKm == [5, 3],
+               "via-only pin keeps the pin but only batch send (manual), no auto switch")
     }
 
     private static func verifyEarlyHandoff() {
@@ -319,6 +328,127 @@ struct RouteGeometrySmoke {
         assert(RouteGeometrySupport.directionDifferenceDegrees(355, 5) == 10, "wrap-around difference")
     }
 
+    /// 0.8.59: Kakao destination 실패(113m·1,071m / 32.8m·168.3°) ↔ via 통과(0.4m·0.2m),
+    /// 반대 방향·경로 밖 핀 거부, 네이버 단독 destination 교차검증. Synthetic values only.
+    private static func verifyViaDirectAndCrossProviderConfirmation() {
+        func cumulative(_ xy: [(x: Double, y: Double)]) -> [Point] {
+            var running = 0.0
+            var last: (x: Double, y: Double)?
+            var result: [Point] = []
+            for p in xy {
+                if let last { running += hypot(p.x - last.x, p.y - last.y) }
+                result.append(point(p.x, p.y, running))
+                last = p
+            }
+            return result
+        }
+        func resample(_ vertices: [(x: Double, y: Double)], step: Double) -> [(x: Double, y: Double)] {
+            var out: [(x: Double, y: Double)] = []
+            for (a, b) in zip(vertices, vertices.dropFirst()) {
+                let d = hypot(b.x - a.x, b.y - a.y)
+                let n = max(1, Int(d / step))
+                for i in 0..<n {
+                    let t = Double(i) / Double(n)
+                    out.append((x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                }
+            }
+            if let last = vertices.last { out.append(last) }
+            return out
+        }
+        func straight(to endX: Double, y: Double = 0) -> [Point] {
+            var xy: [(x: Double, y: Double)] = []
+            var x = 0.0
+            while x < endX { xy.append((x, y)); x += 40 }
+            xy.append((endX, y))
+            return cumulative(xy)
+        }
+
+        // ① 0 → 5,840m 핀 간선: 카카오 destination 실패(113.2m·최대이탈 1,071m·방향 4.2°).
+        let expA = straight(to: 5840)
+        let destA = cumulative(resample([
+            (x: 0, y: 0), (x: 2500, y: 0), (x: 2700, y: 1071), (x: 5000, y: 1071), (x: 5600, y: 150),
+            (x: 5690.4, y: 102.2), (x: 5840, y: 113.2)
+        ], step: 40))
+        let snapA = RouteGeometrySupport.endpointSnap(expected: expA, actual: destA)
+        assert(snapA != nil, "destination snap measured")
+        assert(abs(snapA!.totalGapM - 113.2) < 0.5 && abs(snapA!.lateralM - 113.2) < 0.5
+               && abs(snapA!.longitudinalM) < 0.5, "113m lateral snap")
+        assert(abs((snapA!.directionDeltaDegrees ?? 99) - 4.2) < 1.0, "same direction ~4°")
+        assert(snapA!.bodyMaxDeviationM > 1000 && snapA!.bodyMaxDeviationM < 1100,
+               "max deviation ~1,071m")
+        let startGapA = RouteGeometrySupport.distances(from: [expA[0]], to: [destA[0]]).first ?? .infinity
+        assert(startGapA <= 1, "same origin")
+        assert(!RouteGeometrySupport.orderedTollGeometryMatches(expA, destA)
+               && !RouteGeometrySupport.standaloneLegMatches(expA, destA),
+               "strict destination fails for 113m snap")
+        // 같은 핀을 via(waypoint)로 호출: prefix가 0.4m로 일치 → 직접 승인 가능.
+        let viaA = straight(to: 9840, y: 0.4)
+        assert(RouteGeometrySupport.viaApproachConfirms(expected: expA, viaRoute: viaA, pinToleranceM: 40),
+               "via approach confirms the 0.4m mainline")
+
+        // ② 5,920 → 14,640m 핀 간선(기대 8,720m): destination 실패(32.8m·방향 168.3°·최대이탈 487m).
+        let expB = straight(to: 8720)
+        let destB = cumulative(resample([
+            (x: 0, y: 0), (x: 4000, y: 0), (x: 4200, y: 487), (x: 6500, y: 487), (x: 8200, y: 60),
+            (x: 8865.5, y: 2.4), (x: 8718.6, y: 32.7)
+        ], step: 25))
+        let snapB = RouteGeometrySupport.endpointSnap(expected: expB, actual: destB)
+        assert(snapB != nil, "destination snap measured")
+        assert(abs(snapB!.totalGapM - 32.73) < 0.5 && abs(snapB!.lateralM - 32.7) < 0.5
+               && abs(snapB!.longitudinalM + 1.4) < 0.5, "32.8m endpoint gap")
+        assert(abs((snapB!.directionDeltaDegrees ?? 0) - 168.35) < 1.0, "opposite direction ~168°")
+        assert(snapB!.bodyMaxDeviationM > 400 && snapB!.bodyMaxDeviationM < 500)
+        assert(!RouteGeometrySupport.orderedTollGeometryMatches(expB, destB)
+               && !RouteGeometrySupport.standaloneLegMatches(expB, destB))
+        let viaB = straight(to: 15000, y: 0.2)
+        assert(RouteGeometrySupport.viaApproachConfirms(expected: expB, viaRoute: viaB, pinToleranceM: 40),
+               "via approach confirms the 0.2m mainline")
+
+        // 반대 방향 접근(핀을 180° 되돌아 들어옴)·경로 밖 핀은 via도 거부한다.
+        let oppositeApproach = cumulative(resample([
+            (x: 0, y: 0), (x: 5700, y: 0), (x: 5700, y: 200), (x: 5840, y: 200), (x: 5840, y: 0), (x: 6000, y: 0)
+        ], step: 20))
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: expA, viaRoute: oppositeApproach,
+                                                          pinToleranceM: 40),
+               "opposite-direction approach cannot pass via")
+        let farVia = straight(to: 9840, y: 60)
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: expA, viaRoute: farVia, pinToleranceM: 40),
+               "off-route pin 60m away cannot pass via (tolerance 40m)")
+        let reversedViaB = cumulative(stride(from: 8720.0, through: 0.0, by: -40).map { (x: $0, y: 0.0) })
+        assert(!RouteGeometrySupport.viaApproachConfirms(expected: expB, viaRoute: reversedViaB, pinToleranceM: 40))
+
+        // 네이버 단독 destination 교차검증: 같은 본선(0.2m) 통과, 다른 길·반대 방향·끝점 초과는 거부.
+        let naverOk = straight(to: 8720, y: 0.2)
+        assert(RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naverOk,
+                                                                      pinToleranceM: 40),
+               "Naver standalone destination on the same mainline confirms")
+        assert(!RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: destB,
+                                                                       pinToleranceM: 40),
+               "destination route on another road does not confirm")
+        let naverReversed = cumulative(resample([
+            (x: 0, y: 0), (x: 8720, y: 40), (x: 8800, y: 20), (x: 8720, y: 0)
+        ], step: 20))
+        assert(!RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naverReversed,
+                                                                       pinToleranceM: 40),
+               "opposite-direction destination approach does not confirm")
+        var endOffVertices: [(x: Double, y: Double)] = []
+        for x in stride(from: 0.0, through: 8720.0, by: 40.0) { endOffVertices.append((x, 0)) }
+        endOffVertices.append((8720, 45))
+        let naverEndOff = cumulative(resample(endOffVertices, step: 20))
+        assert(!RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naverEndOff,
+                                                                       pinToleranceM: 40),
+               "45m endpoint (>40m tolerance) does not confirm")
+        // 핀 반경이 좁으면 허용 거리도 좁아진다(35m). 마지막 120m만 38m 옆으로 기어드는 응답.
+        var edgeVertices: [(x: Double, y: Double)] = []
+        for x in stride(from: 0.0, through: 8600.0, by: 40.0) { edgeVertices.append((x, 0)) }
+        edgeVertices.append((8720, 38))
+        let naver38 = cumulative(resample(edgeVertices, step: 20))
+        assert(RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naver38,
+                                                                      pinToleranceM: 40))
+        assert(!RouteGeometrySupport.crossProviderDestinationConfirms(expected: expB, destinationRoute: naver38,
+                                                                       pinToleranceM: 35))
+    }
+
     static func main() {
         verifyPreviewSendPolicy()
         verifyEarlyHandoff()
@@ -326,6 +456,7 @@ struct RouteGeometrySmoke {
         verifyMinimumLeadPolicy()
         verifyFixedRangeAndStandalonePolicy()
         verifyEndpointSnapAndViaConfirmation()
+        verifyViaDirectAndCrossProviderConfirmation()
         let roads: [RouteGeometrySupport.RoadSpan] = [
             .init(name: "일반", startM: 0, endM: 1000, highway: false),
             .init(name: "간선 A", startM: 1000, endM: 7000, highway: true),

@@ -371,6 +371,32 @@ enum RouteGeometrySupport {
         return directionDifferenceDegrees(expectedBearing, viaBearing) <= 45
     }
 
+    /// 0.8.59: 자동 전환(단일 `destination` 전송) 교차 검증용 다른 제공자 단독 응답 확인.
+    /// `expected`는 출발 노드→핀 기준 간선, `destinationRoute`는 같은 출발에서 핀만 목적지로
+    /// 받은 다른 제공자(네이버) 경로다. 출발점 일치(≤25m), 핀 투영·끝점 근접(≤pinToleranceM),
+    /// 같은 본선의 순서 있는 형상(길이 허용·isFaithful), 끝 방향 ≤45°를 모두 만족해야 한다.
+    static func crossProviderDestinationConfirms(expected: [Point], destinationRoute: [Point],
+                                                 pinToleranceM: Double) -> Bool {
+        guard expected.count >= 2, destinationRoute.count >= 2,
+              let eStart = expected.first, let eEnd = expected.last,
+              let aStart = destinationRoute.first, let aEnd = destinationRoute.last,
+              pinToleranceM.isFinite, pinToleranceM > 0,
+              expected.allSatisfy(valid), destinationRoute.allSatisfy(valid) else { return false }
+        guard distances(from: [eStart], to: [aStart]).first.map({ $0.isFinite && $0 <= 25 }) == true,
+              let projection = project(eEnd, onto: destinationRoute),
+              projection.distanceM.isFinite, projection.distanceM <= pinToleranceM,
+              let endGap = distances(from: [eEnd], to: [aEnd]).first,
+              endGap.isFinite, endGap <= pinToleranceM else { return false }
+        let expectedLength = eEnd.alongM - eStart.alongM
+        let actualLength = aEnd.alongM - aStart.alongM
+        guard expectedLength > 0, actualLength > 0,
+              abs(expectedLength - actualLength) <= max(75, min(180, expectedLength * 0.005)),
+              orderedTollGeometryMatches(expected, destinationRoute) else { return false }
+        guard let expectedBearing = tailBearing(expected, spanM: 150),
+              let actualBearing = tailBearing(destinationRoute, spanM: 150) else { return false }
+        return directionDifferenceDegrees(expectedBearing, actualBearing) <= 45
+    }
+
     /// Cartographic sampling can drift gradually over a long trip. This is not
     /// sufficient by itself for a toll quote: the caller must also establish the
     /// selected provider's standard total and matched, in-order tollgate anchors.
@@ -1002,13 +1028,20 @@ struct BranchHandoffCorridor: Codable, Equatable {
 /// Preserve explicit manual stops and their send mode when no automatic pin
 /// survived planning, or when the driver declines the automatic pins.
 enum RoutePreviewSendPolicy {
+    /// - `automaticAutoSwitchAllowed`(0.8.59): 자동 핀이 `via`로만 승인돼 네이버 단독
+    ///   `destination` 교차검증을 통과하지 못한 경우 false다. 핀은 그대로 표시·전송하되
+    ///   자동 전환(`sendDestination` 단일 핀)은 쓰지 않고 전체 경유지 일괄 전송
+    ///   (`sendDestinations`)으로만 보낸다(수동 유지).
     static func selection<Stop>(
         manual: [Stop], merged: [Stop], automaticPinCount: Int, includeAutomatic: Bool,
         manualAutoSwitch: Bool, manualSwitchKm: Double, automaticSwitchKm: Double,
-        perStopSwitchKm: [Double]
+        perStopSwitchKm: [Double], automaticAutoSwitchAllowed: Bool = true
     ) -> (waypoints: [Stop], autoSwitch: Bool, switchKm: Double, perStopSwitchKm: [Double]?) {
         if includeAutomatic && automaticPinCount > 0 {
-            return (merged, true, automaticSwitchKm, perStopSwitchKm)
+            if automaticAutoSwitchAllowed {
+                return (merged, true, automaticSwitchKm, perStopSwitchKm)
+            }
+            return (merged, false, automaticSwitchKm, perStopSwitchKm)
         }
         return (manual, manualAutoSwitch, manualSwitchKm, nil)
     }

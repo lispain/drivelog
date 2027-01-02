@@ -251,6 +251,7 @@ struct RouteDetailSmoke {
         verifyProtectionAlternatesAndRecovery()
         verifyCandidatePoolAndSubsetRecovery()
         verifyLocalBoundaryAndDeviationDiagnostics()
+        verifyViaDirectAndAutoSwitchCrossCheck()
         print("Route detail smoke tests passed")
     }
 
@@ -681,7 +682,12 @@ struct RouteDetailSmoke {
                                                     branchRadiusM: 50, shapeMatched: true))
         precondition(Boundary.viaPinToleranceM(branchRadiusM: 50) == 40)
         precondition(Boundary.viaPinToleranceM(branchRadiusM: 35) == 35)
-        precondition(Boundary.maxViaAttempts == 2)
+        // 0.8.59: via 조회 상한은 핀 수 비례(핀 1곳 4회)로 올리되 절대 상한 10회다.
+        precondition(Boundary.viaAttemptCap(pinCount: 1) == 4)
+        precondition(Boundary.viaAttemptCap(pinCount: 3) == 8)
+        precondition(Boundary.viaAttemptCap(pinCount: 4) == StandaloneBoundaryPolicy.maxViaAttemptsLimit)
+        precondition(Boundary.viaAttemptCap(pinCount: 10) == 10)
+        precondition(StandaloneBoundaryPolicy.maxViaAttemptsLimit == 10)
         let accepted = Boundary.acceptedDetail(snap: snap253, touchingPins: 1)
         precondition(accepted.contains("국소경계허용") && accepted.contains("도착점차=25m"))
         precondition(accepted.contains("측방=25m") && accepted.contains("방향=일치(5°)"))
@@ -743,12 +749,95 @@ struct RouteDetailSmoke {
         precondition(diag.failureSummary.contains("국소경계 via조회 1회"))
         precondition(diag.failureSummary.contains("국소경계허용상세[1]: \(accepted)"))
         precondition(diag.failureSummary.contains(wholeText))
+        precondition(diag.failureSummary.contains("via직접허용 0회"))
+        precondition(diag.failureSummary.contains("자동전환교차검증 허용 0회 · 수동유지 0회"))
         // 기존 안전 기준 유지: 25m 엄격 기준·FREE 1초 여유 그대로.
         precondition(Boundary.strictToleranceM == StandaloneFailureTally.endpointToleranceM)
         precondition(WholeRouteAcceptancePolicy.accepts(durationOverSec: 1.0, shapeMatched: true,
                                                         pinsMatched: true, priority: "FREE"))
         precondition(!WholeRouteAcceptancePolicy.accepts(durationOverSec: 0.5, shapeMatched: false,
                                                          pinsMatched: true, priority: "FREE"))
+    }
+    /// 0.8.59: strict destination 실패 뒤 `via` 직접 승인과 자동 전환(단일 destination)의
+    /// 네이버 단독 destination 교차검증 정책. Synthetic values only.
+    static func verifyViaDirectAndAutoSwitchCrossCheck() {
+        typealias Policy = ViaAutoSwitchPolicy
+        // 핀 투영 허용은 via와 같은 min(40m, branchRadius).
+        precondition(Policy.pinToleranceM(branchRadiusM: 50) == 40)
+        precondition(Policy.pinToleranceM(branchRadiusM: 35) == 35)
+        precondition(Policy.directionLimitDegrees == 45)
+
+        // 0.8.59: 20:19 실호출 유형(카카오 destination 113m/1,071m·3구간)이 국소경계 게이트를
+        // 통과하지 못해도 via 직접 승인으로 기록되고, 기존 국소경계허용과 구분된다.
+        typealias Boundary = StandaloneBoundaryPolicy
+        let snap113 = Boundary.Snap(totalGapM: 113.2, lateralM: 113.2, longitudinalM: 0,
+                                    directionDeltaDegrees: 4.2, bodyMaxDeviationM: 1071)
+        precondition(!Boundary.allowsLocalBoundary(startGapM: 0, snap: snap113,
+                                                    branchRadiusM: 50, shapeMatched: false),
+                     "StandaloneBoundaryPolicy gate must never be relaxed")
+        let direct = Boundary.viaDirectDetail(snap: snap113, touchingPins: 1)
+        precondition(direct.hasPrefix("via직접허용(") && direct.contains("도착점차=113m"))
+        precondition(direct.contains("방향=일치(4°)") && direct.hasSuffix("간선=1)"))
+        let directOpposite = Boundary.viaDirectDetail(
+            snap: Boundary.Snap(totalGapM: 32.8, lateralM: 32.7, longitudinalM: -1.4,
+                                directionDeltaDegrees: 168.3, bodyMaxDeviationM: 487), touchingPins: 2)
+        precondition(directOpposite.contains("방향=불일치(168°)") && directOpposite.hasSuffix("간선=2)"))
+        precondition(Boundary.viaDirectDetail(snap: nil, touchingPins: 0).contains("도착점차=?"))
+
+        // via만 통과하고 네이버 교차검증에 실패하면 수동 유지(자동 전환 금지).
+        let keyMissing = Policy.decision(naverKeyAvailable: false, responseReceived: false,
+                                         sameMainlineAndDirection: false, switchLeadValid: false)
+        precondition(keyMissing == .manual(reason: "네이버 키 없음") && !keyMissing.isAllowed)
+        let noResponse = Policy.decision(naverKeyAvailable: true, responseReceived: false,
+                                         sameMainlineAndDirection: false, switchLeadValid: false)
+        precondition(noResponse == .manual(reason: "네이버 교차검증 미응답") && !noResponse.isAllowed)
+        let mismatched = Policy.decision(naverKeyAvailable: true, responseReceived: true,
+                                         sameMainlineAndDirection: false, switchLeadValid: true)
+        precondition(mismatched == .manual(reason: "네이버 교차검증 불일치") && !mismatched.isAllowed)
+        let leadMissing = Policy.decision(naverKeyAvailable: true, responseReceived: true,
+                                          sameMainlineAndDirection: true, switchLeadValid: false)
+        precondition(leadMissing == .manual(reason: "네이버 전환거리 미충족") && !leadMissing.isAllowed)
+
+        // via + 네이버 단독 destination 교차검증을 모두 통과해야 자동 전환 허용.
+        let allowed = Policy.decision(naverKeyAvailable: true, responseReceived: true,
+                                      sameMainlineAndDirection: true, switchLeadValid: true)
+        precondition(allowed == .allowed && allowed.isAllowed)
+        let allowedDetail = Policy.detail(allowed, touchingPins: 1)
+        precondition(allowedDetail.contains("자동전환교차검증 허용")
+                     && allowedDetail.contains("방향≤45°") && allowedDetail.hasSuffix("간선=1)"))
+        let manualDetail = Policy.detail(mismatched, touchingPins: 2)
+        precondition(manualDetail.contains("자동전환 수동유지(네이버 교차검증 불일치")
+                     && manualDetail.hasSuffix("간선=2)"))
+
+        // 진단 요약에 via직접허용·자동전환교차검증 카운터·상세가 구분되어 들어간다.
+        var diag = RouteCandidateDiagnostics()
+        diag.viaCheckAttempts = 3
+        diag.viaCrossCheckAttempts = 2
+        diag.recordViaDirect(direct)
+        diag.recordViaCrossCheck(allowed: true, detail: allowedDetail)
+        diag.recordViaCrossCheck(allowed: false, detail: manualDetail)
+        precondition(diag.viaDirectAccepted == 1 && diag.viaDirectDetails.count == 1)
+        precondition(diag.viaCrossCheckAllowed == 1 && diag.viaCrossCheckManual == 1)
+        precondition(diag.failureSummary.contains("국소경계허용 0회"))
+        precondition(diag.failureSummary.contains("via직접허용 1회"))
+        precondition(diag.failureSummary.contains("via직접허용상세[1]: \(direct)"))
+        precondition(diag.failureSummary.contains("자동전환교차검증 허용 1회 · 수동유지 1회 · 네이버교차조회 2회"))
+        precondition(diag.failureSummary.contains("자동전환교차상세[2]: \(allowedDetail) / \(manualDetail)"))
+        for index in 0..<5 { diag.recordViaDirect("추가\(index)") }
+        precondition(diag.viaDirectAccepted == 6
+                     && diag.viaDirectDetails.count == RouteCandidateDiagnostics.maxViaDirectDetails)
+
+        // 사용자 안내: 수동 유지(일괄 전송)일 때 자동 전환 힌트를 바꾸고 경고 배너를 한 줄 남긴다.
+        precondition(RouteConfirmationCopy.switchHint(verifiedCount: 1) ==
+                     "일반 1~2km·고속도로 2~5km 진입 검증 1곳")
+        precondition(RouteConfirmationCopy.switchHint(verifiedCount: 2, autoSwitchAllowed: false)
+                     == RouteConfirmationCopy.manualSwitchHint)
+        precondition(RouteConfirmationCopy.manualSwitchHint == "자동 전환 비활성 · 일괄 전송(수동)")
+        precondition(RouteConfirmationCopy.warningBanner(autoWaypointsEmpty: false, note: nil,
+                                                         autoSwitchAllowed: false)
+                     == "자동 전환 교차검증 미통과 핀 포함 · 일괄 전송(자동 전환 없음)")
+        precondition(RouteConfirmationCopy.warningBanner(autoWaypointsEmpty: false, note: nil)
+                     != nil)
     }
 }
 

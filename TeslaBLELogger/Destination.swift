@@ -62,6 +62,10 @@ struct StopDraft: Identifiable, Equatable, Codable {
     var branchSwitchRadiusM: Double? = nil
     /// Optional private approach geometry from verified automatic-route planning.
     var branchHandoffCorridor: BranchHandoffCorridor? = nil
+    /// 0.8.59: `via`로만 승인된 핀은 자동 전환(단일 destination 전송) 전에 네이버 단독
+    /// `destination` 교차검증을 통과해야 한다. false면 자동 전환만 끄고 전체 경유지
+    /// 일괄 전송(수동)으로 보낸다. nil/true는 기존 동작(자동 전환 허용).
+    var autoSwitchAllowed: Bool? = nil
 
     var businessOn: Bool { isBusiness ?? (kind == .place && isClient) }
     /// 업무용으로 켠 장소만 차계부 거래처 칸에 업체명이 들어간다.
@@ -1617,7 +1621,8 @@ struct DestinationView: View {
             manual: pending.manualWaypoints, merged: option.mergedWaypoints,
             automaticPinCount: option.autoWaypoints.count, includeAutomatic: includeAutomatic,
             manualAutoSwitch: pending.manualAutoSwitch, manualSwitchKm: pending.manualAutoSwitchKm,
-            automaticSwitchKm: option.switchKm, perStopSwitchKm: option.perStopSwitchKm)
+            automaticSwitchKm: option.switchKm, perStopSwitchKm: option.perStopSwitchKm,
+            automaticAutoSwitchAllowed: option.autoSwitchAllowed)
         pendingRoutePlan = nil
         model.sendRoute(waypoints: selected.waypoints, final: pending.finalStop, purpose: pending.purpose,
                         autoSwitch: selected.autoSwitch, autoSwitchKm: selected.switchKm,
@@ -2600,6 +2605,9 @@ enum KakaoRecommendedRoutePlanner {
         var tollFare: Int? = nil
         /// Which waypoint list produced the displayed polyline (not the vehicle send list).
         var tollPreviewBasis: TollPreviewRouteBasis = .validated
+        /// 0.8.59: 모든 자동 핀이 자동 전환에 쓸 수 있는지(네이버 교차검증 포함). false면
+        /// 핀은 표시하되 전체 경유지 일괄 전송(수동)으로만 보낸다.
+        var autoSwitchAllowed: Bool = true
     }
 
     /// 경로 후보별 고정 색: 카카오 추천경로=노란색(#FFD60A), 네이버 추천경로=초록색(#03C75A),
@@ -2785,7 +2793,7 @@ enum KakaoRecommendedRoutePlanner {
                                      hasComparison: available.count > 1,
                                      originLat: originLat, originLon: originLon,
                                      manualWaypoints: manualWaypoints, final: final,
-                                     apiKey: key, autoSwitchKm: autoSwitchKm)
+                                     apiKey: key, naver: naver, autoSwitchKm: autoSwitchKm)
                     }
                     return (item.id, outcome)
                 }
@@ -2816,6 +2824,7 @@ enum KakaoRecommendedRoutePlanner {
             let a = optionCandidates[first].option
             let b = optionCandidates[second].option
             guard a.tollFare == b.tollFare, a.autoWaypointNote == b.autoWaypointNote,
+                  a.autoSwitchAllowed == b.autoSwitchAllowed,
                   abs(a.distanceMeters - b.distanceMeters) <= identicalDistanceToleranceM,
                   abs(a.durationSeconds - b.durationSeconds) <= identicalDurationToleranceSec,
                   a.autoWaypoints.count == b.autoWaypoints.count else { return false }
@@ -2870,7 +2879,7 @@ enum KakaoRecommendedRoutePlanner {
                                others: [RouteData], hasComparison: Bool = true,
                                originLat: Double, originLon: Double,
                                manualWaypoints: [StopDraft], final: StopDraft,
-                               apiKey: String,
+                               apiKey: String, naver: NaverMapsCredentials? = nil,
                                autoSwitchKm: Double) async -> OptionOutcome {
         guard let base else { return OptionOutcome(option: nil, diagnostic: "\(priority) 초기 경로 없음") }
         let timeBudget = max(180.0, base.durationSec * 0.05)
@@ -3183,6 +3192,61 @@ enum KakaoRecommendedRoutePlanner {
             var pin: AutoWaypointCandidate?
         }
         var legCache: [[Double]: FetchOutcome] = [:]
+        // 0.8.59: via 보조 조회·네이버 교차검증은 옵션 전체에서 누적 예산·상한을 센다.
+        // (기존에는 standaloneEligible 호출마다 지역 변수로 초기화돼 호출 사이 예산이 새었다.)
+        var viaAttempts = 0
+        var viaCache: [[Double]: FetchOutcome] = [:]
+        var viaCrossCheckAttempts = 0
+        var viaCrossCheckCache: [[Double]: FetchOutcome] = [:]
+
+        /// 0.8.59: `via`로만 승인된 핀의 자동 전환(단일 destination 전송) 전에 네이버 단독
+        /// `destination` 응답을 교차 검증한다. 같은 본선·방향(≤45°)·핀 근접·전환 거리
+        /// (조기 진입 여유)를 모두 확인해야 `allowed`, 아니면 `manual`(수동 유지)과 이유를 남긴다.
+        func naverAutoSwitchDecision(pin: AutoWaypointCandidate, radius: Double,
+                                     start: Double, toAlongM: Double, lat: Double, lon: Double,
+                                     place: DestinationPlace, afterAlongM: Double,
+                                     expected: [RouteGeometrySupport.Point],
+                                     crossCheckCap: Int) async -> ViaAutoSwitchPolicy.Decision {
+            let naverReady = naver?.ready == true
+            guard naverReady, let naver else {
+                let decision = ViaAutoSwitchPolicy.Decision.manual(reason: "네이버 키 없음")
+                branchDiagnostics.recordViaCrossCheck(allowed: false,
+                    detail: ViaAutoSwitchPolicy.detail(decision, touchingPins: 1))
+                return decision
+            }
+            let key: [Double] = [start, toAlongM, lat, lon, place.latitude, place.longitude]
+            var outcome = viaCrossCheckCache[key]
+            if outcome == nil, viaCrossCheckAttempts < crossCheckCap, !stopValidation, !Task.isCancelled {
+                viaCrossCheckAttempts += 1
+                branchDiagnostics.viaCrossCheckAttempts = viaCrossCheckAttempts
+                let result = await $naverContext.withValue(naver) {
+                    await fetch(originLat: lat, originLon: lon, waypoints: [],
+                                final: place, apiKey: apiKey, priority: "RECOMMEND", avoid: nil)
+                }
+                if mustStopProvider(result) { stopValidation = true }
+                viaCrossCheckCache[key] = result
+                outcome = result
+            }
+            let naverRoute = outcome?.route
+            let sameMainline = naverRoute.map {
+                RouteGeometrySupport.crossProviderDestinationConfirms(
+                    expected: expected, destinationRoute: $0.points,
+                    pinToleranceM: ViaAutoSwitchPolicy.pinToleranceM(branchRadiusM: radius))
+            } ?? false
+            let switchLeadValid = naverRoute.map {
+                pin.earlyHandoff?.validated(after: afterAlongM, against: $0.points)?.hasVerifiedMinimumLead == true
+            } ?? false
+            let decision = ViaAutoSwitchPolicy.decision(
+                naverKeyAvailable: true,
+                responseReceived: naverRoute != nil,
+                sameMainlineAndDirection: sameMainline,
+                switchLeadValid: switchLeadValid)
+            branchDiagnostics.recordViaCrossCheck(
+                allowed: decision.isAllowed,
+                detail: ViaAutoSwitchPolicy.detail(decision, touchingPins: 1))
+            return decision
+        }
+
         func standaloneEligible(_ pins: [AutoWaypointCandidate]) async
             -> (kept: [AutoWaypointCandidate], mismatch: Int, unverified: Int, skipped: Int) {
             guard !pins.isEmpty, base.sectionBoundsM.count == manualWaypoints.count,
@@ -3230,9 +3294,9 @@ enum KakaoRecommendedRoutePlanner {
                 let angle = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
                 return angle.isFinite ? Int(angle.rounded()) % 360 : nil
             }
-            var viaAttempts = 0
-            let viaAttemptCap = StandaloneBoundaryPolicy.maxViaAttempts
-            var viaCache: [[Double]: FetchOutcome] = [:]
+            var viaAutoSwitchDecisions: [Double: ViaAutoSwitchPolicy.Decision] = [:]
+            let viaAttemptCap = StandaloneBoundaryPolicy.viaAttemptCap(pinCount: pins.count)
+            let viaCrossCheckCap = viaAttemptCap
             let anchorPairs: [(LegAnchor, LegAnchor)] = Array(zip(anchors, anchors.dropFirst()))
             for (anchorIndex, pair) in anchorPairs.enumerated() where pair.0.pin != nil || pair.1.pin != nil {
                 let from = pair.0
@@ -3295,33 +3359,54 @@ enum KakaoRecommendedRoutePlanner {
                 // 오차만 `via`(핀을 waypoint로 넣은 호출) 보조 확인까지 통과하면 인정한다.
                 // 반대 차로·다른 노드·나란한 다른 도로는 계속 제외하며, 전체 경로 검증·핀 위치·
                 // FREE tollFare==0 게이트는 그대로 따른다.
+                // 0.8.59: 카카오 `destination` 단독 호출이 고속도로 본선 좌표를 주변 지도로 크게
+                // 스냅해 25m를 넘는 오차·반대 방향을 내는 사례가 실주행에서 확인됐다. strict 실패 +
+                // 카카오 엔진이면 국소 경계 통과 여부와 무관하게 `via` 접근 검증을 시도한다
+                // (StandaloneBoundaryPolicy 기준은 그대로 별도 분류로 유지). 승인 시 조기 전환
+                // 코리도어를 via 경로에서도 확인하고, via로만 승인된 핀은 자동 전환(단일
+                // destination) 대신 네이버 단독 destination 교차 검증을 통과해야
+                // autoSwitchAllowed로 인정하며 미통과는 수동 유지로 남긴다.
                 var localBoundaryApproved = false
+                var viaDirectApproved = false
+                var viaHandoffValid = false
                 var boundarySnap: RouteGeometrySupport.EndpointSnap?
-                if !strictLegMatch, earlyHandoffValid, naverContext == nil,
+                var viaDirectSnap: RouteGeometrySupport.EndpointSnap?
+                // `earlyHandoffValid`는 destination 단독 응답 기준이다. 카카오 destination
+                // 스냅이 본선을 벗어난 응답을 주면 이 값이 false가 되므로, via를 시도하는
+                // 조건에는 넣지 않고 승인된 via 경로 기준의 조기 전환 검증(viaHandoffValid)을
+                // 별도로 요구한다.
+                if !strictLegMatch, naverContext == nil,
                    let pin = to.pin, let radius = pin.branchRadiusM,
-                   let measured = RouteGeometrySupport.endpointSnap(expected: expected, actual: route.points) {
-                    let snap = StandaloneBoundaryPolicy.Snap(
-                        totalGapM: measured.totalGapM, lateralM: measured.lateralM,
-                        longitudinalM: measured.longitudinalM,
-                        directionDeltaDegrees: measured.directionDeltaDegrees,
-                        bodyMaxDeviationM: measured.bodyMaxDeviationM)
-                    if StandaloneBoundaryPolicy.allowsLocalBoundary(
-                        startGapM: startGap, snap: snap, branchRadiusM: radius,
-                        shapeMatched: shapeMatched) {
-                        let nextAnchor = anchorIndex + 2 < anchors.count ? anchors[anchorIndex + 2] : nil
+                   radius.isFinite, radius > 0,
+                   let startGapValue = startGap, startGapValue.isFinite,
+                   startGapValue <= StandaloneBoundaryPolicy.strictToleranceM {
+                    let measured = RouteGeometrySupport.endpointSnap(expected: expected, actual: route.points)
+                    let snap = measured.map {
+                        StandaloneBoundaryPolicy.Snap(
+                            totalGapM: $0.totalGapM, lateralM: $0.lateralM,
+                            longitudinalM: $0.longitudinalM,
+                            directionDeltaDegrees: $0.directionDeltaDegrees,
+                            bodyMaxDeviationM: $0.bodyMaxDeviationM)
+                    }
+                    let allowsLocalBoundary = snap.map {
+                        StandaloneBoundaryPolicy.allowsLocalBoundary(
+                            startGapM: startGapValue, snap: $0, branchRadiusM: radius,
+                            shapeMatched: shapeMatched)
+                    } ?? false
+                    let nextAnchor = anchorIndex + 2 < anchors.count ? anchors[anchorIndex + 2] : nil
+                    let viaDestination = nextAnchor.flatMap { $0.alongM > to.alongM ? $0 : nil } ?? anchors.last
+                    if let viaDestination, viaDestination.alongM > to.alongM {
                         let viaKey: [Double] = [start, to.alongM, lat, lon,
                                                 to.place.latitude, to.place.longitude,
-                                                nextAnchor?.place.latitude ?? 0.0,
-                                                nextAnchor?.place.longitude ?? 0.0]
+                                                viaDestination.place.latitude, viaDestination.place.longitude]
                         var viaResponse = viaCache[viaKey]
                         if viaResponse == nil, viaAttempts < viaAttemptCap,
                            attempts + legAttempts + viaAttempts < providerBudget - 1,
-                           !stopValidation, !Task.isCancelled,
-                           let nextAnchor, nextAnchor.alongM > to.alongM {
+                           !stopValidation, !Task.isCancelled {
                             viaAttempts += 1
                             branchDiagnostics.viaCheckAttempts += 1
                             let result = await fetch(originLat: lat, originLon: lon,
-                                                     waypoints: [to.place], final: nextAnchor.place,
+                                                     waypoints: [to.place], final: viaDestination.place,
                                                      apiKey: apiKey, priority: "RECOMMEND", avoid: nil)
                             if mustStopProvider(result) { stopValidation = true }
                             viaCache[viaKey] = result
@@ -3331,12 +3416,33 @@ enum KakaoRecommendedRoutePlanner {
                            RouteGeometrySupport.viaApproachConfirms(
                                expected: expected, viaRoute: viaRoute.points,
                                pinToleranceM: StandaloneBoundaryPolicy.viaPinToleranceM(branchRadiusM: radius)) {
-                            localBoundaryApproved = true
-                            boundarySnap = measured
+                            // 0.8.59: 핀의 조기 전환 코리도어는 승인하는 via 경로에서도
+                            // 그대로 검증한다(전환 거리 조건 유지).
+                            let viaHandoff = pin.earlyHandoff?.validated(after: from.alongM,
+                                against: viaRoute.points)?.hasVerifiedMinimumLead == true
+                            if viaHandoff {
+                                viaHandoffValid = true
+                                if allowsLocalBoundary && earlyHandoffValid {
+                                    localBoundaryApproved = true
+                                    boundarySnap = measured
+                                } else {
+                                    viaDirectApproved = true
+                                    viaDirectSnap = measured
+                                }
+                                let crossDecision = await naverAutoSwitchDecision(
+                                    pin: pin, radius: radius, start: start, toAlongM: to.alongM,
+                                    lat: lat, lon: lon, place: to.place, afterAlongM: from.alongM,
+                                    expected: expected, crossCheckCap: viaCrossCheckCap)
+                                viaAutoSwitchDecisions[to.alongM] = crossDecision
+                            } else {
+                                branchDiagnostics.recordStandaloneDetail(
+                                    "via조기전환미달(간선=\(min(max(touching.count, 0), 2)))")
+                            }
                         }
                     }
                 }
-                guard (strictLegMatch || localBoundaryApproved), earlyHandoffValid else {
+                guard (strictLegMatch || localBoundaryApproved || viaDirectApproved),
+                      (earlyHandoffValid || viaHandoffValid) else {
                     failed.formUnion(touching)
                     rejected.formUnion(touching)
                     branchDiagnostics.standaloneFailures.record(startGapM: startGap, endGapM: endGap,
@@ -3356,6 +3462,16 @@ enum KakaoRecommendedRoutePlanner {
                                     bodyMaxDeviationM: boundarySnap.bodyMaxDeviationM),
                         touchingPins: touching.count))
                 }
+                if viaDirectApproved {
+                    let directSnap = viaDirectSnap.map {
+                        StandaloneBoundaryPolicy.Snap(totalGapM: $0.totalGapM, lateralM: $0.lateralM,
+                            longitudinalM: $0.longitudinalM,
+                            directionDeltaDegrees: $0.directionDeltaDegrees,
+                            bodyMaxDeviationM: $0.bodyMaxDeviationM)
+                    }
+                    branchDiagnostics.recordViaDirect(StandaloneBoundaryPolicy.viaDirectDetail(
+                        snap: directSnap, touchingPins: touching.count))
+                }
             }
             // A later, exact reduced topology may recover a prior pin. Remove
             // historical classifications for retained pins only after all its
@@ -3363,7 +3479,14 @@ enum KakaoRecommendedRoutePlanner {
             failedLegPins.formUnion(failed)
             untestedLegPins.formUnion(untested)
             excludedPinPositions.formUnion(rejected)
-            return (pins.filter { !rejected.contains($0.alongM) }, failed.count, untested.count, skippedAfterReject)
+            let keptPins = pins.filter { !rejected.contains($0.alongM) }.map { original -> AutoWaypointCandidate in
+                var pin = original
+                if let decision = viaAutoSwitchDecisions[original.alongM], !decision.isAllowed {
+                    pin.autoSwitchAllowed = false
+                }
+                return pin
+            }
+            return (keptPins, failed.count, untested.count, skippedAfterReject)
         }
 
         var expandedSets = Set<[Double]>()
@@ -3668,6 +3791,7 @@ enum KakaoRecommendedRoutePlanner {
                   corridor.isReadyForAutomaticHandoff,
                   corridor.matchesPin(lat: stop.place.latitude, lon: stop.place.longitude) else { return nil }
             stop.branchHandoffCorridor = corridor
+            stop.autoSwitchAllowed = candidate.autoSwitchAllowed
             rawInsertions.append((index: item.index, order: offset, stop: stop,
                                   switchKm: candidate.switchKm, highway: candidate.highway))
         }
@@ -3706,7 +3830,9 @@ enum KakaoRecommendedRoutePlanner {
         guard autoWaypoints.allSatisfy({ $0.branchHandoffCorridor?.isReadyForAutomaticHandoff == true }) else { return nil }
         // Partial-branch coverage is shown once as the concise note; detailed
         // counts stay in the diagnostic log.
-        let hint = RouteConfirmationCopy.switchHint(verifiedCount: autoWaypoints.count)
+        let autoSwitchAllowed = autoWaypoints.allSatisfy { $0.autoSwitchAllowed != false }
+        let hint = RouteConfirmationCopy.switchHint(verifiedCount: autoWaypoints.count,
+                                                    autoSwitchAllowed: autoSwitchAllowed)
         let combinedNote = note
         return RouteOption(
             id: priority,
@@ -3724,7 +3850,8 @@ enum KakaoRecommendedRoutePlanner {
             autoWaypointNote: combinedNote,
             perStopSwitchKm: perStopSwitchKm,
             tollFare: tollFare,
-            tollPreviewBasis: tollPreviewBasis)
+            tollPreviewBasis: tollPreviewBasis,
+            autoSwitchAllowed: autoSwitchAllowed)
     }
 
     /// 자동 경유지를 넣지 못했을 때 보여 줄 후보(초기 카카오 경로선 그대로, 경유지는 수동 경유지만).
@@ -3870,6 +3997,9 @@ enum KakaoRecommendedRoutePlanner {
         var branchRequirementIDs: [Int] = []
         var earlyHandoff: BranchHandoffCorridor? = nil
         var handoffLeadM: Double = 0
+        /// 0.8.59: via로만 승인된 핀은 네이버 단독 destination 교차검증까지 통과해야 true다.
+        /// false면 자동 전환 대신 전체 경유지 일괄 전송(수동)으로만 보낸다.
+        var autoSwitchAllowed: Bool = true
     }
 
     /// 도로 이름이 고속도로(고속화도로)인지. 일반 도로인 남부순환로는 고속도로가 아니다.
@@ -4881,7 +5011,8 @@ struct RouteCompareSheet: View {
     @ViewBuilder
     private func routeWarningBanner(_ option: KakaoRecommendedRoutePlanner.RouteOption) -> some View {
         if let text = RouteConfirmationCopy.warningBanner(autoWaypointsEmpty: option.autoWaypoints.isEmpty,
-                                                          note: option.autoWaypointNote) {
+                                                          note: option.autoWaypointNote,
+                                                          autoSwitchAllowed: option.autoSwitchAllowed) {
             Text(text)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(DriveTheme.orange)

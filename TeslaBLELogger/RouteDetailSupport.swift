@@ -510,6 +510,14 @@ enum RouteConfirmationCopy {
         "일반 1~2km·고속도로 2~5km 진입 검증 \(verifiedCount)곳"
     }
 
+    /// 0.8.59: via로만 승인되고 네이버 단독 destination 교차검증을 통과하지 못한 핀이
+    /// 포함될 때의 안내. 자동 전환 대신 전체 경유지 일괄 전송(수동)으로만 보낸다.
+    static let manualSwitchHint = "자동 전환 비활성 · 일괄 전송(수동)"
+
+    static func switchHint(verifiedCount: Int, autoSwitchAllowed: Bool) -> String {
+        autoSwitchAllowed ? switchHint(verifiedCount: verifiedCount) : manualSwitchHint
+    }
+
     /// Note attached to an option when not every branch could be verified.
     /// `extras` carries other caveats (e.g. free-route toll unconfirmed).
     static func note(incomplete: Bool, extras: [String] = []) -> String? {
@@ -552,7 +560,10 @@ enum RouteConfirmationCopy {
 
     /// Warning banner above the send button. nil when the pin detail line
     /// already carries the single partial-branch warning.
-    static func warningBanner(autoWaypointsEmpty: Bool, note: String?) -> String? {
+    static func warningBanner(autoWaypointsEmpty: Bool, note: String?, autoSwitchAllowed: Bool = true) -> String? {
+        if !autoWaypointsEmpty && !autoSwitchAllowed {
+            return "자동 전환 교차검증 미통과 핀 포함 · 일괄 전송(자동 전환 없음)"
+        }
         if autoWaypointsEmpty {
             return note == nil
                 ? "지도 경로는 일치했지만 차량의 경로는 보장하지 않아요."
@@ -611,10 +622,34 @@ struct RouteCandidateDiagnostics: Equatable {
     static let maxLocalBoundaryDetails = 2
     static let maxWholeRouteDetails = 2
 
+    // 0.8.59: strict destination 실패 뒤 via 직접 승인과 네이버 단독 destination 자동전환 교차검증.
+    var viaDirectAccepted = 0
+    var viaDirectDetails: [String] = []
+    var viaCrossCheckAttempts = 0
+    var viaCrossCheckAllowed = 0
+    var viaCrossCheckManual = 0
+    var viaCrossCheckDetails: [String] = []
+    static let maxViaDirectDetails = 2
+    static let maxViaCrossCheckDetails = 3
+
     mutating func recordLocalBoundary(_ text: String) {
         localBoundaryAccepted += 1
         if localBoundaryDetails.count < Self.maxLocalBoundaryDetails {
             localBoundaryDetails.append(text)
+        }
+    }
+
+    mutating func recordViaDirect(_ text: String) {
+        viaDirectAccepted += 1
+        if viaDirectDetails.count < Self.maxViaDirectDetails {
+            viaDirectDetails.append(text)
+        }
+    }
+
+    mutating func recordViaCrossCheck(allowed: Bool, detail: String) {
+        if allowed { viaCrossCheckAllowed += 1 } else { viaCrossCheckManual += 1 }
+        if viaCrossCheckDetails.count < Self.maxViaCrossCheckDetails {
+            viaCrossCheckDetails.append(detail)
         }
     }
 
@@ -657,10 +692,19 @@ struct RouteCandidateDiagnostics: Equatable {
         ]
         let details = standaloneDetailsSummary
         if !details.isEmpty { parts.append(details) }
-        parts.append("국소경계허용 \(localBoundaryAccepted)회 · 국소경계 via조회 \(viaCheckAttempts)회")
+        parts.append("국소경계허용 \(localBoundaryAccepted)회 · 국소경계 via조회 \(viaCheckAttempts)회 · via직접허용 \(viaDirectAccepted)회")
         if !localBoundaryDetails.isEmpty {
             parts.append("국소경계허용상세[\(localBoundaryDetails.count)]: "
                 + localBoundaryDetails.joined(separator: " / "))
+        }
+        if !viaDirectDetails.isEmpty {
+            parts.append("via직접허용상세[\(viaDirectDetails.count)]: "
+                + viaDirectDetails.joined(separator: " / "))
+        }
+        parts.append("자동전환교차검증 허용 \(viaCrossCheckAllowed)회 · 수동유지 \(viaCrossCheckManual)회 · 네이버교차조회 \(viaCrossCheckAttempts)회")
+        if !viaCrossCheckDetails.isEmpty {
+            parts.append("자동전환교차상세[\(viaCrossCheckDetails.count)]: "
+                + viaCrossCheckDetails.joined(separator: " / "))
         }
         if !wholeRouteMismatchDetails.isEmpty {
             parts.append(wholeRouteMismatchDetails.joined(separator: " / "))
@@ -1013,8 +1057,14 @@ struct StandaloneBoundaryPolicy {
     static let maxDirectionDeltaDegrees: Double = 45
     /// 끝점 직전 본선 최대 이탈(같은 본선 연속 확인).
     static let maxBodyDeviationM: Double = 15
-    /// 옵션당 `via` 보조 조회 최대 횟수.
-    static let maxViaAttempts: Int = 2
+    /// 0.8.59: 옵션당 `via` 보조 조회 최대 횟수. 핀 수 비례(핀 1곳 4회)로 올리되
+    /// 절대 상한은 10회다. 기존 `attempts + legAttempts + viaAttempts < providerBudget - 1`
+    /// 예산 가드(카카오 30)는 그대로 유지한다.
+    static let maxViaAttemptsLimit: Int = 10
+    static func viaAttemptCap(pinCount: Int) -> Int {
+        guard pinCount > 0 else { return 2 }
+        return min(maxViaAttemptsLimit, pinCount * 2 + 2)
+    }
 
     struct Snap: Equatable {
         let totalGapM: Double
@@ -1048,6 +1098,60 @@ struct StandaloneBoundaryPolicy {
             + "·길이=\(StandaloneFailureTally.meters(abs(snap.longitudinalM)))"
             + "·\(direction)·본선이탈=\(StandaloneFailureTally.meters(snap.bodyMaxDeviationM))"
             + "·via확인·간선=\(min(max(touchingPins, 0), 2)))"
+    }
+
+    /// 0.8.59: 국소 경계를 통과하지 못했지만 `via` 접근 검증으로 승인된 핀 도착 간선의
+    /// 비식별 수치 로그. 기존 `국소경계허용`과 구분되게 `via직접허용`으로 남긴다.
+    static func viaDirectDetail(snap: Snap?, touchingPins: Int) -> String {
+        let gap = snap.map { StandaloneFailureTally.meters($0.totalGapM) } ?? "?"
+        let direction: String
+        if let delta = snap?.directionDeltaDegrees, delta.isFinite {
+            direction = "\(delta <= maxDirectionDeltaDegrees ? "일치" : "불일치")(\(Int(delta.rounded()))°)"
+        } else {
+            direction = "미확인"
+        }
+        return "via직접허용(도착점차=\(gap)·방향=\(direction)·via확인·간선=\(min(max(touchingPins, 0), 2)))"
+    }
+}
+
+/// 0.8.59: 카카오 `via`로만 승인된 핀의 자동 전환(단일 destination) 안전 정책.
+/// 자동 전환 ON은 현재 핀 하나를 차량 `destination`(`sendDestination`)으로 보내므로,
+/// 같은 핀을 네이버 단독 `destination`으로 교차 검증해 같은 본선·방향(≤45°)·전환 거리
+/// (조기 진입 여유)까지 확인된 경우에만 자동 전환을 허용한다.
+/// 미통과·미응답·네이버 키 없음은 수동 유지(전체 경유지 일괄 전송)로 두고 이유를 남긴다.
+struct ViaAutoSwitchPolicy {
+    enum Decision: Equatable {
+        case allowed
+        case manual(reason: String)
+
+        var isAllowed: Bool { self == .allowed }
+    }
+
+    static let directionLimitDegrees: Double = 45
+    static let pinToleranceLimitM: Double = 40
+
+    /// `via` 확인과 같은 핀 투영 허용 거리(최대 40m, 핀 분기 반경으로 더 좁힘).
+    static func pinToleranceM(branchRadiusM: Double) -> Double {
+        min(pinToleranceLimitM, branchRadiusM)
+    }
+
+    static func decision(naverKeyAvailable: Bool, responseReceived: Bool,
+                         sameMainlineAndDirection: Bool, switchLeadValid: Bool) -> Decision {
+        guard naverKeyAvailable else { return .manual(reason: "네이버 키 없음") }
+        guard responseReceived else { return .manual(reason: "네이버 교차검증 미응답") }
+        guard sameMainlineAndDirection else { return .manual(reason: "네이버 교차검증 불일치") }
+        guard switchLeadValid else { return .manual(reason: "네이버 전환거리 미충족") }
+        return .allowed
+    }
+
+    static func detail(_ decision: Decision, touchingPins: Int) -> String {
+        let edge = min(max(touchingPins, 0), 2)
+        switch decision {
+        case .allowed:
+            return "자동전환교차검증 허용(네이버 같은 본선·방향≤\(Int(directionLimitDegrees))°·전환거리 확인·간선=\(edge))"
+        case .manual(let reason):
+            return "자동전환 수동유지(\(reason)·간선=\(edge))"
+        }
     }
 }
 

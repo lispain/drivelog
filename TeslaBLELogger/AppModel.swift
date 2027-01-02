@@ -1857,10 +1857,15 @@ final class AppModel: ObservableObject {
         dismissNaviPickedVehicleState()
         // New routes cannot silently transmit unverifiable generated pins.
         // Existing active/restored routes keep their explicit manual controls.
+        // 0.8.59: `via`로만 승인된 핀(autoSwitchAllowed == false)은 자동 전환(단일
+        // destination 전송)에 쓰지 않고 수동 전체 전송(sendDestinations 일괄 전송)으로만
+        // 보낸다. 자동 전환 ON으로는 보내지 않는다.
         if waypoints.contains(where: { stop in
             guard stop.isAutoRouteWaypoint == true else { return false }
-            guard autoSwitch, let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
+            guard let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
                   corridor.matchesPin(lat: stop.place.latitude, lon: stop.place.longitude) else { return true }
+            let manualOnly = stop.autoSwitchAllowed == false
+            if autoSwitch { return manualOnly }
             return false
         }) {
             destinationStatus = "자동 경유지를 다시 확인해 주세요. 미검증 지점은 전송하지 않았어요."
@@ -1990,6 +1995,8 @@ final class AppModel: ObservableObject {
               routeStops.indices.contains(routeIndex) else { return nil }
         let stop = routeStops[routeIndex]
         guard stop.isAutoRouteWaypoint == true, routeRestFacilities[stop.id] == nil else { return nil }
+        // 0.8.59: via로만 승인된 핀은 자동 전환을 쓰지 않는다(수동 유지).
+        if stop.autoSwitchAllowed == false { return "자동 전환 비활성 · 수동 전환" }
         guard let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
               let minimum = corridor.minimumAheadM,
               corridor.matchesPin(lat: stop.place.latitude, lon: stop.place.longitude),
@@ -2014,6 +2021,7 @@ final class AppModel: ObservableObject {
         guard routeStops.indices.contains(index), routeAutoSwitch else { return "일괄 전송" }
         let stop = routeStops[index]
         if stop.isAutoRouteWaypoint == true {
+            if stop.autoSwitchAllowed == false { return "자동 전환 비활성 · 수동 전환" }
             if index == routeIndex, let warning = activeAutoHandoffWarning { return warning }
             if let corridor = stop.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
                let minimum = corridor.minimumAheadM, let maximum = corridor.policyMaximumM {
@@ -2509,6 +2517,13 @@ final class AppModel: ObservableObject {
                 }
                 appendLog("진단: 자동 핀 증거 · 출처=\(source) · GPS나이=\(number(now.timeIntervalSince(location.timestamp)))초 · SDK수신나이=\(number(roadEvidence?.receiptAge))초 · SDK수신-GPS시각=\(number(roadEvidence?.receiptOffset))초 · SDK거리=\(number(roadEvidence?.distance))m · 판정=\(branchHandoffReason)")
             }
+        }
+        // 0.8.59: via로만 승인돼 네이버 단독 destination 교차검증을 통과하지 못한 핀은
+        // 자동 전환(단일 destination 전송)을 쓰지 않는다(수동 유지).
+        guard current.autoSwitchAllowed != false else {
+            branchHandoffReason = "자동 전환 비활성 · 수동 전환"
+            branchHandoffTracker.invalidate(fixTimestamp: location.timestamp, now: now)
+            return false
         }
         guard let corridor = current.branchHandoffCorridor, corridor.isReadyForAutomaticHandoff,
               let minimum = corridor.minimumAheadM, let maximum = corridor.policyMaximumM,
