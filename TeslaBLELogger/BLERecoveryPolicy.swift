@@ -2,6 +2,54 @@ import Foundation
 
 /// Small, deterministic recovery policy for the serial telemetry loop. No extra vehicle commands.
 struct BLERecoveryPolicy {
+    /// Vehicle data read categories. `DriveState` is always scheduled first.
+    enum ReadCategory: String, Equatable {
+        case drive = "DriveState"
+        case charge = "ChargeState"
+        case location = "LocationState"
+        case probe = "Probe"
+    }
+
+    /// One turn's read plan: `DriveState` first, then at most one auxiliary
+    /// category, oldest overdue first so charge and location are scheduled
+    /// fairly without starving either.
+    static func turnReadPlan(chargeDue: Bool, locationDue: Bool,
+                             chargeAge: TimeInterval, locationAge: TimeInterval) -> [ReadCategory] {
+        var plan: [ReadCategory] = [.drive]
+        guard chargeDue || locationDue else { return plan }
+        if chargeDue, locationDue {
+            plan.append(chargeAge >= locationAge ? .charge : .location)
+        } else {
+            plan.append(chargeDue ? .charge : .location)
+        }
+        return plan
+    }
+
+    /// A single timeout gets one immediate DriveState retry on the same
+    /// session; repeated consecutive failures keep the normal backoff and
+    /// session recovery.
+    static func immediateDriveRetry(isTimeout: Bool, consecutiveTimeouts: Int) -> Bool {
+        isTimeout && consecutiveTimeouts == 1
+    }
+
+    /// Single in-flight serialization gate for vehicle data reads. Attempts
+    /// while a request is in flight are counted and suppressed instead of
+    /// overlapping.
+    struct ReadGate {
+        private(set) var inFlight: ReadCategory?
+        private(set) var suppressed = 0
+
+        mutating func begin(_ category: ReadCategory) -> Bool {
+            guard inFlight == nil else { suppressed += 1; return false }
+            inFlight = category
+            return true
+        }
+
+        mutating func end(_ category: ReadCategory) {
+            if inFlight == category { inFlight = nil }
+        }
+    }
+
     static func failureLimit(hadDriveSample: Bool, driving: Bool) -> Int {
         hadDriveSample && driving ? 3 : 5
     }
@@ -69,9 +117,12 @@ struct BLERecoveryPolicy {
             timeout = min(4, max(target, timeout - 0.1))
         }
 
-        mutating func failed(isTimeout: Bool) {
+        mutating func failed(isTimeout: Bool, consecutiveFailures: Int = 1) {
             recent.removeAll(keepingCapacity: true)
-            timeout = isTimeout ? min(4, max(2.5, timeout + 0.5)) : max(2.5, timeout)
+            // A single timeout does not widen the deadline; only repeated
+            // consecutive failures expand the backoff.
+            guard consecutiveFailures >= 2, isTimeout else { return }
+            timeout = min(4, max(2.5, timeout + 0.5))
         }
     }
 }

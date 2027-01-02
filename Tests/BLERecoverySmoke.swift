@@ -64,18 +64,49 @@ struct BLERecoverySmoke {
         precondition(timing.timeout == 2.5)
         for _ in 0..<12 { timing.succeeded(seconds: 0.5, driving: true) }
         precondition(abs(timing.timeout - 2.0) < 0.0001)
-        timing.failed(isTimeout: true)
+        // A single timeout keeps the deadline; only consecutive failures widen it.
+        timing.failed(isTimeout: true, consecutiveFailures: 1)
+        precondition(abs(timing.timeout - 2.0) < 0.0001)
+        timing.failed(isTimeout: true, consecutiveFailures: 2)
         precondition(timing.timeout == 2.5)
+        timing.failed(isTimeout: true, consecutiveFailures: 3)
+        precondition(timing.timeout == 3.0)
         for _ in 0..<5 { timing.succeeded(seconds: 0.5, driving: true) }
-        precondition(timing.timeout == 2.5)
+        precondition(abs(timing.timeout - 2.5) < 0.0001)
         // Slower successful replies immediately restore generous deadlines; clamp at four seconds.
         timing.succeeded(seconds: 1.5, driving: true)
         precondition(timing.timeout == 3.5)
-        timing.failed(isTimeout: true)
-        timing.failed(isTimeout: true)
+        timing.failed(isTimeout: true, consecutiveFailures: 2)
+        precondition(timing.timeout == 4)
+        timing.failed(isTimeout: true, consecutiveFailures: 3)
         precondition(timing.timeout == 4)
         for _ in 0..<30 { timing.succeeded(seconds: 0.5, driving: false) }
         precondition(timing.timeout == 2.5)
+        // DriveState stays first; charge/location alternate by oldest overdue.
+        precondition(BLERecoveryPolicy.turnReadPlan(chargeDue: false, locationDue: false,
+            chargeAge: 0, locationAge: 0) == [.drive])
+        precondition(BLERecoveryPolicy.turnReadPlan(chargeDue: true, locationDue: true,
+            chargeAge: 20, locationAge: 10) == [.drive, .charge])
+        precondition(BLERecoveryPolicy.turnReadPlan(chargeDue: true, locationDue: true,
+            chargeAge: 10, locationAge: 20) == [.drive, .location])
+        precondition(BLERecoveryPolicy.turnReadPlan(chargeDue: false, locationDue: true,
+            chargeAge: 0, locationAge: 30) == [.drive, .location])
+        precondition(BLERecoveryPolicy.turnReadPlan(chargeDue: true, locationDue: false,
+            chargeAge: 30, locationAge: 0) == [.drive, .charge])
+        // One immediate DriveState retry per single timeout; repeated timeouts back off.
+        precondition(BLERecoveryPolicy.immediateDriveRetry(isTimeout: true, consecutiveTimeouts: 1))
+        precondition(!BLERecoveryPolicy.immediateDriveRetry(isTimeout: true, consecutiveTimeouts: 2))
+        precondition(!BLERecoveryPolicy.immediateDriveRetry(isTimeout: false, consecutiveTimeouts: 1))
+        // Single in-flight serialization: a second request is suppressed, not overlapped.
+        var gate = BLERecoveryPolicy.ReadGate()
+        precondition(gate.begin(.drive) && gate.inFlight == .drive)
+        precondition(!gate.begin(.charge) && gate.suppressed == 1 && gate.inFlight == .drive)
+        gate.end(.charge)
+        precondition(gate.inFlight == .drive, "Wrong category must not release the slot")
+        gate.end(.drive)
+        precondition(gate.inFlight == nil && gate.begin(.charge) && gate.inFlight == .charge)
+        gate.end(.charge)
+        precondition(gate.inFlight == nil)
         print("BLE framer and bounded recovery policies OK")
     }
 }

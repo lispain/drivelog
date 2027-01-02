@@ -813,12 +813,17 @@ struct SettingsView: View {
                 if fsdPresentation.lastStatistics != nil || fsdPresentation.lastObservation != nil {
                     DisclosureGroup("FSD 차량 통계 (실험)") {
                         VStack(alignment: .leading, spacing: 6) {
-                            switch fsdPresentation.status {
+                            switch fsdPresentation.display {
                             case .active:
                                 Text("FSD 관측: 활성").foregroundStyle(DriveTheme.green)
                             case .inactive:
                                 Text("FSD 관측: 비활성")
-                            case .unknown:
+                            case .updating(let previousActive):
+                                Text("FSD 관측: \(previousActive ? "활성" : "비활성") · 갱신 중")
+                                    .foregroundStyle(DriveTheme.textSecondary)
+                            case .connectionCheckRequired:
+                                Text("FSD 상태: 연결 확인 필요").foregroundStyle(DriveTheme.orange)
+                            case .none:
                                 Text("FSD 현재 상태: 미확인").foregroundStyle(DriveTheme.orange)
                                 if let last = fsdPresentation.lastObservation {
                                     Text("마지막 D단 관측: " + (last.active ? "활성" : "비활성")

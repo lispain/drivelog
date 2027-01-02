@@ -142,8 +142,29 @@ struct FSDStatisticsObservation: Equatable {
     let date: Date
 }
 
+/// What the screen may show for FSD. Internal freshness (`FSDAssistanceStatus`)
+/// stays at the strict 3-second rule for statistics and automatic decisions.
+enum FSDAssistanceDisplay: Equatable {
+    case none
+    /// Fresh, confirmed response from the vehicle.
+    case active
+    case inactive
+    /// Observation gap up to 8 seconds: keep the previous label muted as `갱신 중`.
+    case updating(previousActive: Bool)
+    /// No fresh sample for more than 8 seconds: `연결 확인 필요`, never `비활성`.
+    case connectionCheckRequired
+}
+
+/// Dashboard badge presentation. Green is reserved for a confirmed active sample.
+enum FSDAssistanceBadgeState: Equatable {
+    case confirmedActive
+    case updating
+    case connectionCheckRequired
+}
+
 struct FSDAssistancePresentation: Equatable {
     var status: FSDAssistanceStatus = .unknown
+    var display: FSDAssistanceDisplay = .none
     var lastObservation: FSDAssistanceObservation?
     var lastStatistics: FSDStatisticsObservation?
     var statisticsFresh = false
@@ -151,17 +172,31 @@ struct FSDAssistancePresentation: Equatable {
     var hasRecentUnknown = false
     var showsLastActiveBadge = false
 
-    var showsBadge: Bool { status == .active || showsLastActiveBadge }
+    /// Badge drawn on the dashboard. nil keeps the gear row visible (no badge).
+    var badge: FSDAssistanceBadgeState? {
+        switch display {
+        case .active: return .confirmedActive
+        case .updating(let previousActive): return previousActive ? .updating : nil
+        case .connectionCheckRequired: return showsLastActiveBadge ? .connectionCheckRequired : nil
+        case .inactive, .none: return nil
+        }
+    }
+    var showsBadge: Bool { badge != nil }
 }
 
 /// Keep last telemetry for display only, separate from current confirmed mode and
 /// accounting. A missing field, failed poll or new session cannot reuse cached active.
 struct FSDAssistanceTracker {
     static let maximumAge: TimeInterval = 3
+    /// Display-only grace. Internal freshness stays at `maximumAge`; the
+    /// screen keeps the previous label muted for this long and then asks for
+    /// a connection check instead of turning inactive.
+    static let displayGrace: TimeInterval = 8
     private(set) var lastObservation: FSDAssistanceObservation?
     private(set) var lastStatistics: FSDStatisticsObservation?
     private var currentObservation: FSDAssistanceObservation?
     private var lastActiveBadgeEligible = false
+    private var lastExplicitInactiveDate: Date?
     private var currentStatisticsDate: Date?
     private var lastGear: Gear = .unknown
     private var lastGearDate: Date?
@@ -186,7 +221,10 @@ struct FSDAssistanceTracker {
         // A fresh explicit false is sufficient to retire the historical active
         // badge, even if the gear field itself is missing. Do not classify it
         // as a current D-gear observation unless the existing checks pass.
-        if sample.fsd?.active == false { lastActiveBadgeEligible = false }
+        if sample.fsd?.active == false {
+            lastActiveBadgeEligible = false
+            lastExplicitInactiveDate = sample.date
+        }
         if let fsd = sample.fsd, fsd.hasStatistics {
             lastStatistics = FSDStatisticsObservation(value: fsd, date: sample.date)
             currentStatisticsDate = sample.date
@@ -231,6 +269,29 @@ struct FSDAssistanceTracker {
         } ?? false
         result.showsLastActiveBadge = result.hasRecentUnknown &&
             lastActiveBadgeEligible && recentActiveObservation
+        // Screen display only: a real inactive response shows immediately, an
+        // observation gap keeps the previous label muted for up to 8 seconds
+        // and then shows `연결 확인 필요` instead of turning inactive.
+        switch result.status {
+        case .active: result.display = .active
+        case .inactive: result.display = .inactive
+        case .unknown:
+            if let last = lastObservation, lastGear == .drive, lastGearDate != nil {
+                let age = now.timeIntervalSince(last.date)
+                if last.active, !lastActiveBadgeEligible {
+                    // Explicit inactive without a fresh gear field, or a non-D
+                    // sample, retires the historical active display at once.
+                    let retiredAt = lastExplicitInactiveDate.flatMap { $0 > last.date ? $0 : nil } ?? last.date
+                    let retiredAge = now.timeIntervalSince(retiredAt)
+                    result.display = retiredAge >= 0 && retiredAge <= Self.displayGrace
+                        ? .inactive : .connectionCheckRequired
+                } else if age >= 0, age <= Self.displayGrace {
+                    result.display = .updating(previousActive: last.active)
+                } else if age > Self.displayGrace {
+                    result.display = .connectionCheckRequired
+                }
+            }
+        }
         return result
     }
 }

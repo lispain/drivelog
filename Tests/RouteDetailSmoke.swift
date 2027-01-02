@@ -166,6 +166,48 @@ struct RouteDetailSmoke {
         precondition(queue(true,true,false,false,false,false,false,false,false,true) == .init(showsRoute: false, allowsAutomation: true),
             "Confirmed real rest visit can hand off without resurrecting held dashboard")
         precondition(queue(true,true,false,true,false,false,false,false,false,true) == .init(showsRoute: false, allowsAutomation: false))
+        // Normal auto-routing caption; only real holds keep the safe-stop warning.
+        precondition(AutoRouteStatusText.label(handoffWarning: nil, activeAutoRoutingPin: true, autoSwitch: true) == "자동 전환 대기")
+        precondition(AutoRouteStatusText.label(handoffWarning: "자동 전환 보류 · 핀 잔류 가능", activeAutoRoutingPin: true, autoSwitch: true) == "안전하게 정차 후 전환")
+        precondition(AutoRouteStatusText.label(handoffWarning: nil, activeAutoRoutingPin: false, autoSwitch: true) == "자동 전환")
+        precondition(AutoRouteStatusText.label(handoffWarning: nil, activeAutoRoutingPin: false, autoSwitch: false) == "일괄 전송")
+        // Kakao confirmation warning is one concise line; counts stay in diagnostics.
+        let partialNote = RouteConfirmationCopy.note(incomplete: true)
+        precondition(partialNote == "일부 분기 미검증 · 차량 경로가 다를 수 있음")
+        precondition(!(partialNote ?? "").contains("제외") && !(partialNote ?? "").contains("단독"))
+        precondition(RouteConfirmationCopy.note(incomplete: false) == nil)
+        precondition(RouteConfirmationCopy.note(incomplete: true, extras: ["무료 경로 미확인"])
+            == "일부 분기 미검증 · 차량 경로가 다를 수 있음 · 무료 경로 미확인")
+        let hint = RouteConfirmationCopy.switchHint(verifiedCount: 1)
+        precondition(hint == "일반 1~2km·고속도로 2~5km 진입 검증 1곳")
+        precondition(!hint.contains("일부 분기"))
+        let pinLine = RouteConfirmationCopy.pinLine(autoWaypointCount: 1, switchHint: hint,
+            note: partialNote, manualWaypointsEmpty: true)
+        precondition(pinLine == "주황 핀: 자동 경유지 1곳 · 일반 1~2km·고속도로 2~5km 진입 검증 1곳", "Pin facts do not repeat the warning")
+        let detail = RouteConfirmationCopy.pinDetail(autoWaypointsEmpty: false, note: partialNote)
+        let banner = RouteConfirmationCopy.warningBanner(autoWaypointsEmpty: false, note: partialNote)
+        precondition(detail == "일부 분기 미검증 · 차량 경로가 다를 수 있음" && banner == nil,
+                     "Warning appears exactly once, not stacked in pin/subtitle/banner")
+        precondition(!pinLine.contains("미검증") && !(detail ?? "").contains("일부 분기 제외"))
+        precondition(RouteConfirmationCopy.warningBanner(autoWaypointsEmpty: false, note: nil) != nil)
+        // Candidate generation vs verification exclusion counters stay separate.
+        var diag = RouteCandidateDiagnostics()
+        diag.divergenceWindows = 3
+        diag.unresolvedAlternatives = 1
+        diag.highwayProtectionWindows = 2
+        diag.pooledCandidates = 12
+        diag.selectedCandidates = 3
+        diag.generationDroppedCorridor = 1
+        diag.geometryExcluded = 1
+        diag.legMismatch = 2
+        diag.legUnverified = 1
+        diag.legSkippedAfterReject = 2
+        diag.legQueries = 3
+        precondition(diag.generationSummary.contains("후보생성:") && !diag.generationSummary.contains("검증제외:"))
+        precondition(diag.verificationSummary.contains("검증제외:") && !diag.verificationSummary.contains("후보생성:"))
+        precondition(diag.verificationSummary.contains("단독 불일치 2곳") && diag.verificationSummary.contains("단독 미확인 1곳"))
+        precondition(diag.verificationSummary.contains("건너뛴 구간 2개"))
+        precondition(diag.summary.contains(diag.generationSummary) && diag.summary.contains(diag.verificationSummary))
         print("Route detail smoke tests passed")
     }
 }

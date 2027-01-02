@@ -31,9 +31,19 @@ final class AppModel: ObservableObject {
     private var fsdGapStartedAt: Date?
     private var fsdGapNoticeSent = false
     private var lastFSDGapLogAt: Date?
+    private var fsdConnectionCheckLogged = false
 
     private func refreshAssistedDriving(now: Date = Date()) {
         let next = fsdTracker.presentation(now: now, logging: isLogging)
+        if case .connectionCheckRequired = next.display {
+            if !fsdConnectionCheckLogged {
+                fsdConnectionCheckLogged = true
+                let gap = next.lastObservation.map { Int(max(0, now.timeIntervalSince($0.date))) } ?? 0
+                appendLog("진단: FSD 표시 연결 확인 필요 · 관측 공백 \(gap)초 · 비활성으로 처리하지 않음")
+            }
+        } else {
+            fsdConnectionCheckLogged = false
+        }
         if next.hasRecentUnknown {
             if fsdGapStartedAt == nil {
                 fsdGapStartedAt = next.lastObservation?.date ?? now
@@ -1458,6 +1468,7 @@ final class AppModel: ObservableObject {
         fsdTracker = FSDAssistanceTracker()
         fsdGapStartedAt = nil
         fsdGapNoticeSent = false
+        fsdConnectionCheckLogged = false
         lastFSDGapLogAt = nil
         refreshAssistedDriving()
         startLiveTicker()
@@ -1492,6 +1503,7 @@ final class AppModel: ObservableObject {
         fsdTracker = FSDAssistanceTracker()
         fsdGapStartedAt = nil
         fsdGapNoticeSent = false
+        fsdConnectionCheckLogged = false
         refreshAssistedDriving()
         setBLESampleFresh(false, continuity: false)
         refreshVehicleInfoVisibility(continuity: false)

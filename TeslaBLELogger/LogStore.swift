@@ -7,6 +7,8 @@ final class LogStore {
     private var probeLines: [String] = []
     private static let probeCapacity = 6000
     private static let probeMarker = "] " + BLEFieldProbe.prefix
+    // Per-request BLE latency/timeout log shares the separate BLE bucket.
+    private static let requestMarker = "] [BLE 요청] "
     private let fileURL: URL
     private let stateLock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.lispain.teslablelogger.logstore.io", qos: .utility)
@@ -33,8 +35,8 @@ final class LogStore {
         if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
             let original = text.split(separator: "\n").map(String.init)
             let saved = LogPrivacy.redactStoredText(text)
-            lines = Array(saved.filter { !$0.contains(Self.probeMarker) }.suffix(300))
-            probeLines = Array(saved.filter { $0.contains(Self.probeMarker) }.suffix(Self.probeCapacity))
+            lines = Array(saved.filter { !$0.contains(Self.probeMarker) && !$0.contains(Self.requestMarker) }.suffix(300))
+            probeLines = Array(saved.filter { $0.contains(Self.probeMarker) || $0.contains(Self.requestMarker) }.suffix(Self.probeCapacity))
             if saved != original { rewriteSanitizedSnapshot(lines + probeLines) }
         }
     }
@@ -58,7 +60,7 @@ final class LogStore {
         stateLock.lock()
         let now = Date()
         let message = LogPrivacy.redact(message)
-        if message.hasPrefix(BLEFieldProbe.prefix) {
+        if message.hasPrefix(BLEFieldProbe.prefix) || message.hasPrefix("[BLE 요청] ") {
             let line = "[\(probeFormatter.string(from: now))] \(message)"
             probeLines.append(line)
             if probeLines.count > Self.probeCapacity {

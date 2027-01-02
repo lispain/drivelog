@@ -462,3 +462,120 @@ enum FinalETASupport {
         return nil
     }
 }
+
+/// Status caption on the active route-plan card (0.8.51).
+/// Normal cruising with an automatic pin shows `자동 전환 대기`; only an actual
+/// hold/failure warning shows the safe-stop caption with its reason.
+enum AutoRouteStatusText {
+    static let waiting = "자동 전환 대기"
+    static let autoSwitchLabel = "자동 전환"
+    static let batchSendLabel = "일괄 전송"
+    static let safeStopLabel = "안전하게 정차 후 전환"
+
+    static func label(handoffWarning: String?, activeAutoRoutingPin: Bool, autoSwitch: Bool) -> String {
+        if let handoffWarning, !handoffWarning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return safeStopLabel
+        }
+        if activeAutoRoutingPin { return waiting }
+        return autoSwitch ? autoSwitchLabel : batchSendLabel
+    }
+}
+
+/// User-facing copy for the route confirmation popup (0.8.51). Redundant
+/// warnings about unverified branches collapse into one concise line; detailed
+/// counts stay in diagnostics (`RouteCandidateDiagnostics`).
+enum RouteConfirmationCopy {
+    static let partialBranchWarning = "일부 분기 미검증 · 차량 경로가 다를 수 있음"
+
+    /// Automatic-switch hint after the pin count. Distance criteria only; the
+    /// partial-branch coverage state is shown once as `partialBranchWarning`.
+    static func switchHint(verifiedCount: Int) -> String {
+        "일반 1~2km·고속도로 2~5km 진입 검증 \(verifiedCount)곳"
+    }
+
+    /// Note attached to an option when not every branch could be verified.
+    /// `extras` carries other caveats (e.g. free-route toll unconfirmed).
+    static func note(incomplete: Bool, extras: [String] = []) -> String? {
+        var parts: [String] = []
+        if incomplete { parts.append(partialBranchWarning) }
+        for extra in extras where !extra.isEmpty && !parts.contains(extra) { parts.append(extra) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func containsPartialWarning(_ note: String?) -> Bool {
+        note?.contains(partialBranchWarning) ?? false
+    }
+
+    /// Orange pin row text. When the option carries the unified partial-branch
+    /// warning it is not repeated inside the pin facts; it is the single detail
+    /// line below instead.
+    static func pinLine(autoWaypointCount: Int, switchHint: String, note: String?,
+                        manualWaypointsEmpty: Bool) -> String {
+        if autoWaypointCount == 0 {
+            let remaining = manualWaypointsEmpty ? "목적지만 전송" : "수동 경유지만 전송"
+            return "주황 핀: 자동 경유지 없음 · \(note ?? "지도 경로 대조 통과") · \(remaining)"
+        }
+        let hint = switchHint.isEmpty ? "" : " · \(switchHint)"
+        let visibleNote = containsPartialWarning(note) ? nil : note
+        let suffix = visibleNote.map { " · " + $0 } ?? ""
+        return "주황 핀: 자동 경유지 \(autoWaypointCount)곳\(hint)\(suffix)"
+    }
+
+    /// Secondary line under the pin row. For a partially verified option this
+    /// is the single user-facing warning line; the old duplicate sentences are
+    /// no longer shown.
+    static func pinDetail(autoWaypointsEmpty: Bool, note: String?) -> String? {
+        if autoWaypointsEmpty {
+            return note == nil
+                ? "지도 경로가 자동 경유지 없이도 일치했어요. 차량의 실제 경로는 다를 수 있어요."
+                : "자동 경유지 없이 전송해요. 차량이 선택 경로를 따를지는 확인되지 않았어요."
+        }
+        return note == nil ? "경유지 지정이 잘못됐을 수 있으니 지도에서 경로를 확인한 뒤 전송해 주세요." : note
+    }
+
+    /// Warning banner above the send button. nil when the pin detail line
+    /// already carries the single partial-branch warning.
+    static func warningBanner(autoWaypointsEmpty: Bool, note: String?) -> String? {
+        if autoWaypointsEmpty {
+            return note == nil
+                ? "지도 경로는 일치했지만 차량의 경로는 보장하지 않아요."
+                : "⚠️ 자동 경유지 없이 전송하며 차량이 다른 경로를 선택할 수 있어요."
+        }
+        if containsPartialWarning(note) { return nil }
+        return note != nil
+            ? "⚠️ 미검증 지점은 자동 경유지로 추가하지 않았어요. 차량이 다른 경로를 선택할 수 있습니다."
+            : "자동 전환은 실제 주행 중 위치·진입 방향·차량 목적지가 확인될 때만 이루어져요. 차량 경로와 자동 전환을 보장하지는 않아요."
+    }
+}
+
+/// Diagnostic counters for automatic waypoint planning (0.8.51). Candidate
+/// generation is kept separate from verification exclusions, and standalone
+/// leg mismatch is kept separate from unverified/untested legs.
+struct RouteCandidateDiagnostics: Equatable {
+    // Candidate generation (before any route re-verification).
+    var divergenceWindows = 0
+    var unresolvedAlternatives = 0
+    var highwayProtectionWindows = 0
+    var pooledCandidates = 0
+    var selectedCandidates = 0
+    var generationDroppedCorridor = 0
+
+    // Verification exclusions.
+    var geometryExcluded = 0
+    var legMismatch = 0
+    var legUnverified = 0
+    var legSkippedAfterReject = 0
+    var legQueries = 0
+    var shapeOrTimeMismatches = 0
+    var fullRouteRejections = 0
+
+    var generationSummary: String {
+        "후보생성: 분기구간 \(divergenceWindows)개(미분기 대안 \(unresolvedAlternatives)) · 고속보호 \(highwayProtectionWindows)구간 · 후보점 \(pooledCandidates)개 → 선택 \(selectedCandidates)곳 · 조기전환 구간 미충족 제외 \(generationDroppedCorridor)곳"
+    }
+
+    var verificationSummary: String {
+        "검증제외: 기하 제외 \(geometryExcluded)곳 · 단독 불일치 \(legMismatch)곳 / 단독 미확인 \(legUnverified)곳 · 제외된 핀 이후 건너뛴 구간 \(legSkippedAfterReject)개 · 단독 조회 \(legQueries)회 · 전체 경로 형태/시간 불일치 \(shapeOrTimeMismatches)회 · 재경로 실패 \(fullRouteRejections)회"
+    }
+
+    var summary: String { generationSummary + " · " + verificationSummary }
+}

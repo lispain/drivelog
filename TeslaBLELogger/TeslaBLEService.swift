@@ -316,6 +316,11 @@ final class TeslaBLEService {
                 plainReplies = 0
                 driveSuccesses = 0
                 driveFailures = 0
+                priorityRetrySuccesses = 0
+                priorityRetryFailures = 0
+                suppressedDuplicateRequests = 0
+                fieldCompareGapCount = 0
+                driveTimeoutStreak = 0
                 lastPollSummaryAt = Date()
 
                 var failures = 0
@@ -656,6 +661,13 @@ final class TeslaBLEService {
     private var driveFailures = 0
     private var lastPollSummaryAt = Date()
     private var lastCompressionRequested: Bool?
+    /// Single in-flight gate for vehicle data reads (0.8.51).
+    private var readGate = BLERecoveryPolicy.ReadGate()
+    private var suppressedDuplicateRequests = 0
+    private var priorityRetrySuccesses = 0
+    private var priorityRetryFailures = 0
+    private var driveTimeoutStreak = 0
+    private var fieldCompareGapCount = 0
 
     private var compressionEnabled: Bool {
         UserDefaults.standard.object(forKey: "bleTelemetryCompression") as? Bool ?? true
@@ -667,16 +679,19 @@ final class TeslaBLEService {
               force || now.timeIntervalSince(lastPollSummaryAt) >= 30 else { return }
         let label = force ? "세션 복구 직전" : "30초"
         let avg = driveSuccesses > 0 ? driveResponseSeconds / Double(driveSuccesses) : 0
-        log("진단: BLE \(label) · 주행 성공 \(driveSuccesses) / 실패 \(driveFailures) · zlib \(compressedReplies) / 일반 \(plainReplies) · 주행 timeout \(String(format: "%.1f", driveTimeout))초 · 응답 평균/최대 \(String(format: "%.2f", avg))/\(String(format: "%.2f", driveResponseMax))초 · timeout 횟수 \(driveTimeouts)")
+        log("진단: BLE \(label) · 요청 성공 \(driveSuccesses) / 실패 \(driveFailures)(timeout \(driveTimeouts)) · 응답 평균/최대 \(String(format: "%.2f", avg))/\(String(format: "%.2f", driveResponseMax))초 · 우선 재시도 성공 \(priorityRetrySuccesses) / 실패 \(priorityRetryFailures) · 중복 억제 \(suppressedDuplicateRequests)회 · zlib \(compressedReplies) / 일반 \(plainReplies) · 주행 timeout \(String(format: "%.1f", driveTimeout))초 · 탐색 필드 비교 불가 \(fieldCompareGapCount)건(BLE 요청 실패 아님)")
         driveSuccesses = 0; driveFailures = 0
         compressedReplies = 0; plainReplies = 0
         driveResponseSeconds = 0; driveResponseMax = 0; driveTimeouts = 0
+        priorityRetrySuccesses = 0; priorityRetryFailures = 0
+        suppressedDuplicateRequests = 0; fieldCompareGapCount = 0
         lastPollSummaryAt = now
     }
 
     /// Read drive data first. A secondary category can never masquerade as a fresh driving sample.
+    /// A single timeout gets one immediate DriveState retry on the same session,
+    /// without tearing down the connection or widening the deadline.
     private func fetchDrive(_ vehicle: TeslaVehicle) async throws -> (data: CarServer_VehicleData, driveStateFresh: Bool) {
-        let now = Date()
         let enabled = compressionEnabled
         if lastCompressionRequested != enabled {
             lastCompressionRequested = enabled
@@ -685,63 +700,86 @@ final class TeslaBLEService {
             verifiedCompression = false
             log("진단: BLE zlib 압축 요청 \(enabled ? "ON" : "OFF")")
         }
-        let compress = enabled && now >= compressionRetryAt
-        let started = ProcessInfo.processInfo.systemUptime
-        do {
-            let reply = try await vehicleData(vehicle, charge: false, drive: true, location: false,
-                                             compress: compress, timeout: driveTimeout)
-            var data = reply.data
-            // From a recent, successful auxiliary query only; never re-use old coordinates.
-            if hasCachedChargeState { data.chargeState = cachedChargeState }
-            selectedLocationDate = data.hasLocationState ? Date() : nil
-            if let pendingLocation, Date().timeIntervalSince(pendingLocation.date) < 2.5 {
-                data.locationState = pendingLocation.state
-                selectedLocationDate = pendingLocation.date
-            }
-            pendingLocation = nil
-            driveSuccesses += 1
-            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
-            driveResponseSeconds += elapsed
-            driveResponseMax = max(driveResponseMax, elapsed)
-            driveTiming.succeeded(seconds: elapsed, driving: isDrivingPoll)
-            if compress {
-                compressionFailures = 0
-                if reply.compressed { verifiedCompression = true }
-            }
-            return (data, true)
-        } catch {
-            guard !Task.isCancelled else { throw CancellationError() }
-            driveFailures += 1
-            let timedOut = (error as? TeslaError) == .timeout
-            driveTiming.failed(isTimeout: timedOut)
-            if timedOut { driveTimeouts += 1 }
-            if let line = fieldProbe.failed(category: "DriveState") { log(line) }
-            if let teslaError = error as? TeslaError {
+        var attempt = 0
+        while true {
+            attempt += 1
+            let compress = enabled && Date() >= compressionRetryAt
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                let reply = try await vehicleData(vehicle, charge: false, drive: true, location: false,
+                                                 compress: compress, timeout: driveTimeout)
+                var data = reply.data
+                // From a recent, successful auxiliary query only; never re-use old coordinates.
+                if hasCachedChargeState { data.chargeState = cachedChargeState }
+                selectedLocationDate = data.hasLocationState ? Date() : nil
+                if let pendingLocation, Date().timeIntervalSince(pendingLocation.date) < 2.5 {
+                    data.locationState = pendingLocation.state
+                    selectedLocationDate = pendingLocation.date
+                }
+                pendingLocation = nil
+                driveSuccesses += 1
+                let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+                driveResponseSeconds += elapsed
+                driveResponseMax = max(driveResponseMax, elapsed)
+                driveTiming.succeeded(seconds: elapsed, driving: isDrivingPoll)
+                driveTimeoutStreak = 0
+                if attempt > 1 {
+                    priorityRetrySuccesses += 1
+                    log("데이터 요청 우선 재시도 성공: DriveState · 경과 \(String(format: "%.2f", elapsed))초")
+                }
                 if compress {
-                    // Older firmware can reject experimental flags or silently ignore a request.
-                    // Explicit unsupported faults switch to plain; after two consecutive timeouts
-                    // try plain for 30s only if compression has not already been verified.
-                    // A generic timeout on a known-working format does not imply rejection.
-                    let rejected: Bool
-                    if case .protocolFault(let code) = teslaError { rejected = [9, 10, 13].contains(code) }
-                    else { rejected = false }
-                    if teslaError == .timeout { compressionFailures += 1 } else { compressionFailures = 0 }
-                    let decodeFailed: Bool
-                    if case .malformedResponse(let details) = teslaError { decodeFailed = details.contains("zlib decode failed") }
-                    else { decodeFailed = false }
-                    if BLERecoveryPolicy.shouldUsePlain(rejected: rejected, decodeFailed: decodeFailed,
-                                                        consecutiveCompressedTimeouts: compressionFailures,
-                                                        verifiedCompression: verifiedCompression) {
-                        verifiedCompression = false
-                        compressionRetryAt = Date().addingTimeInterval(30)
-                        compressionFailures = 0
-                        log("진단: BLE 압축 응답 미확인/해석 실패 · 30초간 일반 응답으로 전환")
+                    compressionFailures = 0
+                    if reply.compressed { verifiedCompression = true }
+                }
+                return (data, true)
+            } catch {
+                guard !Task.isCancelled else { throw CancellationError() }
+                driveFailures += 1
+                let timedOut = (error as? TeslaError) == .timeout
+                driveTimeoutStreak = timedOut ? driveTimeoutStreak + 1 : 0
+                driveTiming.failed(isTimeout: timedOut, consecutiveFailures: driveTimeoutStreak)
+                if timedOut { driveTimeouts += 1 }
+                if let line = fieldProbe.failed(category: "DriveState") {
+                    log(line)
+                    fieldCompareGapCount += 1
+                }
+                if let teslaError = error as? TeslaError {
+                    if compress {
+                        // Older firmware can reject experimental flags or silently ignore a request.
+                        // Explicit unsupported faults switch to plain; after two consecutive timeouts
+                        // try plain for 30s only if compression has not already been verified.
+                        // A generic timeout on a known-working format does not imply rejection.
+                        let rejected: Bool
+                        if case .protocolFault(let code) = teslaError { rejected = [9, 10, 13].contains(code) }
+                        else { rejected = false }
+                        if teslaError == .timeout { compressionFailures += 1 } else { compressionFailures = 0 }
+                        let decodeFailed: Bool
+                        if case .malformedResponse(let details) = teslaError { decodeFailed = details.contains("zlib decode failed") }
+                        else { decodeFailed = false }
+                        if BLERecoveryPolicy.shouldUsePlain(rejected: rejected, decodeFailed: decodeFailed,
+                                                            consecutiveCompressedTimeouts: compressionFailures,
+                                                            verifiedCompression: verifiedCompression) {
+                            verifiedCompression = false
+                            compressionRetryAt = Date().addingTimeInterval(30)
+                            compressionFailures = 0
+                            log("진단: BLE 압축 응답 미확인/해석 실패 · 30초간 일반 응답으로 전환")
+                        }
                     }
                 }
+                let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+                if attempt == 1, BLERecoveryPolicy.immediateDriveRetry(isTimeout: timedOut,
+                                                                        consecutiveTimeouts: driveTimeoutStreak) {
+                    log("데이터 요청 실패: 주행만(DriveState) · timeout=\(timedOut) · 경과 \(String(format: "%.2f", elapsed))초 · 같은 세션 우선 재시도 1회")
+                    continue
+                }
+                if attempt > 1 {
+                    priorityRetryFailures += 1
+                    log("데이터 요청 우선 재시도 실패: DriveState · timeout=\(timedOut) · 연속 timeout \(driveTimeoutStreak)회 · 경과 \(String(format: "%.2f", elapsed))초")
+                } else {
+                    log("데이터 요청 실패: 주행만(DriveState) · timeout=\(timedOut) · 연속 timeout \(driveTimeoutStreak)회 · 경과 \(String(format: "%.2f", elapsed))초")
+                }
+                throw error
             }
-            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
-            log("데이터 요청 실패: 주행만, \(error.localizedDescription) · 경과 \(String(format: "%.2f", elapsed))초")
-            throw error
         }
     }
 
@@ -771,7 +809,13 @@ final class TeslaBLEService {
         let locationInterval: TimeInterval = isDrivingPoll ? 8 : 30
         let chargeDue = now.timeIntervalSince(lastChargeFetchAt) >= chargeInterval
         let locationDue = now.timeIntervalSince(lastLocationFetchAt) >= locationInterval
-        guard chargeDue || locationDue else {
+        // DriveState is always read first in a turn; one auxiliary follows,
+        // oldest overdue first, so charge and location are scheduled fairly.
+        let chargeAge = now.timeIntervalSince(lastChargeFetchAt)
+        let locationAge = now.timeIntervalSince(lastLocationFetchAt)
+        let plan = BLERecoveryPolicy.turnReadPlan(chargeDue: chargeDue, locationDue: locationDue,
+                                                  chargeAge: chargeAge, locationAge: locationAge)
+        guard let auxiliary = plan.dropFirst().first else {
             // Opt-in read-only probe: fresh P or D; never compete with overdue charge/location.
             let parked = sample.gear == .park && sample.speedKmh.map { $0 >= 0 && $0 < 1 } == true
             let driving = sample.gear == .drive
@@ -786,8 +830,8 @@ final class TeslaBLEService {
             return
         }
         // Oldest overdue wins, with a bounded defer during primary recovery.
-        let charge = chargeDue && (!locationDue || lastChargeFetchAt <= lastLocationFetchAt)
-        let age = now.timeIntervalSince(charge ? lastChargeFetchAt : lastLocationFetchAt)
+        let charge = auxiliary == .charge
+        let age = charge ? chargeAge : locationAge
         let interval = charge ? chargeInterval : locationInterval
         guard BLERecoveryPolicy.auxiliaryAllowed(consecutiveDriveSuccesses: consecutiveDriveSuccesses,
             secondsSinceFailure: now.timeIntervalSince(lastDriveFailureAt),
@@ -798,7 +842,7 @@ final class TeslaBLEService {
         }
         guard !destinationCommandPending, self.vehicle === vehicle else { return }
         if charge { lastChargeFetchAt = Date() } else { lastLocationFetchAt = Date() }
-        let category = charge ? "ChargeState" : "LocationState"
+        let category = auxiliary.rawValue
         do {
             let reply = try await vehicleData(vehicle, charge: charge, drive: false, location: !charge,
                                              compress: compressionEnabled && now >= compressionRetryAt,
@@ -813,13 +857,16 @@ final class TeslaBLEService {
         } catch {
             if Task.isCancelled { throw CancellationError() }
             if Self.isSessionLossError(error) { throw error }
-            if let line = fieldProbe.failed(category: category) { log(line) }
+            if let line = fieldProbe.failed(category: category) {
+                log(line)
+                fieldCompareGapCount += 1
+            }
             log("보조 데이터 요청 실패(주행 반영 완료): \(category) · \(error.localizedDescription)")
         }
     }
 
     private func fetchExtraProbe(_ vehicle: TeslaVehicle, now: Date, driving: Bool) async throws {
-        guard !pollingRequestInFlight, !destinationCommandPending, self.vehicle === vehicle else { return }
+        guard !destinationCommandPending, self.vehicle === vehicle else { return }
         // Each allowlisted category has its own backoff; a GUI timeout cannot
         // permanently suppress configuration observations. No extra command retries.
         let guiDue = now.timeIntervalSince(lastExtraGUIProbeAt) >= 8 && now >= (extraProbeRetryAt["GuiSettings"] ?? .distantPast)
@@ -830,11 +877,18 @@ final class TeslaBLEService {
             try await Task.sleep(nanoseconds: UInt64(BLERecoveryPolicy.auxiliaryQuietSeconds * 1_000_000_000))
         }
         guard !destinationCommandPending, self.vehicle === vehicle else { return }
+        guard readGate.begin(.probe) else {
+            suppressedDuplicateRequests += 1
+            return
+        }
         lastExtraProbeAt = now
         if field == 6 { lastExtraConfigProbeAt = now } else { lastExtraGUIProbeAt = now }
         let category = field == 1 ? "GuiSettings" : "VehicleConfig"
         pollingVehicle = vehicle
-        defer { if pollingVehicle === vehicle { pollingVehicle = nil } }
+        defer {
+            readGate.end(.probe)
+            if pollingVehicle === vehicle { pollingVehicle = nil }
+        }
         do {
             let reply = try await vehicle.probeVehicleDataCategory(field,
                 responseFlags: compressionEnabled && now >= compressionRetryAt
@@ -864,60 +918,95 @@ final class TeslaBLEService {
             extraProbeFailures[category] = failures
             let delay = BLERecoveryPolicy.optionalProbeRetryDelay(failures: failures)
             extraProbeRetryAt[category] = Date().addingTimeInterval(delay)
-            _ = fieldProbe.failed(category: category)
+            if fieldProbe.failed(category: category, now: now) != nil { fieldCompareGapCount += 1 }
             log("진단: BLE 추가 탐색 " + category + " 응답 미확인 · " + String(Int(delay)) + "초 후 재탐색")
         }
     }
 
     /// 카테고리 하나만 요청한다. 여러 개를 한 번에 실으면 응답 MTU 초과(fault 25).
+    /// Reads are serialized by `readGate` (single in-flight) and each attempt
+    /// logs latency and a timeout flag.
     private func vehicleData(_ vehicle: TeslaVehicle, charge: Bool, drive: Bool, location: Bool,
                              compress: Bool, timeout: TimeInterval) async throws -> (data: CarServer_VehicleData, compressed: Bool) {
         try Task.checkCancellation()
         guard self.vehicle === vehicle else { throw TeslaError.notConnected }
-        guard !pollingRequestInFlight else { throw TeslaError.vehicleBusy }
+        let category: BLERecoveryPolicy.ReadCategory = drive ? .drive : (location ? .location : .charge)
+        try await waitForReadSlot(vehicle, category: category)
+        guard readGate.begin(category) else {
+            suppressedDuplicateRequests += 1
+            log("진단: BLE 중복 요청 억제 · \(category.rawValue) · 집계 \(suppressedDuplicateRequests)회")
+            throw TeslaError.vehicleBusy
+        }
         pollingVehicle = vehicle
-        defer { if pollingVehicle === vehicle { pollingVehicle = nil } }
+        defer {
+            readGate.end(category)
+            if pollingVehicle === vehicle { pollingVehicle = nil }
+        }
         var action = CarServer_VehicleAction()
         var getData = CarServer_GetVehicleData()
         if charge { getData.getChargeState = CarServer_GetChargeState() }
         if drive { getData.getDriveState = CarServer_GetDriveState() }
         if location { getData.getLocationState = CarServer_GetLocationState() }
         action.getVehicleData = getData
-        let reply = try await vehicle.sendTelemetryAction(action,
-            responseFlags: compress ? TeslaVehicle.compressedTelemetryFlags : TeslaVehicle.defaultFlags,
-            timeout: timeout)
-        let response = reply.response
-        try Task.checkCancellation()
-        guard case .vehicleData(let data) = response.responseMsg else {
-            throw NSError(domain: "TeslaBLELogger", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "차량 데이터 응답 형식이 다릅니다"])
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let reply = try await vehicle.sendTelemetryAction(action,
+                responseFlags: compress ? TeslaVehicle.compressedTelemetryFlags : TeslaVehicle.defaultFlags,
+                timeout: timeout)
+            let response = reply.response
+            try Task.checkCancellation()
+            guard case .vehicleData(let data) = response.responseMsg else {
+                throw NSError(domain: "TeslaBLELogger", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "차량 데이터 응답 형식이 다릅니다"])
+            }
+            // 응답을 병합하기 전, 실제 수신한 데이터만 진단한다. 캐시값·인증 데이터·좌표·목적지는 기록하지 않는다.
+            var blocks: [(String, Data)] = [
+                ("response", response.unknownFields.data),
+                ("vehicleData", data.unknownFields.data)
+            ]
+            if data.hasDriveState {
+                blocks.append(("drive", data.driveState.unknownFields.data))
+                blocks.append(("shift", data.driveState.shiftState.unknownFields.data))
+            }
+            if data.hasLocationState { blocks.append(("location", data.locationState.unknownFields.data)) }
+            if data.hasChargeState { blocks.append(("charge", data.chargeState.unknownFields.data)) }
+            let receivedRequestedState = drive ? data.hasDriveState : (location ? data.hasLocationState : data.hasChargeState)
+            // Reuse the lightweight speed read; do not decode the FSD payload twice per poll.
+            let speed = drive && data.hasDriveState ? Self.driveSpeedKmh(data.driveState) : nil
+            guard receivedRequestedState else {
+                throw TeslaError.malformedResponse("missing requested \(category.rawValue)")
+            }
+            if let line = fieldProbe.observe(category: category.rawValue,
+                                             blocks: blocks, speedKmh: speed,
+                                             camera: KakaoSafetyService.shared.alert,
+                                             profileTracking: drive && UserDefaults.standard.bool(forKey: "bleExtendedProbe")) {
+                log(line)
+            }
+            if reply.compressed { compressedReplies += 1 } else { plainReplies += 1 }
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+            log("[BLE 요청] \(category.rawValue) 성공 latency=\(String(format: "%.2f", elapsed))초 timeout=false")
+            return (data, reply.compressed)
+        } catch {
+            if error is CancellationError { throw error }
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+            let timedOut = (error as? TeslaError) == .timeout
+            log("[BLE 요청] \(category.rawValue) 실패 latency=\(String(format: "%.2f", elapsed))초 timeout=\(timedOut)")
+            throw error
         }
-        // 응답을 병합하기 전, 실제 수신한 데이터만 진단한다. 캐시값·인증 데이터·좌표·목적지는 기록하지 않는다.
-        let category = drive ? "DriveState" : (location ? "LocationState" : "ChargeState")
-        var blocks: [(String, Data)] = [
-            ("response", response.unknownFields.data),
-            ("vehicleData", data.unknownFields.data)
-        ]
-        if data.hasDriveState {
-            blocks.append(("drive", data.driveState.unknownFields.data))
-            blocks.append(("shift", data.driveState.shiftState.unknownFields.data))
+    }
+
+    /// Single in-flight serialization: wait for an existing read (the serial
+    /// polling loop should never overlap) instead of overlapping requests.
+    private func waitForReadSlot(_ vehicle: TeslaVehicle, category: BLERecoveryPolicy.ReadCategory) async throws {
+        guard pollingRequestInFlight, pollingVehicle === vehicle else { return }
+        suppressedDuplicateRequests += 1
+        let waitedAt = ProcessInfo.processInfo.systemUptime
+        while pollingRequestInFlight, pollingVehicle === vehicle {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 30_000_000)
         }
-        if data.hasLocationState { blocks.append(("location", data.locationState.unknownFields.data)) }
-        if data.hasChargeState { blocks.append(("charge", data.chargeState.unknownFields.data)) }
-        let receivedRequestedState = drive ? data.hasDriveState : (location ? data.hasLocationState : data.hasChargeState)
-        // Reuse the lightweight speed read; do not decode the FSD payload twice per poll.
-        let speed = drive && data.hasDriveState ? Self.driveSpeedKmh(data.driveState) : nil
-        guard receivedRequestedState else {
-            throw TeslaError.malformedResponse("missing requested \(category)")
-        }
-        if let line = fieldProbe.observe(category: receivedRequestedState ? category : category + "/partial",
-                                         blocks: blocks, speedKmh: speed,
-                                         camera: KakaoSafetyService.shared.alert,
-                                         profileTracking: drive && UserDefaults.standard.bool(forKey: "bleExtendedProbe")) {
-            log(line)
-        }
-        if reply.compressed { compressedReplies += 1 } else { plainReplies += 1 }
-        return (data, reply.compressed)
+        let waited = max(0, ProcessInfo.processInfo.systemUptime - waitedAt)
+        log("진단: BLE 중복 요청 대기 \(String(format: "%.2f", waited))초 · \(category.rawValue) · 집계 \(suppressedDuplicateRequests)회")
     }
 
     private static func gear(from data: CarServer_VehicleData) -> Gear {

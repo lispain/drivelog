@@ -935,7 +935,9 @@ struct DashboardView: View {
                     }
                     Text("최종 목적지 \(plan.finalName)")
                         .lineLimit(1)
-                    Text(model.activeAutoHandoffWarning != nil ? "안전하게 정차 후 전환" : (model.activeAutoRoutingPin ? "선택 경로 확인 중" : (plan.autoSwitch ? "자동 전환" : "일괄 전송")))
+                    Text(AutoRouteStatusText.label(handoffWarning: model.activeAutoHandoffWarning,
+                                                   activeAutoRoutingPin: model.activeAutoRoutingPin,
+                                                   autoSwitch: plan.autoSwitch))
                 }
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.85))
@@ -1741,10 +1743,10 @@ struct DashboardView: View {
                                   speedColor: over ? DriveTheme.red : Color.white,
                                   assistedDriving: model.isAssistedDriving,
                                   assistedDrivingLastActive: model.fsdPresentation.showsLastActiveBadge)
-            // Keep the editable badge position; a historical last-active badge is gray.
+            // Keep the editable badge position; a historical/updating badge is gray.
             // Only a fresh positive observation can show the green active badge.
-            if model.fsdPresentation.showsBadge {
-                AssistedDrivingBadgeOverlay(isLastActive: model.fsdPresentation.showsLastActiveBadge)
+            if let badge = model.fsdPresentation.badge {
+                AssistedDrivingBadgeOverlay(state: badge)
             }
             // 단속 카메라가 잡혀 있으면 카메라 제한속도 표지판과 남은 거리 배지를
             // 우측 하단에 띄운다. 카메라가 없으면 표지판을 비운다.

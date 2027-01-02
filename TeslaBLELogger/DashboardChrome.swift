@@ -287,18 +287,35 @@ enum SpeedClusterStyle: String, CaseIterable {
 /// 0.8.23의 초록 스타일 그대로 되돌렸다 — 글자 `DriveTheme.green`, 캡슐 `DriveTheme.green.opacity(0.12)`.
 /// 설정의 "계기판 보면서 직접 조절" 편집기에서 위치를 옮길 수 있어 실사용·편집기가 같은 뷰를 쓴다(0.8.24).
 struct AssistedDrivingBadge: View {
-    /// Existing green style is reserved for a current, confirmed active observation.
-    var isLastActive = false
+    /// Green is reserved for a current, confirmed active observation. During an
+    /// observation gap the badge stays muted (`갱신 중`) and after 8 seconds
+    /// shows `연결 확인 필요`, never `비활성`.
+    var state: FSDAssistanceBadgeState = .confirmedActive
     /// 크기 배율(0.8.27). 기본 1 = 기존 크기.
     var scale: Double = AssistedDrivingBadgeMetrics.defaultScale
-    private var tint: Color { isLastActive ? Color.white.opacity(0.68) : DriveTheme.green }
+    private var tint: Color { state == .confirmedActive ? DriveTheme.green : Color.white.opacity(0.68) }
+    private var icon: String { state == .confirmedActive ? "steeringwheel" : "clock" }
+    private var title: String {
+        switch state {
+        case .confirmedActive: return "Assisted Driving"
+        case .updating: return "갱신 중"
+        case .connectionCheckRequired: return "연결 확인 필요"
+        }
+    }
+    private var accessibility: String {
+        switch state {
+        case .confirmedActive: return "Assisted Driving"
+        case .updating: return "Assisted Driving 갱신 중, 현재 상태 미확인"
+        case .connectionCheckRequired: return "FSD 연결 확인 필요, 현재 상태 미확인"
+        }
+    }
 
     var body: some View {
         let clamped = CGFloat(AssistedDrivingBadgeMetrics.clampScale(scale))
         HStack(spacing: 5 * clamped) {
-            Image(systemName: isLastActive ? "clock" : "steeringwheel")
+            Image(systemName: icon)
                 .font(.system(size: 17 * clamped, weight: .semibold))
-            Text(isLastActive ? "마지막 FSD 활성" : "Assisted Driving")
+            Text(title)
                 .font(.system(size: 19 * clamped, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -309,14 +326,14 @@ struct AssistedDrivingBadge: View {
         .background(tint.opacity(0.12), in: Capsule())
         .overlay(Capsule().stroke(tint.opacity(0.9), lineWidth: 1.5 * clamped))
         .shadow(color: tint.opacity(0.55), radius: 6 * clamped)
-        .accessibilityLabel(isLastActive ? "마지막 확인 FSD 활성, 현재 상태 미확인" : "Assisted Driving")
+        .accessibilityLabel(accessibility)
     }
 }
 
 /// 실사용 주행 화면에서 저장된 위치(게이지 정사각 중심 기준 오프셋)에 Assisted Driving 배지를 띄운다.
 /// 편집기(`GuideLayoutEditorView`)가 저장하는 값과 같은 `@AppStorage` 키를 읽는다.
 struct AssistedDrivingBadgeOverlay: View {
-    var isLastActive = false
+    var state: FSDAssistanceBadgeState = .confirmedActive
 
     @AppStorage(DriveSettingsKey.assistedDrivingBadgeOffsetX)
     private var offsetX = AssistedDrivingBadgeMetrics.defaultOffsetX
@@ -326,7 +343,7 @@ struct AssistedDrivingBadgeOverlay: View {
     private var scale = AssistedDrivingBadgeMetrics.defaultScale
 
     var body: some View {
-        AssistedDrivingBadge(isLastActive: isLastActive, scale: scale)
+        AssistedDrivingBadge(state: state, scale: scale)
             .offset(x: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetX(offsetX)),
                     y: CGFloat(AssistedDrivingBadgeMetrics.clampOffsetY(offsetY)))
             .allowsHitTesting(false)

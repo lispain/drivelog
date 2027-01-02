@@ -128,6 +128,7 @@ struct FSDBLESmoke {
         tracker.observe(analysisSample(8, on, gear: .park))
         let parked = tracker.presentation(now: t.addingTimeInterval(8), logging: true)
         precondition(parked.status == .unknown && !parked.showsBadge)
+        precondition(parked.display == .none, "A fresh non-D gear sample is not an observation gap")
         precondition(!tracker.presentation(now: t.addingTimeInterval(8), logging: false).showsBadge)
         tracker.observe(analysisSample(9, nil))
         precondition(!tracker.presentation(now: t.addingTimeInterval(9), logging: true).showsBadge,
@@ -137,6 +138,7 @@ struct FSDBLESmoke {
         tracker.observe(analysisSample(11, off, gearFresh: false))
         precondition(!tracker.presentation(now: t.addingTimeInterval(11), logging: true).showsBadge,
                      "Fresh explicit inactive must retire historical active even if gear is missing")
+        precondition(tracker.presentation(now: t.addingTimeInterval(11), logging: true).display == .inactive)
         tracker.observe(analysisSample(12, on))
         tracker.observe(analysisSample(13, statsOnly))
         let recentGap = tracker.presentation(now: t.addingTimeInterval(20), logging: true)
@@ -152,6 +154,42 @@ struct FSDBLESmoke {
         var statsOnlyTracker = FSDAssistanceTracker()
         statsOnlyTracker.observe(analysisSample(1, statsOnly))
         precondition(!statsOnlyTracker.presentation(now: t.addingTimeInterval(1), logging: true).showsBadge)
+
+        // Display vs internal freshness: a 3...8 second gap keeps the previous
+        // label muted (`갱신 중`), longer gaps ask for a connection check, and a
+        // real inactive response updates immediately without flashing.
+        var displayTracker = FSDAssistanceTracker()
+        displayTracker.observe(analysisSample(0, on))
+        let shown = displayTracker.presentation(now: t, logging: true)
+        precondition(shown.display == .active && shown.badge == .some(.confirmedActive) && shown.showsBadge)
+        let gap3 = displayTracker.presentation(now: t.addingTimeInterval(3), logging: true)
+        precondition(gap3.status == .unknown && gap3.display == .updating(previousActive: true))
+        precondition(gap3.badge == .some(.updating) && gap3.showsBadge, "Stale sample must not stay bright green or inactive")
+        precondition(displayTracker.presentation(now: t.addingTimeInterval(8), logging: true).display == .updating(previousActive: true))
+        let gap81 = displayTracker.presentation(now: t.addingTimeInterval(8.1), logging: true)
+        precondition(gap81.status == .unknown && gap81.display == .connectionCheckRequired)
+        precondition(gap81.badge == .some(.connectionCheckRequired) && gap81.display != .inactive)
+        // A missing FSD field/timeout is never recorded as inactive and never fresh active.
+        displayTracker.observe(analysisSample(9, nil))
+        let missing9 = displayTracker.presentation(now: t.addingTimeInterval(9), logging: true)
+        precondition(missing9.status == .unknown && missing9.display == .connectionCheckRequired)
+        precondition(missing9.lastObservation?.active == true)
+        // A real inactive response shows immediately.
+        displayTracker.observe(analysisSample(10, off))
+        let off10 = displayTracker.presentation(now: t.addingTimeInterval(10), logging: true)
+        precondition(off10.status == .inactive && off10.display == .inactive)
+        precondition(off10.badge == nil && !off10.showsBadge)
+        // Gap after inactive keeps the previous label muted, never active/green.
+        displayTracker.observe(analysisSample(15, nil))
+        let offGap = displayTracker.presentation(now: t.addingTimeInterval(16), logging: true)
+        precondition(offGap.status == .unknown && offGap.display == .updating(previousActive: false))
+        precondition(offGap.badge == nil && !offGap.showsBadge)
+        // Statistics freshness stays at 3 seconds and is separate from display.
+        displayTracker.observe(analysisSample(20, statsOnly))
+        let statsGap = displayTracker.presentation(now: t.addingTimeInterval(21), logging: true)
+        precondition(statsGap.statisticsFresh && statsGap.status == .unknown)
+        precondition(statsGap.display == .connectionCheckRequired)
+        precondition(!on.isActive(gear: .drive, sampleDate: t, now: t.addingTimeInterval(3)))
 
         var adjacent = FSDTripAccumulator()
         adjacent.observe(analysisSample(0, on))
