@@ -568,14 +568,244 @@ struct RouteCandidateDiagnostics: Equatable {
     var legQueries = 0
     var shapeOrTimeMismatches = 0
     var fullRouteRejections = 0
+    // Same-window protection pin reselection (0.8.52).
+    var protectionReselectAttempts = 0
+    var protectionReselectAccepted = 0
 
     var generationSummary: String {
         "후보생성: 분기구간 \(divergenceWindows)개(미분기 대안 \(unresolvedAlternatives)) · 고속보호 \(highwayProtectionWindows)구간 · 후보점 \(pooledCandidates)개 → 선택 \(selectedCandidates)곳 · 조기전환 구간 미충족 제외 \(generationDroppedCorridor)곳"
     }
 
     var verificationSummary: String {
-        "검증제외: 기하 제외 \(geometryExcluded)곳 · 단독 불일치 \(legMismatch)곳 / 단독 미확인 \(legUnverified)곳 · 제외된 핀 이후 건너뛴 구간 \(legSkippedAfterReject)개 · 단독 조회 \(legQueries)회 · 전체 경로 형태/시간 불일치 \(shapeOrTimeMismatches)회 · 재경로 실패 \(fullRouteRejections)회"
+        "검증제외: 기하 제외 \(geometryExcluded)곳 · 단독 불일치 \(legMismatch)곳 / 단독 미확인 \(legUnverified)곳 · 제외된 핀 이후 건너뛴 구간 \(legSkippedAfterReject)개 · 단독 조회 \(legQueries)회 · 전체 경로 형태/시간 불일치 \(shapeOrTimeMismatches)회 · 재경로 실패 \(fullRouteRejections)회 · 보호구간 재선정 시도 \(protectionReselectAttempts)회 · 통과 \(protectionReselectAccepted)회"
     }
 
     var summary: String { generationSummary + " · " + verificationSummary }
+}
+
+
+// MARK: - 0.8.52 단속 카메라 안내 보조 정책
+
+/// 후면 단속 카메라 안내 유지 정책 (0.8.52).
+/// SDK가 같은 후면 카메라 안내 상태(통과 여부 포함)를 계속 제공하면 그 상태를 우선 따르고,
+/// SDK 목록에서 사라졌을 때만 같은 도로·신선한 위치 조건의 앱 자체 보수적 안전 여유
+/// (마지막 확인 뒤 200m 또는 최대 15초, 먼저 충족 시 종료)를 적용한다.
+/// 이 수치는 단속 범위·법적 기준을 뜻하지 않는 표시용 안전 여유이며 차량 제어에 쓰지 않는다.
+struct RearCameraHoldPolicy {
+    static let fallbackMaxMeters: Double = 200
+    static let fallbackMaxSeconds: TimeInterval = 15
+    static let freshLocationSeconds: TimeInterval = 2.5
+
+    enum Decision: Equatable {
+        case hold(movedM: Double)
+        case end(reason: String)
+    }
+
+    /// 같은 도로인지 비교할 서명. 도로명이 있으면 도로명, 없으면 도로 종별 코드.
+    static func roadSignature(name: String?, roadType: Int?) -> String? {
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return "name:\(name)"
+        }
+        if let roadType { return "type:\(roadType)" }
+        return nil
+    }
+
+    /// SDK 목록에서 같은 후면 카메라가 사라진 뒤의 보조 유지 여부.
+    /// `anchorX/Y/At`: 마지막으로 SDK가 같은 카메라를 보여 준 기준점(KATEC·시각).
+    static func evaluate(anchorX: Double, anchorY: Double, anchorAt: TimeInterval,
+                         currentX: Double, currentY: Double, now: TimeInterval,
+                         anchorRoad: String, currentRoad: String?,
+                         locationFresh: Bool, locationAge: TimeInterval) -> Decision {
+        guard locationFresh, locationAge.isFinite, locationAge >= 0,
+              locationAge <= freshLocationSeconds else {
+            return .end(reason: "위치 오래됨")
+        }
+        guard !anchorRoad.isEmpty, currentRoad == anchorRoad else {
+            return .end(reason: "도로 다름")
+        }
+        let elapsed = now - anchorAt
+        guard elapsed.isFinite, elapsed >= 0 else { return .end(reason: "시각 오류") }
+        guard elapsed <= fallbackMaxSeconds else { return .end(reason: "시간 초과") }
+        let moved = hypot(currentX - anchorX, currentY - anchorY)
+        guard moved.isFinite else { return .end(reason: "위치 오류") }
+        guard moved <= fallbackMaxMeters else { return .end(reason: "거리 초과") }
+        return .hold(movedM: moved)
+    }
+}
+
+/// 구간단속 시작·종점 카메라와 실제 진행 객체(KNSafety_Section)를 구분하는 정책 (0.8.52).
+/// 실제 진행 객체의 remainDist/sectionAvrSpeed만 구간 잔여거리·평균으로 인정하고,
+/// 시작·종점 카메라의 직선거리는 일반 단속 카메라 접근 거리로만 쓴다.
+struct SectionCameraGuidePolicy {
+    /// 시작·종점 카메라가 가장 가까웠던 거리보다 이만큼(m) 멀어지면 지나간 후보로 본다.
+    static let moveAwayMarginM: Double = 25
+    static let ownAverageMinSeconds: Double = 5
+    static let ownAverageMinSamples: Int = 5
+    static let ownAverageMinTravelM: Double = 100
+
+    /// 시작·종점 점 카메라 후보 억제 여부. SDK가 통과로 표시했거나 거리가 계속 멀어지면 억제.
+    static func suppressesPointSectionCamera(passed: Bool, straightDistanceM: Double,
+                                             bestDistanceM: Double?) -> Bool {
+        if passed { return true }
+        guard straightDistanceM.isFinite else { return true }
+        if let bestDistanceM, bestDistanceM.isFinite,
+           straightDistanceM > bestDistanceM + moveAwayMarginM { return true }
+        return false
+    }
+
+    static func updatedBestDistance(previous: Double?, distanceM: Double) -> Double? {
+        guard distanceM.isFinite else { return previous }
+        if let previous, previous.isFinite { return min(previous, distanceM) }
+        return distanceM
+    }
+
+    /// SDK 평균속도 우선. SDK 값이 없을 때만 실제 진입이 확인되고 연속 기록이 충분한
+    /// 자체 평균을 같은 구간의 누적 평균으로 표시한다. 중간 진입은 계산하지 않는다.
+    static func ownAverageKmh(entryConfirmed: Bool, continuous: Bool, sampleCount: Int,
+                              elapsedSeconds: Double, traveledM: Double) -> Int? {
+        guard entryConfirmed, continuous,
+              sampleCount >= ownAverageMinSamples,
+              elapsedSeconds.isFinite, elapsedSeconds >= ownAverageMinSeconds,
+              traveledM.isFinite, traveledM >= ownAverageMinTravelM else { return nil }
+        let kmh = (traveledM / elapsedSeconds) * 3.6
+        guard kmh.isFinite, kmh >= 0 else { return nil }
+        return Int(kmh.rounded())
+    }
+
+    static func displayedAverage(sdkAvgKmh: Int?, ownAvgKmh: Int?) -> Int? {
+        if let sdkAvgKmh, sdkAvgKmh > 0 { return sdkAvgKmh }
+        return ownAvgKmh
+    }
+}
+
+/// 구간 진행 객체(KNSafety_Section) 수신 뒤의 자체 평균 기록 상태 (0.8.52).
+/// 실제 진입(구간 시작 카메라 관측 직후)이 확인되고 위치 샘플이 끊기지 않을 때만 누적한다.
+struct SectionAverageTracker {
+    static let maxGapSeconds: TimeInterval = 3.0
+    static let maxSpeedMps: Double = 80
+
+    private(set) var key = ""
+    private(set) var enteredAt: TimeInterval?
+    private(set) var lastAt: TimeInterval?
+    private(set) var lastPosition: (x: Double, y: Double)?
+    private(set) var sampleCount = 0
+    private(set) var traveledM = 0.0
+    private(set) var continuous = true
+    private(set) var entryConfirmed = false
+
+    mutating func reset() {
+        key = ""
+        enteredAt = nil
+        lastAt = nil
+        lastPosition = nil
+        sampleCount = 0
+        traveledM = 0
+        continuous = true
+        entryConfirmed = false
+    }
+
+    /// 실제 진행 객체를 처음(또는 다른 키로) 받았을 때 시작한다.
+    /// `entryConfirmed`는 직전에 같은 구간의 시작 카메라를 실제로 관측한 경우에만 참이다.
+    mutating func begin(key: String, now: TimeInterval, entryConfirmed: Bool,
+                        position: (x: Double, y: Double)?) {
+        reset()
+        self.key = key
+        enteredAt = now
+        lastAt = now
+        lastPosition = position
+        self.entryConfirmed = entryConfirmed
+    }
+
+    /// 위치 갱신마다 이동 거리를 누적한다. 오래 끊기거나 비정상 이동이면 연속 기록을 끊는다.
+    mutating func record(position: (x: Double, y: Double)?, now: TimeInterval) {
+        guard !key.isEmpty else { return }
+        guard let position, let lastPosition, let lastAt else { return }
+        let gap = now - lastAt
+        guard gap.isFinite, gap > 0, gap <= Self.maxGapSeconds else {
+            continuous = false
+            self.lastAt = now
+            self.lastPosition = position
+            return
+        }
+        let moved = hypot(position.x - lastPosition.x, position.y - lastPosition.y)
+        guard moved.isFinite, moved >= 0, moved <= Self.maxSpeedMps * gap + 20 else {
+            continuous = false
+            self.lastAt = now
+            self.lastPosition = position
+            return
+        }
+        traveledM += moved
+        sampleCount += 1
+        self.lastAt = now
+        self.lastPosition = position
+    }
+
+    func ownAverage(now: TimeInterval) -> Int? {
+        guard let enteredAt else { return nil }
+        return SectionCameraGuidePolicy.ownAverageKmh(entryConfirmed: entryConfirmed,
+            continuous: continuous, sampleCount: sampleCount,
+            elapsedSeconds: now - enteredAt, traveledM: traveledM)
+    }
+}
+
+/// 같은 보호 구간 안에서 단독 접근 불일치 핀을 다른 후보로 재선정하는 정책 (0.8.52).
+/// 재선정한 후보는 반드시 같은 제공자의 전체 경로·단독 접근 요청으로 다시 검증해야 하며,
+/// 다른 제공자의 검증 결과는 증거로 쓰지 않는다. 시도 횟수는 제한한다.
+struct ProtectionPinReselection {
+    static let attemptLimit = 2
+    static let minSpacingM: Double = 300
+
+    struct PlannedPin: Equatable {
+        let alongM: Double
+        let requirementIDs: [Int]
+    }
+
+    struct Choice: Equatable {
+        let requirementID: Int
+        let alongM: Double
+        let distanceFromFailedM: Double
+    }
+
+    private(set) var attempts = 0
+    private(set) var accepted = 0
+    private var usedAlongM: Set<Double> = []
+    private var pendingAcceptance = false
+
+    var canAttempt: Bool { attempts < Self.attemptLimit }
+
+    /// 재선정 뒤 실행한 검증 결과를 기록한다.
+    mutating func finishVerification(fullyVerified: Bool) {
+        if pendingAcceptance && fullyVerified { accepted += 1 }
+        pendingAcceptance = false
+    }
+
+    /// `planned`: 이 조합으로 요청한 핀들. `keptAlongM`: 단독 접근 검증을 통과한 핀들.
+    /// `alternates`: 보호 구간 요구 ID별 같은 구간 안 대체 후보 위치(가까운 순 아님, 임의 순).
+    mutating func chooseNext(planned: [PlannedPin], keptAlongM: Set<Double>,
+                             alternates: [Int: [Double]]) -> Choice? {
+        guard canAttempt else { return nil }
+        let failed = planned.filter { !keptAlongM.contains($0.alongM) }
+        for pin in failed { usedAlongM.insert(pin.alongM) }
+        let keptRequirements = Set(planned.filter { keptAlongM.contains($0.alongM) }
+            .flatMap { $0.requirementIDs })
+        var best: Choice?
+        for pin in failed {
+            for requirement in pin.requirementIDs where !keptRequirements.contains(requirement) {
+                for along in alternates[requirement] ?? [] {
+                    guard along.isFinite, !usedAlongM.contains(along),
+                          keptAlongM.allSatisfy({ abs($0 - along) >= Self.minSpacingM }) else { continue }
+                    let distance = abs(along - pin.alongM)
+                    if best == nil || distance < best!.distanceFromFailedM {
+                        best = Choice(requirementID: requirement, alongM: along,
+                                      distanceFromFailedM: distance)
+                    }
+                }
+            }
+        }
+        guard let best else { return nil }
+        usedAlongM.insert(best.alongM)
+        attempts += 1
+        pendingAcceptance = true
+        return best
+    }
 }

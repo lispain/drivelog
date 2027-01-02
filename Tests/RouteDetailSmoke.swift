@@ -208,7 +208,132 @@ struct RouteDetailSmoke {
         precondition(diag.verificationSummary.contains("단독 불일치 2곳") && diag.verificationSummary.contains("단독 미확인 1곳"))
         precondition(diag.verificationSummary.contains("건너뛴 구간 2개"))
         precondition(diag.summary.contains(diag.generationSummary) && diag.summary.contains(diag.verificationSummary))
+        verifyCameraGuidePolicies()
+        verifyProtectionPinReselection()
         print("Route detail smoke tests passed")
+    }
+
+    /// 0.8.52: rear camera hold, section progress distinction, own average and
+    /// same-window protection pin reselection. Synthetic values only.
+    static func verifyCameraGuidePolicies() {
+        typealias Rear = RearCameraHoldPolicy
+        precondition(Rear.roadSignature(name: "합성고속도로", roadType: 0) == "name:합성고속도로")
+        precondition(Rear.roadSignature(name: "  ", roadType: 3) == "type:3")
+        precondition(Rear.roadSignature(name: nil, roadType: nil) == nil)
+        let hold = Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 150, currentY: 0,
+            now: 105, anchorRoad: "name:합성고속도로", currentRoad: "name:합성고속도로",
+            locationFresh: true, locationAge: 0.5)
+        precondition(hold == .hold(movedM: 150))
+        // Boundaries are inclusive; a single failed precondition ends hold.
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 200, currentY: 0,
+            now: 115, anchorRoad: "name:합성고속도로", currentRoad: "name:합성고속도로",
+            locationFresh: true, locationAge: 1) == .hold(movedM: 200))
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 200.1, currentY: 0,
+            now: 105, anchorRoad: "name:합성고속도로", currentRoad: "name:합성고속도로",
+            locationFresh: true, locationAge: 1) == .end(reason: "거리 초과"))
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 10, currentY: 0,
+            now: 115.1, anchorRoad: "name:합성고속도로", currentRoad: "name:합성고속도로",
+            locationFresh: true, locationAge: 1) == .end(reason: "시간 초과"))
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 10, currentY: 0,
+            now: 105, anchorRoad: "name:합성고속도로", currentRoad: "name:합성고속도로",
+            locationFresh: false, locationAge: 1) == .end(reason: "위치 오래됨"))
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 10, currentY: 0,
+            now: 105, anchorRoad: "name:합성고속도로", currentRoad: "name:합성고속도로",
+            locationFresh: true, locationAge: 2.6) == .end(reason: "위치 오래됨"))
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 10, currentY: 0,
+            now: 105, anchorRoad: "name:합성고속도로", currentRoad: "name:다른도로",
+            locationFresh: true, locationAge: 1) == .end(reason: "도로 다름"))
+        precondition(Rear.evaluate(anchorX: 0, anchorY: 0, anchorAt: 100, currentX: 10, currentY: 0,
+            now: 105, anchorRoad: "name:합성고속도로", currentRoad: nil,
+            locationFresh: true, locationAge: 1) == .end(reason: "도로 다름"))
+
+        typealias Section = SectionCameraGuidePolicy
+        // Only a passed/moving-away start or end point camera is suppressed.
+        precondition(Section.suppressesPointSectionCamera(passed: true, straightDistanceM: 100, bestDistanceM: 100))
+        precondition(!Section.suppressesPointSectionCamera(passed: false, straightDistanceM: 100, bestDistanceM: 100))
+        precondition(!Section.suppressesPointSectionCamera(passed: false, straightDistanceM: 124, bestDistanceM: 100))
+        precondition(Section.suppressesPointSectionCamera(passed: false, straightDistanceM: 126, bestDistanceM: 100))
+        precondition(!Section.suppressesPointSectionCamera(passed: false, straightDistanceM: 4870, bestDistanceM: nil))
+        precondition(Section.updatedBestDistance(previous: nil, distanceM: 500) == 500)
+        precondition(Section.updatedBestDistance(previous: 500, distanceM: 450) == 450)
+        precondition(Section.updatedBestDistance(previous: 450, distanceM: 4870) == 450)
+        // Own average only after a confirmed entry with continuous samples.
+        precondition(Section.ownAverageKmh(entryConfirmed: false, continuous: true, sampleCount: 10,
+            elapsedSeconds: 20, traveledM: 400) == nil)
+        precondition(Section.ownAverageKmh(entryConfirmed: true, continuous: false, sampleCount: 10,
+            elapsedSeconds: 20, traveledM: 400) == nil)
+        precondition(Section.ownAverageKmh(entryConfirmed: true, continuous: true, sampleCount: 4,
+            elapsedSeconds: 20, traveledM: 400) == nil)
+        precondition(Section.ownAverageKmh(entryConfirmed: true, continuous: true, sampleCount: 10,
+            elapsedSeconds: 4.9, traveledM: 400) == nil)
+        precondition(Section.ownAverageKmh(entryConfirmed: true, continuous: true, sampleCount: 10,
+            elapsedSeconds: 20, traveledM: 99) == nil)
+        precondition(Section.ownAverageKmh(entryConfirmed: true, continuous: true, sampleCount: 5,
+            elapsedSeconds: 10, traveledM: 200) == 72)
+        // SDK average always wins; own average is only the missing-SDK fallback.
+        precondition(Section.displayedAverage(sdkAvgKmh: 65, ownAvgKmh: 72) == 65)
+        precondition(Section.displayedAverage(sdkAvgKmh: nil, ownAvgKmh: 72) == 72)
+        precondition(Section.displayedAverage(sdkAvgKmh: 0, ownAvgKmh: 72) == 72)
+        precondition(Section.displayedAverage(sdkAvgKmh: nil, ownAvgKmh: nil) == nil)
+
+        var tracker = SectionAverageTracker()
+        tracker.begin(key: "S1", now: 0, entryConfirmed: true, position: (0, 0))
+        for step in 1...5 {
+            tracker.record(position: (Double(step) * 20, 0), now: TimeInterval(step))
+        }
+        precondition(tracker.ownAverage(now: 5) == 72)
+        tracker.record(position: (160, 0), now: 9)
+        precondition(!tracker.continuous && tracker.ownAverage(now: 9) == nil)
+        var mid = SectionAverageTracker()
+        mid.begin(key: "S2", now: 0, entryConfirmed: false, position: (0, 0))
+        for step in 1...5 {
+            mid.record(position: (Double(step) * 20, 0), now: TimeInterval(step))
+        }
+        precondition(mid.ownAverage(now: 5) == nil, "Mid-section entry must not look like a whole-section average")
+        mid.begin(key: "S3", now: 10, entryConfirmed: true, position: (0, 0))
+        precondition(mid.sampleCount == 0 && mid.traveledM == 0 && mid.key == "S3")
+    }
+
+    static func verifyProtectionPinReselection() {
+        typealias Policy = ProtectionPinReselection
+        let planned = [Policy.PlannedPin(alongM: 1000, requirementIDs: [0]),
+                       Policy.PlannedPin(alongM: 20000, requirementIDs: [1])]
+        let alternates: [Int: [Double]] = [0: [2500, 500, 1600], 1: [19000]]
+        var policy = Policy()
+        // Closest untried alternate inside the same window is tried first.
+        let first = policy.chooseNext(planned: planned, keptAlongM: [20000], alternates: alternates)
+        precondition(first == Policy.Choice(requirementID: 0, alongM: 500, distanceFromFailedM: 500))
+        precondition(policy.attempts == 1)
+        // Next choice skips the already tried alternate.
+        let second = policy.chooseNext(planned: planned, keptAlongM: [20000], alternates: alternates)
+        precondition(second?.alongM == 1600 && second?.requirementID == 0)
+        precondition(policy.attempts == 2)
+        precondition(policy.chooseNext(planned: planned, keptAlongM: [20000], alternates: alternates) == nil,
+                     "Reselection attempts stay bounded")
+        policy.finishVerification(fullyVerified: true)
+        precondition(policy.accepted == 1)
+        // Already covered requirements are never reselected.
+        var covered = Policy()
+        precondition(covered.chooseNext(planned: planned, keptAlongM: [1000, 20000], alternates: alternates) == nil)
+        // An alternate too close to a kept pin is rejected.
+        var spaced = Policy()
+        precondition(spaced.chooseNext(planned: planned, keptAlongM: [520, 20000],
+            alternates: [0: [500], 1: []]) == nil)
+        // Failed verification does not count as accepted; no alternates means fall back to dropping.
+        var failed = Policy()
+        _ = failed.chooseNext(planned: planned, keptAlongM: [20000], alternates: alternates)
+        failed.finishVerification(fullyVerified: false)
+        precondition(failed.accepted == 0)
+        precondition(failed.chooseNext(planned: planned, keptAlongM: [20000],
+            alternates: alternates)?.alongM == 1600)
+        var none = Policy()
+        precondition(none.chooseNext(planned: planned, keptAlongM: [20000],
+            alternates: [0: []]) == nil)
+        var diag = RouteCandidateDiagnostics()
+        diag.protectionReselectAttempts = 2
+        diag.protectionReselectAccepted = 1
+        precondition(diag.verificationSummary.contains("보호구간 재선정 시도 2회"))
+        precondition(diag.verificationSummary.contains("통과 1회"))
     }
 }
 

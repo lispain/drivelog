@@ -104,7 +104,8 @@ final class LiveActivityManager: ObservableObject {
         }
         if let camera {
             state.cameraName = camera.name
-            state.cameraDistanceM = Int(camera.distanceM)
+            // 0.8.52: 구간단속은 실제 진행 객체의 잔여거리만 싣는다. 미확인이면 0(위젯에서 거리 배지 숨김).
+            state.cameraDistanceM = camera.isSection ? (camera.sectionRemainM ?? 0) : Int(camera.distanceM)
             state.cameraLimitKmh = camera.limitKmh ?? 0
             state.cameraOverSpeed = camera.isOverSpeed
             state.cameraIsSection = camera.isSection
@@ -1766,7 +1767,8 @@ struct DashboardView: View {
                         let placement = DriveSettings.cameraPlacement(.section)
                         CameraAlertIcon(
                             limitKmh: camera.limitKmh,
-                            distanceM: Double(camera.sectionRemainM ?? Int(camera.distanceM)),
+                            // 0.8.52: 실제 진행 객체의 remainDist가 없으면 미확인(거리 배지 없음).
+                            distanceM: camera.sectionRemainM.map { Double($0) },
                             isSection: true,
                             isBackward: false,
                             diameter: CameraAlertKind.section.baseDiameter

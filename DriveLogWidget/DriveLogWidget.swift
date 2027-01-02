@@ -25,8 +25,10 @@ struct DriveLogWidget: Widget {
                     HStack(spacing: 12) {
                         CameraAlertIcon(
                             limitKmh: s.cameraLimitKmh > 0 ? s.cameraLimitKmh : nil,
-                            distanceM: Double(s.cameraIsSection && s.cameraSectionRemainM > 0
-                                ? s.cameraSectionRemainM : s.cameraDistanceM),
+                            // 0.8.52: 구간단속은 진행 객체의 잔여거리만 표시(없으면 미확인 = 배지 숨김).
+                            distanceM: s.cameraIsSection
+                                ? (s.cameraSectionRemainM > 0 ? Double(s.cameraSectionRemainM) : nil)
+                                : Double(s.cameraDistanceM),
                             isSection: s.cameraIsSection,
                             isBackward: s.cameraIsBackward,
                             sectionAvgSpeedKmh: s.cameraSectionAvgKmh > 0 ? s.cameraSectionAvgKmh : nil,
@@ -99,8 +101,9 @@ struct DriveLogWidget: Widget {
                             HStack(spacing: 10) {
                                 CameraAlertIcon(
                                     limitKmh: s.cameraLimitKmh > 0 ? s.cameraLimitKmh : nil,
-                                    distanceM: Double(s.cameraIsSection && s.cameraSectionRemainM > 0
-                                        ? s.cameraSectionRemainM : s.cameraDistanceM),
+                                    distanceM: s.cameraIsSection
+                                        ? (s.cameraSectionRemainM > 0 ? Double(s.cameraSectionRemainM) : nil)
+                                        : Double(s.cameraDistanceM),
                                     isSection: s.cameraIsSection,
                                     isBackward: s.cameraIsBackward,
                                     sectionAvgSpeedKmh: s.cameraSectionAvgKmh > 0 ? s.cameraSectionAvgKmh : nil,

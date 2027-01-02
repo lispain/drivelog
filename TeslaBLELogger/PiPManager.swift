@@ -292,7 +292,10 @@ struct PiPMinimalView: View {
     private static let tbtSub = Color(red: 191.0 / 255.0, green: 219.0 / 255.0, blue: 254.0 / 255.0)
     private static let infoText = Color(red: 203.0 / 255.0, green: 213.0 / 255.0, blue: 225.0 / 255.0)
 
-    private var hasCamera: Bool { state.cameraDistanceM != nil }
+    /// 0.8.52: 구간 잔여거리 미확인(nil)이어도 구간 표지판은 표시한다.
+    private var hasCamera: Bool {
+        state.cameraDistanceM != nil || state.isSection || state.isBackward || state.cameraLimitKmh != nil
+    }
     /// 카드 전체 붉은 강조는 설정 퍼센테이지 이상 속도(번쩍임 조건)에서만.
     /// 카메라가 잡혔다는 이유만으로는 붉어지지 않는다(0.7.77).
     private var isAlertMode: Bool { state.overSpeedFlashActive }
@@ -902,8 +905,10 @@ final class PiPManager: NSObject, ObservableObject,
             isOverSpeed: over,
             gearText: DriveLiveState.shared.gearLabel,
             cameraLimitKmh: camera?.limitKmh,
-            cameraDistanceM: camera.map {
-                $0.isSection ? Double($0.sectionRemainM ?? Int($0.distanceM)) : $0.distanceM
+            cameraDistanceM: camera.flatMap { cam -> Double? in
+                // 0.8.52: 구간단속 잔여거리는 진행 객체 값만 쓴다. 없으면 미확인(nil).
+                if cam.isSection { return cam.sectionRemainM.map { Double($0) } }
+                return cam.distanceM
             },
             isSection: camera?.isSection ?? false,
             isBackward: camera?.isBackward ?? false,

@@ -408,6 +408,25 @@ final class KakaoSafetyService: NSObject, ObservableObject,
     private var sectionProgress: SectionProgress?
     /// 같은 구간 안에서 원본 remainDist가 이만큼 넘게 바뀌면 재측정으로 보고 기준점을 다시 잡는다.
     private static let sectionProgressRebaseM: Double = 120
+    /// 0.8.52: SDK 목록에서 사라진 뒤에만 쓰는 후면 단속 카메라 보수적 보조 유지 상태.
+    private struct RearCameraHold {
+        let key: String
+        var roadSignature: String
+        var name: String
+        var limitKmh: Int?
+        var anchorX: Double
+        var anchorY: Double
+        var anchorAt: Date
+    }
+    private var rearCameraHold: RearCameraHold?
+    /// 마지막 위치 안내 수신 시각(신선한 위치 증거 판단용).
+    private var lastLocationAt = Date.distantPast
+    /// 0.8.52: 구간 시작·종점 점 카메라별 최소 직선거리(지나갔거나 멀어지는 후보 억제용).
+    private var sectionCameraBestDistance: [String: Double] = [:]
+    /// 0.8.52: 구간 시작 카메라를 실제로 관측한 최근 시각(실제 진입 확인용).
+    private var lastSectionStartSeenAt = Date.distantPast
+    /// 0.8.52: 실제 진행 객체(KNSafety_Section) 수신 뒤의 자체 평균 기록.
+    private var sectionAverageTracker = SectionAverageTracker()
     /// 단속 배지가 꺼진 뒤에도 통과음(.alram, guideObj 없음)을 허용하는 시간(초, 0.7.119).
     /// 지점을 지나칠 때 SDK 통과음이 배지 소멸 직후에 오는 것을 받아 준다.
     nonisolated private static let alertSoundGraceSeconds: TimeInterval = 10
@@ -606,6 +625,11 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         sectionActive = false
         lastSectionLimitKmh = nil
         sectionProgress = nil
+        rearCameraHold = nil
+        lastLocationAt = .distantPast
+        sectionCameraBestDistance = [:]
+        lastSectionStartSeenAt = .distantPast
+        sectionAverageTracker.reset()
         stopAlertTicker()
         alertCandidateKey = ""
         alertBaseSectionRemainM = nil
@@ -663,6 +687,11 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         sectionActive = false
         lastSectionLimitKmh = nil
         sectionProgress = nil
+        rearCameraHold = nil
+        lastLocationAt = .distantPast
+        sectionCameraBestDistance = [:]
+        lastSectionStartSeenAt = .distantPast
+        sectionAverageTracker.reset()
         ActiveRouteSafetyFilter.shared.resetActiveAlertHistory()
     }
 
@@ -1364,6 +1393,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         Task { @MainActor in
             let previous = self.lastKatec
             self.lastKatec = (pos.x, pos.y)
+            self.lastLocationAt = Date()
             // 구간단속 중이면 이동 거리만큼 남은 거리를 바로 줄인다.
             if let previous {
                 self.advanceSectionProgress(from: previous, to: (pos.x, pos.y))
@@ -2066,14 +2096,18 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             let safety: KNSafety
             let distance: Double
             let sectionAvg: Int?
+            /// 0.8.52: 표시 평균이 SDK 값이 아니라 자체(실제 진입 확인+연속 기록) 계산인지.
+            let sectionAvgOwn: Bool
             let sectionRemain: Int?
             let isSection: Bool
-            /// 실제로 구간단속 구간에 진입해 진행 중인지(0.7.130). 초입 카메라 진입 전에는 false다.
+            /// 실제 구간 진행 객체(KNSafety_Section)로 확인된 진행 중인지(0.7.130, 0.8.52).
+            /// 시작·종점 카메라 코드만으로는 참이 되지 않는다.
             let isSectionInProgress: Bool
             let limitKmh: Int?
             let cameraLimitKmh: Int?
             let onViolation: Bool
         }
+        let now = Date()
         // 두 목록을 합치고 같은 카메라(코드+좌표)는 한 번만 센다. 경로상 목록에 있으면 그쪽 표시를 남긴다.
         var byKey: [String: SafetyEntry] = [:]
         var keyOrder: [String] = []
@@ -2099,6 +2133,8 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         }
         let entries = keyOrder.compactMap { byKey[$0] }
 
+        // 0.8.52: 목록에서 사라진 시작·종점 카메라의 최소 거리 추적값은 버린다.
+        sectionCameraBestDistance = sectionCameraBestDistance.filter { byKey[$0.key] != nil }
         // KNSafety_Section이 목록에서 사라졌다면 구간 보간 캐시도 버린다.
         if !entries.contains(where: { $0.safety is KNSafety_Section }) {
             sectionProgress = nil
@@ -2110,20 +2146,47 @@ final class KakaoSafetyService: NSObject, ObservableObject,
         if isOnHighway != roadIsHighway { isOnHighway = roadIsHighway }
         // 배경 스레드의 음성 필터가 같은 도로 종별을 보도록 스냅샷에 남긴다.
         ActiveRouteSafetyFilter.shared.updateRoad(isHighway: roadIsHighway)
+        let roadSignature = RearCameraHoldPolicy.roadSignature(name: currentRoadName,
+            roadType: currentRoadType.map { Int($0.rawValue) })
+        let freshLocation = now.timeIntervalSince(lastLocationAt) <= RearCameraHoldPolicy.freshLocationSeconds
 
-        // 구간 진행 중(KNSafety_Section 또는 구간 코드)이면 구간 상태를 켠다.
-        let hasSectionProgress = entries.contains { entry in
-            entry.safety is KNSafety_Section
-                || entry.safety.code == .speedViolationSection
-                || entry.safety.code == .speedViolationSectionHalf
-        }
+        // 0.8.52: 구간단속 진행 상태는 실제 진행 객체(KNSafety_Section)가 있을 때만 켠다.
+        // 시작·종점 카메라 코드(isSectionCode)만으로는 sectionActive를 켜지 않는다.
+        let hasSectionProgress = entries.contains { $0.safety is KNSafety_Section }
         if hasSectionProgress { sectionActive = true }
-        let inSection = sectionActive || hasSectionProgress
+        // 실제 진입 확인용: 통과되지 않은 구간 시작 카메라를 목록에서 보았다면 최근 관측 시각을 둔다.
+        if entries.contains(where: {
+            !($0.safety is KNSafety_Section) && !$0.safety.passed && Self.isSectionStartCode($0.safety.code)
+        }) {
+            lastSectionStartSeenAt = now
+        }
+        // 0.8.52: 자체 평균 기록은 실제 진행 객체가 있을 때만 이어 간다(위치 갱신 샘플만 누적).
+        var sectionOwnAverage: Int?
+        if let sectionSafety = entries.first(where: { $0.safety is KNSafety_Section })?.safety {
+            let key = Self.safetyKey(sectionSafety)
+            if sectionAverageTracker.key != key {
+                let entryConfirmed = now.timeIntervalSince(lastSectionStartSeenAt) <= 45
+                sectionAverageTracker.begin(key: key, now: now.timeIntervalSinceReferenceDate,
+                                            entryConfirmed: entryConfirmed, position: lastKatec)
+            } else {
+                switch resync {
+                case .position:
+                    sectionAverageTracker.record(position: lastKatec,
+                                                 now: now.timeIntervalSinceReferenceDate)
+                case .sdk, .none:
+                    break
+                }
+            }
+            sectionOwnAverage = sectionAverageTracker.ownAverage(now: now.timeIntervalSinceReferenceDate)
+        } else if !sectionAverageTracker.key.isEmpty {
+            sectionAverageTracker.reset()
+        }
 
         func makeCandidate(_ entry: SafetyEntry) -> Candidate? {
             let safety = entry.safety
             let isSectionInstance = safety is KNSafety_Section
-            let isSection = isSectionInstance || Self.isSectionCode(safety.code)
+            let isSectionCode = Self.isSectionCode(safety.code)
+            let isSection = isSectionInstance || isSectionCode
             // 승용차 단속 카메라·구간단속만 화면에 띄운다. 높이제한·주정차·정보수집·끼어들기 단속은 뺀다.
             // (KNSafety_Section은 KNSafety_Camera가 아닌 빌드가 있어 KNSafety_Section도 직접 후보에 넣는다)
             guard (safety is KNSafety_Camera) || isSectionInstance,
@@ -2131,14 +2194,48 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             // 실제 주행 경로선에서 75m 넘게 벗어난 카메라(진출 램프·옆길)는 뺀다.
             // 구간단속(시점·종점·구간)은 대표 좌표가 달라 isOffRouteSafety가 제외한다.
             if Self.isOffRouteSafety(safety) { return nil }
+            let camera = safety as? KNSafety_Camera
+            let rawLimit = Int(camera?.speedLimit ?? 0)
+            let cameraLimit = rawLimit > 0 ? rawLimit : nil
+            // KNSafety_Section에 제한속도가 없을 수 있어 직전 구간 시점 카메라 제한속도를 쓴다.
+            let limit = cameraLimit ?? (isSection ? lastSectionLimitKmh : nil)
+
             // 지나간 카메라는 띄우지 않는다. 다만 구간 진행 객체(KNSafety_Section)는 초입 카메라를 지난 뒤
             // 들어오는 안내라 passed 여부와 상관없이 통과시킨다.
-            if !isSectionInstance && safety.passed { return nil }
-            let camera = safety as? KNSafety_Camera
+            // 0.8.52: 후면 단속 카메라에 한해, SDK가 같은 후면 카메라 안내 상태(통과 여부 포함)를
+            // 계속 제공하면 그 상태를 우선 추종한다. 같은 도로·신선한 위치 증거가 있을 때만 유지한다.
+            var rearPassedHold = false
+            if !isSectionInstance && safety.passed {
+                guard !isSectionCode, Self.isBackwardCode(safety.code),
+                      let roadSignature, freshLocation else { return nil }
+                let key = Self.safetyKey(safety)
+                if var hold = rearCameraHold, hold.key == key {
+                    guard hold.roadSignature == roadSignature else {
+                        rearCameraHold = nil
+                        return nil
+                    }
+                    if let cameraLimit { hold.limitKmh = cameraLimit }
+                    rearCameraHold = hold
+                } else {
+                    let anchor: (x: Double, y: Double) = lastKatec ?? (0, 0)
+                    rearCameraHold = RearCameraHold(key: key, roadSignature: roadSignature,
+                        name: Self.name(for: safety.code, isSection: false),
+                        limitKmh: cameraLimit ?? lastSectionLimitKmh,
+                        anchorX: anchor.x, anchorY: anchor.y, anchorAt: now)
+                }
+                rearPassedHold = true
+            }
+
             var sectionAvg: Int?
+            var sectionAvgOwn = false
             var sectionRemain: Int?
             if let section = safety as? KNSafety_Section {
-                sectionAvg = section.sectionAvrSpeed > 0 ? Int(section.sectionAvrSpeed) : nil
+                let sdkAvg = section.sectionAvrSpeed > 0 ? Int(section.sectionAvrSpeed) : nil
+                // 0.8.52: SDK 평균 우선. SDK 평균이 없고 실제 진입·연속 기록이 확인된 경우에만
+                // 자체 평균을 같은 구간의 누적 평균으로 표시한다(중간 진입은 미확인).
+                sectionAvg = SectionCameraGuidePolicy.displayedAverage(sdkAvgKmh: sdkAvg,
+                                                                       ownAvgKmh: sectionOwnAverage)
+                sectionAvgOwn = sdkAvg == nil && sectionAvg != nil
                 let rawRemain = Double(section.remainDist)
                 if rawRemain > 0 {
                     // 원본 remainDist에 지금 위치 기준점을 잡고, 위치 갱신으로 보간한 값을 쓴다.
@@ -2146,10 +2243,6 @@ final class KakaoSafetyService: NSObject, ObservableObject,
                     sectionRemain = max(0, Int(remain.rounded()))
                 }
             }
-            let rawLimit = Int(camera?.speedLimit ?? 0)
-            let cameraLimit = rawLimit > 0 ? rawLimit : nil
-            // KNSafety_Section에 제한속도가 없을 수 있어 직전 구간 시점 카메라 제한속도를 쓴다.
-            let limit = cameraLimit ?? (isSection ? lastSectionLimitKmh : nil)
             let isHighway = CameraAlertDistance.isHighway(limitKmh: limit, roadIsHighway: roadIsHighway)
 
             // 옆 도로 저속 이면도로 카메라 오인식 방지:
@@ -2170,17 +2263,36 @@ final class KakaoSafetyService: NSObject, ObservableObject,
                 let dy = safety.location.pos.y - lastKatec.y
                 toCamera = (dx * dx + dy * dy).squareRoot()
             }
-            // 구간 진행 중에는 구간 길이가 안내 거리보다 길어도 사라지지 않게 직선거리 컷을 건너뛴다.
-            let sectionInProgress = isSectionInstance || sectionRemain != nil || sectionAvg != nil
-                || (isSection && inSection)
-            if !sectionInProgress {
+            // 0.8.52: 구간 시작·종점 카메라는 실제 진행 객체가 아니라 점 카메라다.
+            // 지나갔거나 가장 가까웠던 거리보다 계속 멀어지는 후보는 억제한다.
+            if isSectionCode && !isSectionInstance {
+                let key = Self.safetyKey(safety)
+                let best = sectionCameraBestDistance[key]
+                if SectionCameraGuidePolicy.suppressesPointSectionCamera(passed: safety.passed,
+                        straightDistanceM: toCamera, bestDistanceM: best) { return nil }
+                sectionCameraBestDistance[key] = SectionCameraGuidePolicy.updatedBestDistance(
+                    previous: best, distanceM: toCamera)
+            }
+            // 0.8.52: 구간 진행 중에는 실제 진행 객체(KNSafety_Section)만 해당한다.
+            // 시작·종점 카메라는 일반 점 카메라처럼 안내 거리 컷을 적용받는다.
+            // passed 상태로 SDK가 유지 중인 후면 카메라는 거리 컷을 적용하지 않는다.
+            let sectionInProgress = isSectionInstance
+            if !sectionInProgress && !rearPassedHold {
                 guard toCamera <= CameraAlertDistance.maxDistance(isHighway: isHighway) else { return nil }
             }
-            // 구간 단속은 화면에 구간 내 남은 거리(remainDist)를 보여 준다.
-            let distance = sectionRemain.map { Double($0) } ?? toCamera
+            // 실제 진행 객체가 준 remainDist가 있으면 구간 잔여거리, 없으면 미확인(nil 표시)이다.
+            // 시작·종점 카메라의 직선거리는 일반 접근 거리로만 쓴다.
+            let distance: Double
+            if rearPassedHold {
+                distance = 0
+            } else if let sectionRemain {
+                distance = Double(sectionRemain)
+            } else {
+                distance = toCamera
+            }
             return Candidate(safety: safety, distance: distance, sectionAvg: sectionAvg,
-                             sectionRemain: sectionRemain, isSection: isSection,
-                             isSectionInProgress: sectionInProgress,
+                             sectionAvgOwn: sectionAvgOwn, sectionRemain: sectionRemain,
+                             isSection: isSection, isSectionInProgress: sectionInProgress,
                              limitKmh: limit, cameraLimitKmh: cameraLimit,
                              onViolation: camera?.onViolation ?? false)
         }
@@ -2198,6 +2310,47 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             ?? candidates.min { $0.distance < $1.distance }
 
         guard let picked else {
+            // 0.8.52: SDK 목록에서 같은 후면 카메라가 사라졌을 때만 앱 자체 보수적 안전 여유를 적용한다.
+            // SDK가 보내는 동안은 위에서 그 상태를 따르고, 여기서는 같은 도로·신선한 위치에서
+            // 마지막 확인 뒤 200m/15초 안일 때만 표시를 유지한다(단속 범위·법적 기준 아님, 표시 전용).
+            if let hold = rearCameraHold {
+                if let pos = lastKatec {
+                    let decision = RearCameraHoldPolicy.evaluate(
+                        anchorX: hold.anchorX, anchorY: hold.anchorY,
+                        anchorAt: hold.anchorAt.timeIntervalSinceReferenceDate,
+                        currentX: pos.x, currentY: pos.y,
+                        now: now.timeIntervalSinceReferenceDate,
+                        anchorRoad: hold.roadSignature, currentRoad: roadSignature,
+                        locationFresh: freshLocation,
+                        locationAge: now.timeIntervalSince(lastLocationAt))
+                    if case .hold = decision {
+                        sectionActive = false
+                        lastSectionLimitKmh = nil
+                        sectionProgress = nil
+                        alertCandidateKey = "\(hold.key)|rearHold"
+                        alertDecrementM = 0
+                        alertBaseDistanceM = 0
+                        alertBaseSectionRemainM = nil
+                        alert = CameraAlert(
+                            distanceM: 0,
+                            limitKmh: hold.limitKmh,
+                            name: hold.name,
+                            isOverSpeed: false,
+                            isSection: false,
+                            sectionAvgSpeedKmh: nil,
+                            sectionRemainM: nil,
+                            isBackward: true)
+                        startAlertTickerIfNeeded()
+                        ActiveRouteSafetyFilter.shared.setHasActiveAlert(true)
+                        logDiag("카카오 단속 선택: \(hold.name) 0m, 후면 단속 보조 유지(SDK 목록 종료 뒤 같은 도로·신선한 위치)")
+                        return
+                    }
+                    if case .end(let reason) = decision {
+                        logDiag("후면 단속 카메라 보조 유지 종료: \(reason)")
+                    }
+                }
+                rearCameraHold = nil
+            }
             // 구간 진행 중이었다면 구간이 끝난 것이므로 제한속도 캐시를 비운다.
             // 초입 카메라를 막 지나 구간 객체가 아직 오기 전의 짧은 공백에서는 캐시를 유지한다.
             if sectionActive {
@@ -2214,14 +2367,55 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             logDiag("카카오 단속 없음: 경로상 \(guideSafeties.count)개·주변 \(aroundSafeties.count)개, 후보 경로 \(guideCandidates.count)·주변 \(aroundCandidates.count)개, 현위치 \(lastKatec == nil ? "없음" : "있음")")
             return
         }
-        if picked.isSection {
+        // 0.8.52: 후면 카메라 기준점(위치·도로·시각)을 기록한다. 다른 카메라나 실제 구간 진행
+        // 안내가 잡히면 후면 보조 유지를 비워 다른 경고를 가리지 않게 한다.
+        let isRearCamera = !picked.isSection && Self.isBackwardCode(picked.safety.code)
+        if isRearCamera {
+            if let roadSignature {
+                let key = Self.safetyKey(picked.safety)
+                if var hold = rearCameraHold, hold.key == key {
+                    if !picked.safety.passed {
+                        hold.anchorX = lastKatec?.x ?? hold.anchorX
+                        hold.anchorY = lastKatec?.y ?? hold.anchorY
+                        hold.anchorAt = now
+                    }
+                    hold.roadSignature = roadSignature
+                    if let limit = picked.limitKmh { hold.limitKmh = limit }
+                    rearCameraHold = hold
+                } else if !picked.safety.passed {
+                    let anchor: (x: Double, y: Double) = lastKatec ?? (0, 0)
+                    rearCameraHold = RearCameraHold(key: key, roadSignature: roadSignature,
+                        name: Self.name(for: picked.safety.code, isSection: false),
+                        limitKmh: picked.limitKmh,
+                        anchorX: anchor.x, anchorY: anchor.y, anchorAt: now)
+                }
+            } else {
+                rearCameraHold = nil
+            }
+        } else {
+            rearCameraHold = nil
+        }
+        if picked.safety is KNSafety_Section {
             if let limit = picked.cameraLimitKmh { lastSectionLimitKmh = limit }
+        } else if picked.isSection {
+            // 0.8.52: 구간 시작·종점 카메라는 진행 객체가 아니므로 구간 진행 상태를 켜지 않는다.
+            if let limit = picked.cameraLimitKmh { lastSectionLimitKmh = limit }
+            sectionActive = false
+            sectionProgress = nil
         } else {
             sectionActive = false
             lastSectionLimitKmh = nil
             sectionProgress = nil
         }
-        logDiag("카카오 단속 선택: \(Self.name(for: picked.safety.code, isSection: picked.isSection)) \(Int(picked.distance))m, 후보 경로 \(guideCandidates.count)·주변 \(aroundCandidates.count)개")
+        var sectionDetail = ""
+        if picked.isSectionInProgress {
+            let avgText = picked.sectionAvg.map { String($0) } ?? "미확인"
+            let avgSource = picked.sectionAvg == nil ? "미확인" : (picked.sectionAvgOwn ? "자체계산" : "SDK")
+            let remainText = picked.sectionRemain.map { "\($0)m" } ?? "미확인"
+            let ownText = sectionOwnAverage.map { " · 자체평균 \($0)km/h" } ?? ""
+            sectionDetail = " · 잔여 \(remainText) · 평균 \(avgText)(\(avgSource))\(ownText)"
+        }
+        logDiag("카카오 단속 선택: \(Self.name(for: picked.safety.code, isSection: picked.isSection)) \(Int(picked.distance))m, 후보 경로 \(guideCandidates.count)·주변 \(aroundCandidates.count)개\(sectionDetail)")
         // 후면 단속: 뒤에서 찍는 카메라. 구간 단속으로 인식된 카메라(isSection)는
         // 구간 아이콘이 우선이라 후면 표시를 켜지 않는다.
         let isBackward = !picked.isSection && Self.isBackwardCode(picked.safety.code)
@@ -2256,6 +2450,7 @@ final class KakaoSafetyService: NSObject, ObservableObject,
             name: Self.name(for: picked.safety.code, isSection: picked.isSection),
             isOverSpeed: picked.onViolation,
             // 0.7.130: 초입 진입 전에는 일반 단속 이미지, 구간에 진입해 진행 중일 때만 구간단속 이미지.
+            // 0.8.52: 실제 진행 객체(KNSafety_Section)가 있을 때만 구간 진행으로 표시한다.
             isSection: picked.isSectionInProgress,
             sectionAvgSpeedKmh: picked.sectionAvg,
             sectionRemainM: displaySectionRemain,
@@ -2450,6 +2645,19 @@ final class KakaoSafetyService: NSObject, ObservableObject,
              .speedViolationSectionHalf,
              .speedViolationSectionInOnlyBackwardCamera,
              .speedViolationSectionOutOnlyBackwardCamera:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 구간단속 시작(시점) 카메라 코드인지(0.8.52). 실제 진입 확인과 점 카메라 구분에 쓴다.
+    nonisolated static func isSectionStartCode(_ code: KNSafetyCode) -> Bool {
+        switch code {
+        case .speedViolationSectionInCamera,
+             .speedViolationSectionInBackwardCamera,
+             .speedViolationSectionInOnlyCamera,
+             .speedViolationSectionInOnlyBackwardCamera:
             return true
         default:
             return false
